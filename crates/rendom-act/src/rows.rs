@@ -57,6 +57,11 @@ pub(crate) fn body_rows(
         .filter(|act| act.writer == Layer::Base && act.starts < grid.end)
         .collect();
     if let Some(first) = base_acts.first() {
+        let mut mix_rows = Vec::new();
+        let slots = base_acts.iter().find_map(|act| match &act.movement {
+            Movement::Walk { feet: Some(feet), .. } => Some(feet.slots()),
+            _ => None,
+        });
         let mut places = Vec::with_capacity(count);
         let mut turns = Vec::with_capacity(count);
         let mut sizes = Vec::with_capacity(count);
@@ -81,15 +86,15 @@ pub(crate) fn body_rows(
                 let action = base_acts[index];
                 match &action.movement {
                     Movement::Stand(base) => *base,
-                    Movement::Walk { base, walk } => {
+                    Movement::Walk { base, walk, feet } => {
                         let (state, delta) = match &mut walk_state {
                             Some(state) => (state, tick - previous_tick),
                             slot @ None => (slot.insert(walk.state()), tick - action.starts),
                         };
-                        rendom_scene::Base {
-                            place: walk.step(state, delta),
-                            ..*base
-                        }
+                        let place = walk.step(state, delta);
+                        feet.as_ref().map_or(rendom_scene::Base { place, ..*base }, |feet| {
+                            feet.base(walk, *base, tick)
+                        })
                     }
                     Movement::Gaze { .. } => unreachable!(),
                 }
@@ -100,14 +105,78 @@ pub(crate) fn body_rows(
             places.push(now.place);
             turns.push(now.turn);
             sizes.push(now.scale);
+            if let Some(slots) = slots {
+                let mut clips = now.clips;
+                for (share, slot) in clips.iter_mut().zip(slots) {
+                    if share.weight == 0.0 { share.clip = slot; }
+                }
+                mix_rows.push(clips);
+            }
         }
         table = table
             .with("place", Column::Vec3(places))
             .with("turn", Column::Turn(turns))
             .with("scale", Column::Vec3(sizes));
+        for (index, word) in ["clip", "clip_b"].into_iter().enumerate() {
+            if !mix_rows.is_empty() {
+                let values = || mix_rows.iter().map(|row| row[index]);
+                table = table
+                    .with(word, Column::U32(values().map(|clip| clip.clip).collect()))
+                    .with(&format!("{word}.time"), Column::F32(values().map(|clip| clip.time).collect()))
+                    .with(&format!("{word}.weight"), Column::F32(values().map(|clip| clip.weight).collect()));
+            }
+        }
         if present.contains(&0) {
             table = table.with("base", Column::U32(present));
         }
+    }
+
+    let walks = base_acts.iter().filter_map(|act| match &act.movement {
+        Movement::Walk { feet: Some(feet), .. }
+            if play.foot_end(act) > grid.first && act.starts < grid.end =>
+            Some((*act, feet, play.foot_end(act))),
+        _ => None,
+    });
+    let mut walking: BTreeMap<Name, Vec<_>> = BTreeMap::new();
+    for (act, feet, end) in walks {
+        let release_seconds = crate::feet::RELEASE_SECONDS.min((end - act.arrival()).seconds());
+        let fade_seconds = (release_seconds - ROW_STEP.seconds()).max(ROW_STEP.seconds());
+        for (row, tick) in grid.ticks().enumerate() {
+            if tick < act.starts || tick > end {
+                continue;
+            }
+            for mut goal in feet.goals(tick) {
+                let rise = ((tick - act.starts - ROW_STEP).0 as f32 / ROW_STEP.0 as f32)
+                    .clamp(0.0, 1.0);
+                let decay = ((end - tick - ROW_STEP).seconds() / fade_seconds).clamp(0.0, 1.0) as f32;
+                goal.weight *= rise * decay * decay * (3.0 - 2.0 * decay);
+                let goals = walking.entry(goal.limb.clone()).or_insert_with(|| vec![None; count]);
+                goals[row] = Some(goal);
+            }
+        }
+    }
+    for (name, mut goals) in walking {
+        let key = |suffix| format!("ik.{name}.{suffix}");
+        let present: Vec<_> = goals.iter().map(|goal| u32::from(goal.is_some())).collect();
+        let mut rest = goals.iter().flatten().next().unwrap().clone();
+        rest.weight = 0.0;
+        // Fill unused cells with a neighbouring target so the boundary has no
+        // spatial jump when its authored weight is zero.
+        for goal in &mut goals {
+            if let Some(goal) = goal {
+                rest = goal.clone();
+                rest.weight = 0.0;
+            } else {
+                *goal = Some(rest.clone());
+            }
+        }
+        let values = || goals.iter().map(|goal| goal.as_ref().unwrap());
+        table = table
+            .with(&key("target"), Column::Vec3(values().map(|g| g.target).collect()))
+            .with(&key("weight"), Column::F32(values().map(|g| g.weight).collect()))
+            .with(&key("turn"), Column::Turn(values().map(|g| g.turn.unwrap()).collect()))
+            .with(&key("pole"), Column::Vec3(values().map(|g| g.pole.unwrap()).collect()))
+            .with(&key("present"), Column::U32(present));
     }
 
     let gaze: Vec<_> = acts
@@ -131,12 +200,17 @@ pub(crate) fn body_rows(
             let Movement::Gaze { target, share } = &current.movement else {
                 unreachable!()
             };
-            let fade = |ticks: Tick| (ticks.0 as f32 / ROW_STEP.0 as f32).clamp(0.0, 1.0);
+            let fade_length = Tick((current.ends - current.starts).0 / 2)
+                .min(Tick::from_seconds(0.2))
+                .max(ROW_STEP);
+            let fade = |ticks: Tick| {
+                let elapsed = (ticks - ROW_STEP).0 as f32 / fade_length.0 as f32;
+                let u = elapsed.clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            };
             let weight = share * fade(tick - current.starts) * fade(current.ends - tick);
-            let birth = tick >= current.starts && tick < current.starts + ROW_STEP;
-            let death = tick >= current.ends - ROW_STEP && tick < current.ends;
             targets.push(play.gaze_target(target, tick)?);
-            weights.push(if birth || death { 0.0 } else { weight });
+            weights.push(weight);
             present.push(u32::from(tick >= current.starts));
         }
         if count == 1 {
@@ -168,7 +242,22 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
                         what,
                         act.act.name.object_id().0,
                         place,
+                        1.0,
+                        0,
+                        0,
+                        Tick(0),
+                        0.0,
+                        0.0,
                     ));
+                }
+            }
+            if let Movement::Walk { feet: Some(feet), .. } = &act.movement {
+                for event in feet.events().filter(|event| {
+                    (grid.first..grid.end).contains(&event.tick)
+                        || (event.tick == grid.end && grid.end == play.draft.time().end)
+                }) {
+                    events.push((event.tick, who.object_id().0, 3, act.act.name.object_id().0,
+                        event.place, event.strength, event.ground.0, event.foot, event.lift, event.swing_share, event.swing_peak));
                 }
             }
         }
@@ -177,7 +266,7 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
     if events.is_empty() {
         return Ok(Table::default());
     }
-    Ok(Table::default()
+    let table = Table::default()
         .with(
             "tick",
             Column::I32(events.iter().map(|event| event.0.0 as i32).collect()),
@@ -198,8 +287,15 @@ pub(crate) fn event_rows(play: &Play<'_>, grid: &ShotGrid) -> Result<Table, Erro
             "place",
             Column::Vec3(events.iter().map(|event| event.4).collect()),
         )
-        .with("strength", Column::F32(vec![1.0; events.len()]))
-        .with("ground", Column::U32(vec![0; events.len()])))
+        .with("strength", Column::F32(events.iter().map(|event| event.5).collect()))
+        .with("ground", Column::U32(events.iter().map(|event| event.6).collect()));
+    Ok(if events.iter().any(|event| event.7 != 0) {
+        table
+            .with("foot", Column::U32(events.iter().map(|event| event.7).collect()))
+            .with("swing_from", Column::I32(events.iter().map(|event| event.8.0 as i32).collect()))
+            .with("clip_swing_share", Column::F32(events.iter().map(|event| event.9).collect()))
+            .with("clip_peak_foot_speed", Column::F32(events.iter().map(|event| event.10).collect()))
+    } else { table })
 }
 
 pub(crate) fn too_large(bytes: usize, actions: &BTreeMap<Name, Vec<Action>>) -> Result<(), Error> {

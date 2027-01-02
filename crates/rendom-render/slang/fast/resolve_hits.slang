@@ -118,26 +118,38 @@ StructuredBuffer<PieceNow> now;
 StructuredBuffer<PlaneRest> planes;
 StructuredBuffer<Named> named;
 
-RWStructuredBuffer<FastHit> hits;
 #if MESHES
-RWStructuredBuffer<uint> face_normals;
 RWStructuredBuffer<uint> edge_face_normals;
 #endif
 #if SKINS || PATTERNS
-RWStructuredBuffer<uint2> skins;
 RWStructuredBuffer<uint2> edge_skins;
 #endif
 RWStructuredBuffer<uint> msaa_meta;
-RWStructuredBuffer<uint> tile_lists;
-RWStructuredBuffer<uint> tile_indirect;
 RWStructuredBuffer<FastHit> edge_hits;
 RWStructuredBuffer<uint> edge_pixels;
 RWStructuredBuffer<uint> edge_counter; // [0]=count, [1]=overflow, [2]=edge_fam_lo, [3]=edge_fam_hi
+
+#if EDGE_REPLAY
+StructuredBuffer<uint> edge_tile_offsets;
+StructuredBuffer<uint> edge_block_offsets;
+groupshared uint g_pixel_demand[64];
+#else
+RWStructuredBuffer<FastHit> hits;
+#if MESHES
+RWStructuredBuffer<uint> face_normals;
+#endif
+#if SKINS || PATTERNS
+RWStructuredBuffer<uint2> skins;
+#endif
+RWStructuredBuffer<uint> tile_lists;
+RWStructuredBuffer<uint> tile_indirect;
 RWStructuredBuffer<uint2> out_ids;
 RWStructuredBuffer<float> out_depth;
-
+RWStructuredBuffer<uint> edge_tile_demand;
 groupshared uint g_tile_lo;
 groupshared uint g_tile_hi;
+groupshared uint g_tile_demand;
+#endif
 
 float4 turnAfter(float4 a, float4 b)
 {
@@ -672,6 +684,111 @@ uint sampleKey(uint2 vis)
     return vis.x;
 }
 
+uint edgeGroups(uint2 s[4], out uint rep[4], out uint wt[4])
+{
+    uint k[4];
+    [unroll]
+    for (uint i = 0; i < 4; i++) k[i] = sampleKey(s[i]);
+    uint unique_count = 0u;
+    [unroll]
+    for (uint i = 0; i < 4; i++)
+    {
+        uint found = 4u;
+        for (uint j = 0; j < unique_count; j++)
+        {
+            if (k[rep[j]] == k[i])
+            {
+                found = j;
+                break;
+            }
+        }
+        if (found < 4u)
+        {
+            wt[found] += 1u;
+        }
+        else
+        {
+            rep[unique_count] = i;
+            wt[unique_count] = 1u;
+            unique_count += 1u;
+        }
+    }
+
+    return unique_count;
+}
+
+void writeEdges(uint at, uint2 pixel, uint2 s[4], uint rep[4], uint wt[4], uint unique_count, uint base)
+{
+    uint e_lo = 0u, e_hi = 0u;
+    uint ewt[3] = { 0u, 0u, 0u };
+    for (uint j = 1u; j < unique_count; j++)
+    {
+        uint slot = base + (j - 1u);
+        Ray rj = cameraRay(pixel, MSAA4[rep[j]]);
+        FastHit hj;
+        uint piecej;
+        uint2 skinj;
+        uint famj;
+        uint facej;
+        bool dummy_msaa0;
+        reconstruct(s[rep[j]], rj, pixel, false, s, hj, piecej, skinj, famj, facej, dummy_msaa0);
+        edge_hits[slot] = hj;
+        edge_pixels[slot] = fastPackEdgePixel(at, rep[j]);
+#if MESHES
+        edge_face_normals[slot] = facej;
+#endif
+#if SKINS || PATTERNS
+        edge_skins[slot] = skinj;
+#endif
+        if (famj != NONE)
+        {
+            uint b = min(famj, 63u);
+            if (b < 32u) e_lo |= (1u << b); else e_hi |= (1u << (b - 32u));
+        }
+        ewt[j - 1u] = wt[j];
+    }
+    if (e_lo != 0u) InterlockedOr(edge_counter[2], e_lo);
+    if (e_hi != 0u) InterlockedOr(edge_counter[3], e_hi);
+    msaa_meta[at] = fastPackMsaaMeta(base, unique_count, rep[0], ewt[0], ewt[1], ewt[2], false);
+}
+
+#if EDGE_REPLAY
+[shader("compute")] [numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
+{
+    uint lane = gtid.y * 8u + gtid.x;
+    uint2 samples[4];
+    uint rep[4];
+    uint wt[4];
+    uint extra = 0u;
+    if (all(id.xy < frame.size))
+    {
+        [unroll]
+        for (uint i = 0u; i < 4u; i++) samples[i] = vis_ms.Load(int2(id.xy), int(i));
+        extra = edgeGroups(samples, rep, wt) - 1u;
+    }
+    g_pixel_demand[lane] = extra;
+    GroupMemoryBarrierWithGroupSync();
+    if (extra == 0u) return;
+
+    // The global tile prefix and the lane order define a stable whole-pixel range.
+    uint tile = gid.y * rparams.tiles_x + gid.x;
+    uint base = edge_block_offsets[tile / 256u] + edge_tile_offsets[tile];
+    for (uint before = 0u; before < lane; before++) base += g_pixel_demand[before];
+
+    uint at = id.y * frame.size.x + id.x;
+    if (base + extra <= rparams.max_edges)
+    {
+        writeEdges(at, id.xy, samples, rep, wt, extra + 1u, base);
+        InterlockedAdd(edge_counter[0], extra);
+    }
+    else
+    {
+        InterlockedAdd(edge_counter[1], extra);
+        msaa_meta[at] = fastPackMsaaMeta(0u, 1u, rep[0], 0u, 0u, 0u, true);
+    }
+}
+#else
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
@@ -679,6 +796,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
     {
         g_tile_lo = 0u;
         g_tile_hi = 0u;
+        g_tile_demand = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -708,11 +826,6 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         }
         else
         {
-        uint k[4];
-        [unroll]
-        for (uint i = 0; i < 4; i++)
-            k[i] = sampleKey(s[i]);
-
 #if WIRE_VIEW
         float wire = 0.0;
         [unroll]
@@ -721,33 +834,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         wire_coverage[at] = 0.25 * wire;
 #endif
 
-        // Group the 4 MSAA samples into 1..4 unique surface buckets.
         uint rep[4];
         uint wt[4];
-        uint unique_count = 0u;
-        [unroll]
-        for (uint i = 0; i < 4; i++)
-        {
-            uint found = 4u;
-            for (uint j = 0; j < unique_count; j++)
-            {
-                if (k[rep[j]] == k[i])
-                {
-                    found = j;
-                    break;
-                }
-            }
-            if (found < 4u)
-            {
-                wt[found] += 1u;
-            }
-            else
-            {
-                rep[unique_count] = i;
-                wt[unique_count] = 1u;
-                unique_count += 1u;
-            }
-        }
+        uint unique_count = edgeGroups(s, rep, wt);
 
         // Bucket 0: if all 4 samples agree, evaluate at pixel center (0.5, 0.5) for crispest shading;
         // otherwise evaluate at the representative MSAA sample offset.
@@ -788,40 +877,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         {
             uint extra = unique_count - 1u;
             uint base;
+            InterlockedAdd(g_tile_demand, extra);
             InterlockedAdd(edge_counter[0], extra, base);
             if (base + extra <= rparams.max_edges)
             {
-                uint e_lo = 0u, e_hi = 0u;
-                uint ewt[3] = { 0u, 0u, 0u };
-                for (uint j = 1u; j < unique_count; j++)
-                {
-                    uint slot = base + (j - 1u);
-                    Ray rj = cameraRay(id.xy, MSAA4[rep[j]]);
-                    FastHit hj;
-                    uint piecej;
-                    uint2 skinj;
-                    uint famj;
-                    uint facej;
-                    bool dummy_msaa0;
-                    reconstruct(s[rep[j]], rj, id.xy, false, s, hj, piecej, skinj, famj, facej, dummy_msaa0);
-                    edge_hits[slot] = hj;
-                    edge_pixels[slot] = fastPackEdgePixel(at, rep[j]);
-#if MESHES
-                    edge_face_normals[slot] = facej;
-#endif
-#if SKINS || PATTERNS
-                    edge_skins[slot] = skinj;
-#endif
-                    if (famj != NONE)
-                    {
-                        uint b = min(famj, 63u);
-                        if (b < 32u) e_lo |= (1u << b); else e_hi |= (1u << (b - 32u));
-                    }
-                    ewt[j - 1u] = wt[j];
-                }
-                if (e_lo != 0u) InterlockedOr(edge_counter[2], e_lo);
-                if (e_hi != 0u) InterlockedOr(edge_counter[3], e_hi);
-                msaa_meta[at] = fastPackMsaaMeta(base, unique_count, rep[0], ewt[0], ewt[1], ewt[2], false);
+                writeEdges(at, id.xy, s, rep, wt, unique_count, base);
             }
             else
             {
@@ -838,6 +898,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
 
     if (gtid.x == 0u && gtid.y == 0u && gid.x < rparams.tiles_x)
     {
+        edge_tile_demand[gid.y * rparams.tiles_x + gid.x] = g_tile_demand;
         uint tile_coord = gid.x | (gid.y << 16u);
         for (uint s = 0u; s < rparams.surface_count; s++)
         {
@@ -853,3 +914,5 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 g
         }
     }
 }
+
+#endif

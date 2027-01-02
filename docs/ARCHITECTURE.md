@@ -33,7 +33,7 @@ rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
 rendom-solid: rendom-core rendom-mesh rendom-scene
 rendom-water: rendom-core rendom-scene rendom-solid
-rendom-act: rendom-cache rendom-core rendom-motion rendom-scene rendom-solid
+rendom-act: rendom-cache rendom-core rendom-mesh rendom-motion rendom-scene rendom-solid
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh rendom-water

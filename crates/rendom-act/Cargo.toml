@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 rendom-cache = { path = "../rendom-cache" }
 rendom-core = { path = "../rendom-core" }
+rendom-mesh = { path = "../rendom-mesh" }
 rendom-motion = { path = "../rendom-motion" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-solid = { path = "../rendom-solid" }

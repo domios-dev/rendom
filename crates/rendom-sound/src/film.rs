@@ -1,0 +1,961 @@
+//! A mixer for resolved film cues. Time is measured in 48 kHz sample frames.
+use crate::{Block, BlockSource, Sample};
+#[path = "film_dynamics.rs"]
+mod dynamics;
+pub use dynamics::Loudness;
+use dynamics::{
+    DUCK_AHEAD, HISTORY, LIMIT_AHEAD, Meter, Peaks, causal_target, duck, envelope, limit, peak,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, TryLockError};
+
+pub const RATE: usize = 48_000;
+pub const CACHE_LIMIT: usize = 512_000_000;
+
+/// Gain automation on the film clock. Values are in decibels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gain {
+    pub keys: Vec<(i64, f32)>,
+    pub steps: bool,
+}
+
+impl Gain {
+    fn at(&self, tick: i64) -> f32 {
+        let next = self.keys.partition_point(|&(time, _)| time <= tick);
+        match (next.checked_sub(1), self.keys.get(next)) {
+            (None, Some(&(_, value))) => value,
+            (Some(i), Some(&(end, to))) if !self.steps => {
+                let (start, from) = self.keys[i];
+                let share = ((tick as i128 - start as i128) as f64
+                    / (end as i128 - start as i128) as f64) as f32;
+                from + (to - from) * share
+            }
+            (Some(i), _) => self.keys[i].1,
+            _ => 0.0,
+        }
+    }
+}
+
+/// One occurrence of a cue, with the selected source and start already resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    pub samples: Arc<[Sample]>,
+    pub from: i64,
+    pub bus: String,
+    /// Half-open source excerpt, in samples.
+    pub trim: std::ops::Range<usize>,
+    pub fades: [usize; 2],
+    pub looped: bool,
+    pub gain: f32,
+    pub gain_keys: Gain,
+    pub pan: f32,
+}
+
+impl Clip {
+    pub fn new(samples: Arc<[Sample]>, from: i64, bus: impl Into<String>) -> Self {
+        Self {
+            trim: 0..samples.len(),
+            samples,
+            from,
+            bus: bus.into(),
+            fades: [0; 2],
+            looped: false,
+            gain: 0.0,
+            gain_keys: Gain::default(),
+            pan: 0.0,
+        }
+    }
+
+    fn end(&self, end: Option<i64>) -> i64 {
+        if self.looped {
+            end.unwrap_or(i64::MAX)
+        } else {
+            self.from.saturating_add(self.trim.len() as i64)
+        }
+    }
+
+    fn at(&self, tick: i64, end: i64) -> Sample {
+        let age = tick.saturating_sub(self.from) as usize;
+        let remaining = end.saturating_sub(tick) as usize;
+        let fade_in = edge(age, self.fades[0]);
+        let fade_out = edge(remaining - 1, self.fades[1]);
+        let gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        let pan = [1.0 - self.pan.max(0.0), 1.0 + self.pan.min(0.0)];
+        let value = self.samples[self.trim.start + age % self.trim.len()];
+        std::array::from_fn(|channel| value[channel] * gain * pan[channel])
+    }
+}
+
+fn edge(distance: usize, fade: usize) -> f32 {
+    if distance >= fade {
+        1.0
+    } else {
+        distance as f32 / fade as f32
+    }
+}
+
+fn amplitude(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Under {
+    pub bus: String,
+    pub gain: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bus {
+    pub name: String,
+    pub into: Option<String>,
+    pub gain: f32,
+    pub under: Option<Under>,
+}
+
+impl Bus {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            into: None,
+            gain: 0.0,
+            under: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    Samples(usize),
+    Pending,
+    Over,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Clone, PartialEq)]
+struct State {
+    duck: Vec<f32>,
+    limiter: f32,
+    history: [Sample; HISTORY],
+}
+
+#[derive(Clone)]
+struct MixedBlock {
+    samples: Arc<[Sample]>,
+    after: State,
+    limited: bool,
+}
+
+impl MixedBlock {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(&*self.samples)
+            + std::mem::size_of_val(&*self.after.duck)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Cache {
+    blocks: BTreeMap<i64, MixedBlock>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn keep(&mut self, index: i64, block: MixedBlock, limit: usize) {
+        self.bytes += block.bytes();
+        self.blocks.insert(index, block);
+        while self.bytes > limit {
+            let first = *self.blocks.first_key_value().unwrap().0;
+            let last = *self.blocks.last_key_value().unwrap().0;
+            let farthest = if index - first > last - index {
+                first
+            } else {
+                last
+            };
+            self.bytes -= self.blocks.remove(&farthest).unwrap().bytes();
+        }
+    }
+}
+
+pub struct Mix {
+    end: Option<i64>,
+    clips: Vec<(Clip, usize)>,
+    buses: Vec<(f32, Option<usize>)>,
+    order: Vec<usize>,
+    ducks: Vec<(usize, usize, f32)>,
+    look_ahead: bool,
+    cache: Mutex<Cache>,
+    limit: usize,
+}
+
+impl Mix {
+    /// Build a mix from decoded assets. Omit the end for an open-ended clock.
+    ///
+    /// ```
+    /// use rendom_sound::film::{Clip, Mix, Read};
+    /// let cue = Clip::new(vec![[0.25, 0.125]; 12].into(), 5, "effects");
+    /// let mix = Mix::prepare(Some(17), vec![cue], vec![])?;
+    /// let mut out = [[0.0; 2]; 4];
+    /// assert_eq!(mix.read(3, &mut out)?, Read::Samples(4));
+    /// assert_eq!(out, [[0.0; 2], [0.0; 2], [0.25, 0.125], [0.25, 0.125]]);
+    /// # Ok::<(), rendom_sound::film::Error>(())
+    /// ```
+    pub fn prepare(end: Option<i64>, clips: Vec<Clip>, mut buses: Vec<Bus>) -> Result<Self, Error> {
+        if end.is_some_and(|end| end < 0) {
+            return Err(Error::new("sound.bad_time", "Film end cannot precede zero"));
+        }
+        for builtin in ["voice", "effects", "world", "music"] {
+            if !buses.iter().any(|bus| bus.name == builtin) {
+                let mut bus = Bus::new(builtin);
+                if builtin == "music" {
+                    bus.under = Some(Under {
+                        bus: "voice".into(),
+                        gain: -8.0,
+                    });
+                }
+                buses.push(bus);
+            }
+        }
+        let mut names = HashMap::new();
+        for (index, bus) in buses.iter().enumerate() {
+            if names.insert(bus.name.as_str(), index).is_some() {
+                return Err(Error::new("sound.duplicate_bus", &bus.name));
+            }
+            if !valid_db(bus.gain) {
+                return Err(Error::new("sound.bad_gain", &bus.name));
+            }
+        }
+        let lookup = |name: &str| {
+            names
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::new("sound.unknown_bus", name))
+        };
+        let routes = buses
+            .iter()
+            .map(|bus| {
+                Ok((
+                    amplitude(bus.gain),
+                    bus.into.as_deref().map(lookup).transpose()?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut children = vec![0; buses.len()];
+        for &(_, parent) in &routes {
+            if let Some(parent) = parent {
+                children[parent] += 1;
+            }
+        }
+        let mut order: Vec<_> = (0..buses.len()).filter(|&i| children[i] == 0).collect();
+        let mut next = 0;
+        while let Some(&index) = order.get(next) {
+            if let Some(parent) = routes[index].1 {
+                children[parent] -= 1;
+                if children[parent] == 0 {
+                    order.push(parent);
+                }
+            }
+            next += 1;
+        }
+        if order.len() != buses.len() {
+            return Err(Error::new("sound.bus_cycle", "Bus routes contain a cycle"));
+        }
+        let mut ducks = Vec::new();
+        for (index, bus) in buses.iter().enumerate() {
+            if let Some(under) = &bus.under {
+                if !valid_db(under.gain) || under.gain > 0.0 {
+                    return Err(Error::new("sound.bad_gain", &bus.name));
+                }
+                ducks.push((index, lookup(&under.bus)?, amplitude(under.gain)));
+            }
+        }
+        let clips = clips
+            .into_iter()
+            .map(|clip| {
+                let bus = lookup(&clip.bus)?;
+                if clip.trim.is_empty() || clip.trim.end > clip.samples.len() {
+                    return Err(Error::new(
+                        "sound.bad_trim",
+                        "Source excerpt is empty or outside its file",
+                    ));
+                }
+                let keys = &clip.gain_keys.keys;
+                if !valid_db(clip.gain)
+                    || keys.iter().any(|&(_, db)| !valid_db(db))
+                    || keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    || !(-1.0..=1.0).contains(&clip.pan)
+                {
+                    return Err(Error::new(
+                        "sound.bad_gain",
+                        "Invalid gain, key order or pan",
+                    ));
+                }
+                Ok((clip, bus))
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            end,
+            clips,
+            buses: routes,
+            order,
+            ducks,
+            look_ahead: true,
+            cache: Mutex::default(),
+            limit: CACHE_LIMIT,
+        })
+    }
+
+    pub fn with_cache_limit(mut self, bytes: usize) -> Self {
+        self.limit = bytes.min(CACHE_LIMIT);
+        self.cache = Mutex::default();
+        self
+    }
+
+    /// Disable preview on an open-ended clock when future inputs are unknown.
+    pub fn without_look_ahead(mut self) -> Self {
+        self.look_ahead = false;
+        self.cache = Mutex::default();
+        self
+    }
+
+    pub fn kept_bytes(&self) -> usize {
+        self.cache.lock().unwrap().bytes
+    }
+
+    /// Fill a continuous span. A concurrent reader can return Pending while a block is made.
+    pub fn read(&self, from: i64, out: &mut [Sample]) -> Result<Read, Error> {
+        if self.end.is_some_and(|end| from >= end) {
+            return Ok(Read::Over);
+        }
+        let mut cache = match self.cache.try_lock() {
+            Ok(cache) => cache,
+            Err(TryLockError::WouldBlock) => return Ok(Read::Pending),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(Error::new("sound.cache", "Mix cache failed"));
+            }
+        };
+        let end = self.end.unwrap_or(i64::MAX);
+        let count = out.len().min(end.saturating_sub(from).max(0) as usize);
+        let silence = count.min(from.saturating_neg().max(0) as usize);
+        out[..silence].fill([0.0; 2]);
+        let mut written = silence;
+        while written < count {
+            let tick = from + written as i64;
+            let index = tick / RATE as i64;
+            let offset = tick as usize % RATE;
+            let take = (count - written).min(RATE - offset);
+            let dest = &mut out[written..written + take];
+            self.in_block(&mut cache, index, |block| {
+                dest.copy_from_slice(&block.samples[offset..offset + take]);
+            });
+            written += take;
+        }
+        Ok(Read::Samples(written))
+    }
+
+    /// Read only resident samples. A missing block leaves the destination
+    /// untouched and lets the caller play its current generation meanwhile.
+    pub fn read_kept(&self, from: i64, out: &mut [Sample]) -> Result<Read, Error> {
+        let end = self.end.unwrap_or(i64::MAX);
+        if from >= end {
+            return Ok(Read::Over);
+        }
+        let cache = match self.cache.try_lock() {
+            Ok(cache) => cache,
+            Err(TryLockError::WouldBlock) => return Ok(Read::Pending),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(Error::new("sound.cache", "Mix cache failed"));
+            }
+        };
+        let count = out.len().min(end.saturating_sub(from) as usize);
+        let silence = count.min(from.saturating_neg().max(0) as usize);
+        if silence != count {
+            let first = (from + silence as i64) / RATE as i64;
+            let last = (from + (count - 1) as i64) / RATE as i64;
+            if (first..=last).any(|index| !cache.blocks.contains_key(&index)) {
+                return Ok(Read::Pending);
+            }
+        }
+        out[..silence].fill([0.0; 2]);
+        let mut written = silence;
+        while written < count {
+            let tick = from + written as i64;
+            let index = tick / RATE as i64;
+            let offset = tick as usize % RATE;
+            let take = (count - written).min(RATE - offset);
+            out[written..written + take]
+                .copy_from_slice(&cache.blocks[&index].samples[offset..offset + take]);
+            written += take;
+        }
+        Ok(Read::Samples(count))
+    }
+
+    /// Build a requested block and its successor without holding the cache
+    /// lock across DSP. Superseded seeks stop at the next block boundary.
+    pub fn warm(&self, tick: i64, mut keep: impl FnMut() -> bool) {
+        let index = tick.max(0) / RATE as i64;
+        for target in index..=index + 1 {
+            if target * RATE as i64 >= self.end.unwrap_or(i64::MAX) {
+                break;
+            }
+            let (start, mut state) = {
+                let cache = self.cache.lock().unwrap();
+                if cache.blocks.contains_key(&target) {
+                    continue;
+                }
+                cache.blocks.range(..target).next_back().map_or_else(
+                    || (self.first_audible_block().min(target), self.start_state()),
+                    |(&i, block)| (i + 1, block.after.clone()),
+                )
+            };
+            for current in start..=target {
+                if !keep() {
+                    return;
+                }
+                let block = self.make_block(current, state);
+                state = block.after.clone();
+                if current == target {
+                    let mut cache = self.cache.lock().unwrap();
+                    if !cache.blocks.contains_key(&target) {
+                        cache.keep(target, block, self.limit);
+                    }
+                }
+            }
+        }
+    }
+
+    fn first_audible_block(&self) -> i64 {
+        let preview = if self.look_ahead {
+            DUCK_AHEAD + LIMIT_AHEAD
+        } else {
+            0
+        };
+        self.clips
+            .iter()
+            .map(|(clip, _)| clip.from)
+            .min()
+            .unwrap_or(i64::MAX)
+            .saturating_sub(preview as i64)
+            .max(0)
+            / RATE as i64
+    }
+
+    /// Reuse a playing revision's checkpoints while making the replacement
+    /// elsewhere. The block samples are shared until the old mix is released.
+    pub fn after_edit(self, previous: &Self) -> Self {
+        let mut next = Self {
+            end: previous.end,
+            clips: previous.clips.clone(),
+            buses: previous.buses.clone(),
+            order: previous.order.clone(),
+            ducks: previous.ducks.clone(),
+            look_ahead: previous.look_ahead,
+            cache: Mutex::new(previous.cache.lock().unwrap().clone()),
+            limit: previous.limit,
+        };
+        next.replace(self);
+        next
+    }
+
+    /// Replace the resolved cues and retain cache entries whose samples are
+    /// still valid. The replacement is prepared separately so failed edits
+    /// leave the playing mix intact.
+    pub fn replace(&mut self, mut replacement: Self) {
+        replacement.limit = self.limit;
+        let old_cache = self.cache.get_mut().unwrap();
+        if self.end != replacement.end
+            || self.buses != replacement.buses
+            || self.order != replacement.order
+            || self.ducks != replacement.ducks
+            || self.look_ahead != replacement.look_ahead
+        {
+            *self = replacement;
+            return;
+        }
+
+        let equal = |a: &(Clip, usize), b: &(Clip, usize)| {
+            let (left, bus) = a;
+            let (right, other_bus) = b;
+            bus == other_bus
+                && Arc::ptr_eq(&left.samples, &right.samples)
+                && left.from == right.from
+                && left.trim == right.trim
+                && left.fades == right.fades
+                && left.looped == right.looped
+                && left.gain == right.gain
+                && left.gain_keys == right.gain_keys
+                && left.pan == right.pan
+        };
+        let prefix = self
+            .clips
+            .iter()
+            .zip(&replacement.clips)
+            .take_while(|(a, b)| equal(a, b))
+            .count();
+        let old = &self.clips[prefix..];
+        let new = &replacement.clips[prefix..];
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| equal(a, b))
+            .count();
+        let changed = old[..old.len() - suffix]
+            .iter()
+            .chain(&new[..new.len() - suffix]);
+        let Some(first) = changed.clone().map(|(clip, _)| clip.from).min() else {
+            *replacement.cache.get_mut().unwrap() = std::mem::take(old_cache);
+            *self = replacement;
+            return;
+        };
+        let last = changed.map(|(clip, _)| clip.end(self.end)).max().unwrap();
+        let preview = if self.look_ahead {
+            DUCK_AHEAD + LIMIT_AHEAD
+        } else {
+            0
+        };
+        let first = first.saturating_sub(preview as i64).max(0) / RATE as i64;
+        let stale = old_cache.blocks.split_off(&first);
+        old_cache.bytes -= stale.values().map(MixedBlock::bytes).sum::<usize>();
+
+        // If a dirty block has been evicted, rebuild from the nearest retained
+        // checkpoint before it. The state must agree exactly before we reuse
+        // any old suffix, and only after all changed inputs have passed.
+        if let Some((&last_kept, _)) = stale.last_key_value() {
+            let (start, mut state) = old_cache.blocks.last_key_value().map_or_else(
+                || (0, replacement.start_state()),
+                |(&i, block)| (i + 1, block.after.clone()),
+            );
+            let end = last_kept + 1;
+            let mut stale = stale.into_iter().peekable();
+            for index in start..end {
+                let block = replacement.make_block(index, state);
+                state = block.after.clone();
+                let previous = stale.next_if(|(i, _)| *i == index);
+                let converged = (index + 1).saturating_mul(RATE as i64) >= last
+                    && previous.is_some_and(|(_, old)| old.after == state);
+                old_cache.keep(index, block, self.limit);
+                if converged {
+                    for (i, block) in stale {
+                        old_cache.keep(i, block, self.limit);
+                    }
+                    break;
+                }
+            }
+        }
+        *replacement.cache.get_mut().unwrap() = std::mem::take(old_cache);
+        *self = replacement;
+    }
+
+    /// Scan the finite film in order, preserving K-weighting and measurement
+    /// windows across mix blocks.
+    pub fn measure(&self) -> Result<Loudness, Error> {
+        let end = self
+            .end
+            .ok_or_else(|| Error::new("sound.bad_time", "Measurement needs a film end"))?;
+        let mut meter = Meter::default();
+        let mut limited = false;
+        let mut state = self.start_state();
+        for index in 0..(end / RATE as i64 + i64::from(end % RATE as i64 != 0)) {
+            let block = self.make_block(index, state);
+            state = block.after;
+            limited |= block.limited;
+            for &sample in block.samples.iter() {
+                meter.push(sample);
+            }
+        }
+        Ok(meter.finish(limited))
+    }
+
+    fn start_state(&self) -> State {
+        State {
+            duck: vec![1.0; self.ducks.len()],
+            limiter: 1.0,
+            history: [[0.0; 2]; HISTORY],
+        }
+    }
+
+    fn in_block(&self, cache: &mut Cache, index: i64, run: impl FnOnce(&MixedBlock)) {
+        if let Some(block) = cache.blocks.get(&index) {
+            run(block);
+            return;
+        }
+        let (first, mut state) = cache.blocks.range(..index).next_back().map_or_else(
+            || (self.first_audible_block().min(index), self.start_state()),
+            |(&i, block)| (i + 1, block.after.clone()),
+        );
+        for current in first..index {
+            let block = self.make_block(current, state);
+            state = block.after.clone();
+            cache.keep(current, block, self.limit);
+        }
+        let block = self.make_block(index, state);
+        run(&block);
+        cache.keep(index, block, self.limit);
+    }
+
+    fn raw(&self, from: i64, count: usize) -> Vec<Sample> {
+        let mut rows = vec![[0.0; 2]; count * self.buses.len()];
+        for (clip, bus) in &self.clips {
+            let stop = clip.end(self.end);
+            let first = clip.from.max(from);
+            let last = stop
+                .min(from.saturating_add(count as i64))
+                .min(self.end.unwrap_or(i64::MAX));
+            for tick in first..last {
+                let sample = clip.at(tick, stop);
+                add(
+                    &mut rows[(tick - from) as usize * self.buses.len() + bus],
+                    sample,
+                );
+            }
+        }
+        rows
+    }
+
+    fn make_block(&self, index: i64, mut state: State) -> MixedBlock {
+        let from = index * RATE as i64;
+        let count = RATE.min(self.end.unwrap_or(i64::MAX).saturating_sub(from) as usize);
+        let duck_ahead = if self.look_ahead && !self.ducks.is_empty() {
+            DUCK_AHEAD
+        } else {
+            0
+        };
+        let limit_ahead = if self.look_ahead { LIMIT_AHEAD } else { 0 };
+        let mixed_count = count + limit_ahead;
+        let through = from.saturating_add((mixed_count + duck_ahead) as i64);
+        if state.limiter == 1.0
+            && state.duck.iter().all(|&gain| gain == 1.0)
+            && state.history.iter().all(|&sample| sample == [0.0; 2])
+            && !self
+                .clips
+                .iter()
+                .any(|(clip, _)| clip.from < through && clip.end(self.end) > from)
+        {
+            return MixedBlock {
+                samples: vec![[0.0; 2]; count].into(),
+                after: state,
+                limited: false,
+            };
+        }
+        let width = self.buses.len();
+        let rows = self.raw(from, mixed_count + duck_ahead);
+
+        // Detection uses the routed buses before attenuation. A bus's detector
+        // does not change just because some other bus runs a ducking envelope.
+        let mut side = vec![0.0; mixed_count * self.ducks.len()];
+        let mut detectors: Vec<_> = (0..self.ducks.len())
+            .map(|_| Peaks::new(duck_ahead + 1))
+            .collect();
+        if !self.ducks.is_empty() {
+            let mut routed = vec![[0.0; 2]; width];
+            for (i, row) in rows.chunks_exact(width).enumerate() {
+                routed.copy_from_slice(row);
+                for &bus in &self.order {
+                    let (gain, parent) = self.buses[bus];
+                    routed[bus] = routed[bus].map(|value| value * gain);
+                    if let Some(parent) = parent {
+                        let sample = routed[bus];
+                        add(&mut routed[parent], sample);
+                    }
+                }
+                for (j, &(_, key, _)) in self.ducks.iter().enumerate() {
+                    let level = detectors[j].push(peak(routed[key]));
+                    if i >= duck_ahead {
+                        side[(i - duck_ahead) * self.ducks.len() + j] = level;
+                    }
+                }
+            }
+        }
+
+        let mut gains = vec![1.0; width];
+        let mut preview = state.duck.clone();
+        let mut film = Vec::with_capacity(HISTORY + mixed_count);
+        film.extend_from_slice(&state.history);
+        let mut row = vec![[0.0; 2]; width];
+        for i in 0..mixed_count {
+            row.copy_from_slice(&rows[i * width..(i + 1) * width]);
+            for (j, &(bus, _, floor)) in self.ducks.iter().enumerate() {
+                gains[bus] = duck(side[i * self.ducks.len() + j], floor, &mut preview[j]);
+            }
+            let mut sum = [0.0; 2];
+            for &bus in &self.order {
+                let (gain, parent) = self.buses[bus];
+                let sample = row[bus].map(|value| value * gain * gains[bus]);
+                add(parent.map_or(&mut sum, |parent| &mut row[parent]), sample);
+            }
+            film.push(sum);
+            if i + 1 == count {
+                state.duck.copy_from_slice(&preview);
+            }
+        }
+        state.history.copy_from_slice(&film[count..count + HISTORY]);
+        let levels = if self.look_ahead {
+            envelope(&film, count)
+        } else {
+            film[HISTORY..].iter().copied().map(causal_target).collect()
+        };
+        let mut output = Vec::with_capacity(count);
+        let mut limited = false;
+        for (&sample, level) in film[HISTORY..].iter().zip(levels) {
+            let gain = limit(level, &mut state.limiter);
+            limited |= gain < 1.0;
+            output.push(sample.map(|value| value * gain));
+        }
+        MixedBlock {
+            samples: output.into(),
+            after: state,
+            limited,
+        }
+    }
+}
+
+impl BlockSource for Mix {
+    fn block(&self, out: &mut [Sample], block: Block) -> usize {
+        read_block(out, block, |tick, dest| self.read(tick, dest))
+    }
+}
+
+/// Apply transport range, loop and scrub to a continuous sample reader.
+pub fn read_block(
+    out: &mut [Sample],
+    block: Block,
+    mut read: impl FnMut(i64, &mut [Sample]) -> Result<Read, Error>,
+) -> usize {
+    let count = if block.looping.is_some() {
+        out.len()
+    } else {
+        block
+            .end
+            .saturating_add(block.tail)
+            .saturating_sub(block.from)
+            .clamp(0, out.len() as i64) as usize
+    };
+    let mut written = 0;
+    while written < count {
+        let time = block.from.saturating_add(written as i64);
+        let (position, stop) = match block.looping {
+            Some((first, last)) if first < last => {
+                let pos = if time >= last {
+                    first + (time - last) % (last - first)
+                } else {
+                    time
+                };
+                (pos, last)
+            }
+            _ => (time, block.end),
+        };
+        if position >= stop {
+            out[written..count].fill([0.0; 2]);
+            return count;
+        }
+        let take = (count - written).min(stop.saturating_sub(position) as usize);
+        let dest = &mut out[written..written + take];
+        let length = match read(position, dest) {
+            Ok(Read::Samples(length)) => length,
+            Ok(Read::Over) => 0,
+            _ => return written,
+        };
+        dest[length..].fill([0.0; 2]);
+        if let Some((start, len, fade)) = block.scrub.filter(|&(_, _, fade)| fade > 0) {
+            for (offset, sample) in dest[..length].iter_mut().enumerate() {
+                let age = position + offset as i64 - start;
+                let gain = age.min(len - age).clamp(0, fade) as f32 / fade as f32;
+                *sample = sample.map(|value| value * gain);
+            }
+        }
+        written += take;
+    }
+    count
+}
+
+fn valid_db(db: f32) -> bool {
+    (-160.0..=60.0).contains(&db)
+}
+
+fn add(to: &mut Sample, sample: Sample) {
+    to[0] += sample[0];
+    to[1] += sample[1];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(mix: &Mix, from: usize, count: usize) -> Vec<[u32; 2]> {
+        let mut samples = vec![[0.0; 2]; count];
+        assert_eq!(
+            mix.read(from as i64, &mut samples),
+            Ok(Read::Samples(count))
+        );
+        samples
+            .into_iter()
+            .map(|sample| sample.map(f32::to_bits))
+            .collect()
+    }
+
+    fn tone(frames: usize, hz: f32, volume: f32) -> Arc<[Sample]> {
+        (0..frames)
+            .map(|i| [(i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * volume; 2])
+            .collect()
+    }
+
+    #[test]
+    fn fade_trim_bus_and_gain_automation_on_the_sample_clock() {
+        let mut cue = Clip::new(vec![[0.5; 2]; 8].into(), 5, "cue");
+        cue.trim = 1..5;
+        cue.fades = [2, 2];
+        cue.gain_keys = Gain {
+            keys: vec![(5, 0.0), (7, -6.0)],
+            steps: true,
+        };
+        let mut bus = Bus::new("cue");
+        bus.into = Some("effects".into());
+        bus.gain = -6.0;
+        let mix = Mix::prepare(Some(9), vec![cue], vec![bus]).unwrap();
+        let mut samples = [[1.0; 2]; 5];
+        assert_eq!(mix.read(5, &mut samples), Ok(Read::Samples(4)));
+        let bus_gain = amplitude(-6.0);
+        assert_eq!(
+            samples,
+            [
+                [0.0; 2],
+                [0.25 * bus_gain; 2],
+                [0.25 * bus_gain * bus_gain; 2],
+                [0.0; 2],
+                [1.0; 2],
+            ]
+        );
+        assert_eq!(mix.read(9, &mut samples), Ok(Read::Over));
+    }
+
+    #[test]
+    fn voice_ducks_music_before_it_starts_and_loud_tone_is_limited() {
+        let mut bed = Clip::new(tone(RATE * 2, 500.0, 0.2), 0, "music");
+        let voice = Clip::new(tone(RATE / 4, 713.0, 0.35), RATE as i64, "voice");
+        let clean = Mix::prepare(Some(2 * RATE as i64), vec![bed.clone()], vec![]).unwrap();
+        let ducked = Mix::prepare(Some(2 * RATE as i64), vec![bed.clone(), voice], vec![]).unwrap();
+        let before = RATE - RATE / 10 + 24;
+        let plain = f32::from_bits(read(&clean, before, 1)[0][0]);
+        let lowered = f32::from_bits(read(&ducked, before, 1)[0][0]);
+        assert!((lowered / plain - amplitude(-8.0)).abs() < 1e-6);
+        assert_eq!(
+            read(&clean, RATE * 9 / 5, 100),
+            read(&ducked, RATE * 9 / 5, 100)
+        );
+
+        bed.samples = tone(RATE * 2, 12_000.0, 1.5);
+        let loud = Mix::prepare(Some(2 * RATE as i64), vec![bed], vec![]).unwrap();
+        let meter = loud.measure().unwrap();
+        assert!(meter.limited && meter.whole.is_finite());
+        assert!(meter.true_peak <= -1.0, "{} dBTP", meter.true_peak);
+    }
+
+    #[test]
+    fn permitted_true_peak_passes_and_the_limiter_attack_is_smooth_across_blocks() {
+        let signal = tone(2 * RATE, 1000.0, amplitude(-1.5));
+        let cue = Clip::new(Arc::clone(&signal), 0, "effects");
+        let mix = Mix::prepare(Some(2 * RATE as i64), vec![cue], vec![]).unwrap();
+        let meter = mix.measure().unwrap();
+        assert!(
+            !meter.limited && (meter.true_peak + 1.5).abs() < 0.04,
+            "{meter:?}"
+        );
+        assert_eq!(
+            read(&mix, RATE - 20, 40),
+            signal[RATE - 20..RATE + 20]
+                .iter()
+                .map(|frame| frame.map(f32::to_bits))
+                .collect::<Vec<_>>()
+        );
+
+        let bed = Clip::new(tone(2 * RATE, 50.0, 0.3), 0, "effects");
+        let edge = RATE + 80;
+        let hit = Clip::new(vec![[1.3; 2]; 200].into(), edge as i64, "effects");
+        let mix = Mix::prepare(Some(2 * RATE as i64), vec![bed, hit], vec![]).unwrap();
+        let attack = read(&mix, edge - 800, 799);
+        let step = attack
+            .windows(2)
+            .map(|pair| (f32::from_bits(pair[1][0]) - f32::from_bits(pair[0][0])).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(step < 0.0035, "attack moved {step} in one sample");
+        let meter = mix.measure().unwrap();
+        assert!(meter.true_peak <= -1.0 && meter.limited, "{meter:?}");
+    }
+
+    #[test]
+    fn a_single_stale_block_does_not_eagerly_rebuild_an_hour() {
+        let clip = Clip::new(tone(RATE, 440.0, 0.3), RATE as i64, "voice");
+        let make = |clip| Mix::prepare(Some(3600 * RATE as i64), vec![clip], vec![]).unwrap();
+        let mut mix = make(clip.clone());
+        read(&mix, RATE, 12);
+        // Keep only block one, as if earlier samples had been evicted.
+        let cache = mix.cache.get_mut().unwrap();
+        cache.bytes -= cache.blocks.remove(&0).unwrap().bytes();
+        mix.replace(make(Clip { gain: -3.0, ..clip }));
+        assert!(mix.kept_bytes() < RATE * 8 * 4);
+        let mut out = [[0.0; 2]; 10];
+        let far = 3590 * RATE as i64;
+        assert_eq!(mix.read_kept(far, &mut out), Ok(Read::Pending));
+        let mut turns = 0;
+        mix.warm(far, || {
+            turns += 1;
+            turns < 2
+        });
+        assert_eq!(mix.read_kept(far, &mut out), Ok(Read::Pending));
+    }
+
+    #[test]
+    fn edits_at_a_block_border_and_seeks_under_twenty_mb_are_sample_exact() {
+        let end = RATE * 63 + 13;
+        let mut bed = Clip::new(tone(RATE / 10, 241.0, 0.18), 0, "music");
+        bed.looped = true;
+        let voice = Clip::new(tone(RATE / 5, 579.0, 0.5), 2 * RATE as i64, "voice");
+        let prepare =
+            |voice: Clip| Mix::prepare(Some(end as i64), vec![bed.clone(), voice], vec![]).unwrap();
+        let mut edited = prepare(voice.clone()).with_cache_limit(20_000_000);
+        let old_late = read(&edited, 62 * RATE, 200);
+        let old_edge = read(&edited, 2 * RATE - 1200, 2400);
+        assert!(edited.kept_bytes() <= 20_000_000);
+        let changed = Clip {
+            gain: -14.0,
+            ..voice
+        };
+        let fresh = prepare(changed.clone());
+        edited.replace(prepare(changed));
+        let whole = read(&fresh, 0, end);
+        for index in (0..=63).rev() {
+            let from = index * RATE;
+            let to = end.min(from + RATE);
+            assert_eq!(
+                read(&edited, from, to - from),
+                whole[from..to],
+                "block {index}"
+            );
+            assert!(edited.kept_bytes() <= 20_000_000);
+        }
+        assert_eq!(read(&edited, 62 * RATE, 200), old_late);
+        assert_ne!(read(&edited, 2 * RATE - 1200, 2400), old_edge);
+    }
+}

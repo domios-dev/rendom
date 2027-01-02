@@ -29,7 +29,7 @@ use rendom_mesh::{
     RetargetSession,
 };
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use rendom_motion::Motion;
 use rendom_output::read_exr_from_reader;
 use rendom_scene::{
@@ -74,6 +74,7 @@ struct SkinnedActor {
     mesh: Arc<Mesh>,
     /// Pre-validated IK constraints in topological/definition order.
     ik: Vec<ActorIk>,
+    walking_ik: OnceCell<Option<[ResolvedIk; 2]>>,
     /// Extra baked clip layers (e.g. hand/finger holds) applied over the running clip and IK.
     layers: Vec<(String, rendom_mesh::Clip)>,
     /// Optional compiled live retargeting session (produces target bone matrices directly on CPU).
@@ -87,6 +88,7 @@ struct SkinnedActor {
     cloth_history: RefCell<Option<(Name, Arc<History>)>>,
     retarget_assets: Option<Digest>,
 }
+
 
 /// Loads a retarget source `.glb`/`.gltf` reusing `cache.meshes` so clip changes in `rendom serve`
 /// never re-read the source rig from disk or rebuild GPU BLASes/shaders.
@@ -1071,6 +1073,7 @@ impl Geometry {
                         group_index: Some(group_index),
                         mesh: m_arc.clone(),
                         ik: actor_ik,
+                        walking_ik: OnceCell::new(),
                         layers: actor_layers,
                         retarget,
                         retarget_assets,
