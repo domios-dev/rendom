@@ -17,13 +17,13 @@ rendom render draft --scene scene.json --range 0f..2f --out out/draft
 
 ## Five values
 
-- `--quality` on `frame`/`sheet`: `clay` (forms at once), `raw` (with `bands`, one shadow), `draft` (default, 540x960), `look`, `final` (1080x1920); sizes turn to the shape of `scene.frame`; differing in `size`, `samples`, `half_size`, `denoise`, `file`.
+- `--quality` on `frame`/`sheet`: `clay` (forms at once), `raw` (with `bands`, one shadow), `draft` (default, 540x960), `look`, `final` (1080x1920); differing in `size`, `samples`, `half_size`, `denoise`, `file`.
 - `render clay|raw|draft|look|final|fast|fast_half --out DIR`: renders or resumes missing/stale frames (`--range`, `--samples N`, `--dry-run`).
 - `--mode` & `--order`: `--mode` defaults to `full` (`gentle` shares the GPU); `--order` defaults to `sequential` (`coarse` samples spread-out frames first).
 - `job status --out DIR` & `doctor`: `job status` reports progress and stale frames; `doctor` checks GPU, ffmpeg, disk, and `engine` version.
 - `export clip --scene scene.json --dir DIR --out clip.mp4`: encodes CFR BT.709 (`--codec` default `h264`, `--crf` default `18`), writes `clip.json`.
 
-The graphics card may be busy; a cold first render takes about 15 s (printing `compiling shaders done/total` on stderr every 3 s), any scene switch takes about a second, and per-card driver caches stay on disk. Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
+Preset sizes turn to the shape of `scene.frame`. The graphics card may be busy; a cold first render takes about 15 s (printing `compiling shaders done/total` on stderr every 3 s), any scene switch takes about a second, and per-card driver caches stay on disk. Watch the exported clip with its sound if you can, else read it as a series (`rendom guide sheets`). More: `rendom guide list qualities`, `rendom help render draft`, `rendom help export clip`.
 
 `render fast` and `render fast_half` share the raster renderer of `play` and `serve`; add `--video clip.mp4` to pipe straight to MP4. Fast draws lit points in fog and adds their light before bloom; camera and solids sample at shutter open while moving grains still streak. Fast caches prepared meshlets under `RENDOM_CACHE/meshlets` (2 GB limit; set `RENDOM_MESHLET_CACHE_BYTES=0` to disable disk caching). To keep scratch files on another drive set `RENDOM_CACHE`, `TEMP` and `TMP` before starting.
 
