@@ -1,6 +1,6 @@
 //! The geometry of `rendom-geometry` behind the border of a frame.
 
-use super::cloth::{self, Histories, History, Sample, hang};
+use super::cloth::{self, Histories, History, hang};
 
 #[path = "bodies.rs"]
 mod bodies;
