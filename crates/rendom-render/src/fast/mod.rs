@@ -599,7 +599,7 @@ impl<'a> Fast<'a> {
         let raster = match preparation {
             Preparation::Picture => self
                 .geometry
-                .raster_data_skip(passes, self.surfaces.skip_rows()),
+                .raster_data_cached(passes, self.surfaces.skip_rows(), self.finish.gpu())?,
             Preparation::ZoneBake => self.geometry.raster_data(passes),
         };
         drop(layout);
@@ -682,8 +682,11 @@ impl<'a> Fast<'a> {
             rest,
         };
         let rasterized = self.surfaces.record_raster(
-            &mut passes, &data, self.collect_hidden_counts || self.view == View::Hidden,
-        );
+            &mut passes,
+            &data,
+            self.finish.gpu(),
+            self.collect_hidden_counts || self.view == View::Hidden,
+        )?;
         let mut view = self.finish.render_view(self.view, self.quality.file);
         let show_hidden = self.view == View::Hidden && rasterized.pyramid.is_some();
         if show_hidden {
@@ -843,8 +846,10 @@ impl<'a> Fast<'a> {
         metadata.samples = Some(4);
         metadata.shot = Some(state.shot.to_string());
         self.cached_state = state_slot;
+        let frame = self.runner.start(passes).map_err(of_card)?;
+        self.geometry.raster_submitted();
         Ok(Started {
-            frame: self.runner.start(passes).map_err(of_card)?,
+            frame,
             metadata,
             output,
             asked,

@@ -1,22 +1,23 @@
 use super::{
-    Abilities, Backend, Command, ConstantBytes, CopyRegion, Input, MeshBuild, Presentation,
-    Screen, Slot, Thing, Use,
+    Abilities, Allocation, Backend, Command, ConstantBytes, CopyRegion, GraphBackend, Input,
+    MeshBuild, Presentation, Screen, Slot, Thing, Use,
 };
 use crate::accel::Kind;
 use crate::{
-    Accel, Answers, Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device,
-    Error, GraphicsPipeline, Image, ImageUsage, InstanceShapes, Kernel, LentImage, Mesh, Overlay,
-    Result, ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
+    Accel, Answers, Binding, Buffer, BufferRequest, Bytes, ColorAttachment, Commands,
+    DepthAttachment, Device, Error, GraphicsPipeline, Image, ImageUsage, InstanceShapes, Kernel,
+    LentImage, Mesh, Overlay, Result, ShapeRef, ShapeTable, Speed, Submission, Swapchain, Ticket,
 };
 use ash::vk;
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Layout, ParamKind, Target};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// An opaque resource held by the commands that use it until their ticket completes.
-pub struct Raw(Resource);
+#[derive(Clone)]
+pub struct Raw(pub(super) Resource);
 
 impl From<&Buffer> for Raw {
     fn from(buffer: &Buffer) -> Self {
@@ -51,10 +52,11 @@ impl From<&GraphicsPipeline> for Raw {
     }
 }
 
-enum Resource {
+#[derive(Clone)]
+pub(super) enum Resource {
     Buffer(Buffer),
     Instances(Buffer, u32),
-    ShapeTable(InstanceShapes),
+    ShapeTable(Arc<InstanceShapes>),
     Image(Image),
     Accel(Accel),
     Kernel(Kernel),
@@ -62,6 +64,56 @@ enum Resource {
 }
 
 impl Raw {
+    /// Child shapes read by a shader when this is an instance scene.
+    pub fn trace_inputs(&self) -> impl Iterator<Item = Raw> + use<> {
+        let scene = match &self.0 {
+            Resource::Accel(accel) if matches!(accel.0.kind, Kind::Instances { .. }) =>
+                Some(accel.clone()),
+            _ => None,
+        };
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let Kind::Instances { shapes, .. } = &scene.as_ref()?.0.kind else { return None };
+            let child = shapes.get(next)?;
+            next += 1;
+            Some(Raw::from(child))
+        })
+    }
+
+    /// Resources read by a build in addition to its explicit instance input.
+    pub fn build_inputs(&self) -> impl Iterator<Item = Raw> + '_ {
+        let (mesh, shapes) = match &self.0 {
+            Resource::Accel(accel) => match &accel.0.kind {
+                Kind::Mesh(mesh) | Kind::DynamicMesh(mesh) | Kind::Packing(mesh) =>
+                    (Some(mesh), &[][..]),
+                Kind::Instances { shapes, .. } => (None, shapes.as_slice()),
+                Kind::Packed => (None, &[][..]),
+            },
+            _ => (None, &[][..]),
+        };
+        mesh.into_iter()
+            .flat_map(|mesh| [Raw::from(&mesh.corners), Raw::from(&mesh.indices)])
+            .chain(shapes.iter().map(Raw::from))
+    }
+
+    /// Resolve a named input while building a pass declaration.
+    pub fn slot(&self, name: &str) -> Result<Slot> {
+        let (program, layout) = match &self.0 {
+            Resource::Kernel(kernel) => (kernel.name(), kernel.layout()),
+            Resource::Pipeline(pipeline) => (pipeline.name(), pipeline.layout()),
+            _ => return Err(Raw::wrong("a compute kernel or graphics pipeline")),
+        };
+        layout.params.iter().position(|p| p.name == name)
+            .map(Slot::from_index)
+            .ok_or_else(|| {
+                Error::new(
+                    "gpu.binding",
+                    format!("{program} has no input '{name}'"),
+                    "Use a name in the program's layout.",
+                )
+            })
+    }
+
     fn wrong(wanted: &str) -> Error {
         Error::new(
             "gpu.resource_kind",
@@ -122,7 +174,7 @@ fn bind(
                 )
             })?;
         *destination = Some(match input {
-            Input::Resource(raw) => match &raw.0 {
+            Input::Resource(raw) | Input::Update(raw) => match &raw.0 {
                 Resource::Buffer(buffer) => Binding::Buffer(buffer.clone()),
                 Resource::Instances(buffer, _) => Binding::Buffer(buffer.clone()),
                 Resource::ShapeTable(table)
@@ -302,23 +354,7 @@ impl Backend for Device {
     }
 
     fn slot(&self, program: &Raw, name: &str) -> Result<Slot> {
-        let (program, layout) = match &program.0 {
-            Resource::Kernel(kernel) => (kernel.name(), kernel.layout()),
-            Resource::Pipeline(pipeline) => (pipeline.name(), pipeline.layout()),
-            _ => return Err(Raw::wrong("a compute kernel or graphics pipeline")),
-        };
-        layout
-            .params
-            .iter()
-            .position(|p| p.name == name)
-            .map(Slot::from_index)
-            .ok_or_else(|| {
-                Error::new(
-                    "gpu.binding",
-                    format!("{program} has no input '{name}'"),
-                    "Use a name in the program's layout.",
-                )
-            })
+        program.slot(name)
     }
 
     fn shapes(&self, shapes: &[Raw]) -> Result<(Raw, Vec<ShapeRef>)> {
@@ -330,7 +366,7 @@ impl Backend for Device {
         );
         let references = (0..shapes.len()).map(|i| table.reference(i)).collect();
         Ok((
-            Raw(Resource::ShapeTable(self.upload_shapes(table)?)),
+            Raw(Resource::ShapeTable(Arc::new(self.upload_shapes(table)?))),
             references,
         ))
     }
@@ -521,20 +557,14 @@ impl Backend for Device {
                 if matches!(on.0, Resource::Kernel(_) | Resource::Pipeline(_)) {
                     return Err(Raw::wrong("a resource that can be read or written"));
                 }
+                if encoder.graph_dependencies {
+                    // Every graph use also goes through the native access tracker.
+                    // Its narrower stage masks and image layouts implement this dependency.
+                    return Ok(());
+                }
                 let (src_stage, src_access) = from.vk();
                 let (dst_stage, dst_access) = to.vk();
-                let barriers = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(src_stage)
-                    .src_access_mask(src_access)
-                    .dst_stage_mask(dst_stage)
-                    .dst_access_mask(dst_access)];
-                encoder.flush();
-                unsafe {
-                    encoder.core.dev.cmd_pipeline_barrier2(
-                        encoder.cb,
-                        &vk::DependencyInfo::default().memory_barriers(&barriers),
-                    );
-                }
+                encoder.add_wait((src_stage, src_access, dst_stage, dst_access));
                 Ok(())
             }
             Command::Stamp => encoder.encode_stamp().map(|_| ()),
@@ -566,6 +596,116 @@ impl Backend for Device {
     }
 }
 
+pub struct AllocationLife(Life);
+
+enum Life {
+    Buffer(Weak<crate::memory::BufferInner>),
+    Image(Weak<crate::memory::ImageInner>),
+    Acceleration(Weak<crate::accel::AccelInner>),
+    Other,
+}
+
+impl GraphBackend for Device {
+    type AllocationLife = AllocationLife;
+
+    fn begin_graph(&self) -> Result<Commands> {
+        let mut commands = self.begin()?;
+        commands.graph_dependencies = true;
+        Ok(commands)
+    }
+
+    fn speed(&self) -> Speed { Device::speed(self) }
+
+    fn has_validation(&self) -> bool { Device::has_validation(self) }
+
+    fn check(&self) -> Result<()> { Device::check(self) }
+
+    fn tick_ms(&self) -> f64 { Device::tick_ms(self) }
+
+    fn has_stamps(&self, encoder: &Commands, count: u32) -> bool {
+        encoder.has_stamps(count)
+    }
+
+    fn wait_answers<'a>(&self, submitted: &'a Arc<Submission>, what: &str) -> Result<&'a Answers> {
+        Device::wait_answers(self, submitted, what)
+    }
+
+    fn name<'a>(&self, resource: &'a Raw) -> &'a str {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.name(),
+            Resource::ShapeTable(table) => table.buffer().name(),
+            Resource::Image(i) => i.name(),
+            Resource::Accel(a) => a.name(),
+            Resource::Kernel(k) => k.name(),
+            Resource::Pipeline(p) => p.name(),
+        }
+    }
+
+    fn allocation(&self, resource: &Raw) -> Allocation {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Allocation::Buffer(b.size()),
+            Resource::Image(i) => Allocation::Image(i.desc()),
+            Resource::Accel(_) => Allocation::Acceleration,
+            _ => Allocation::Other,
+        }
+    }
+
+    fn filled(&self, resource: &Raw) -> bool {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.is_filled(),
+            Resource::Image(i) => i.is_filled(),
+            Resource::Accel(a) => a.is_filled(),
+            _ => false,
+        }
+    }
+
+    fn forget_content(&self, resource: &Raw) {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => b.forget(),
+            Resource::Image(i) => i.forget(),
+            _ => {}
+        }
+    }
+
+    fn is_shared(&self, resource: &Raw) -> bool {
+        resource.buffer().is_ok_and(Buffer::is_shared)
+    }
+
+    fn reuse_buffer(&self, resource: &Raw, request: BufferRequest) -> bool {
+        resource.buffer().is_ok_and(|buffer| self.can_reuse_buffer(buffer, request))
+    }
+
+    fn identity(resource: &Raw) -> usize {
+        match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Arc::as_ptr(&b.0) as usize,
+            Resource::ShapeTable(table) => Arc::as_ptr(&table.buffer().0) as usize,
+            Resource::Image(i) => Arc::as_ptr(&i.0) as usize,
+            Resource::Accel(a) => Arc::as_ptr(&a.0) as usize,
+            Resource::Kernel(k) => Arc::as_ptr(&k.0) as usize,
+            Resource::Pipeline(p) => Arc::as_ptr(&p.0) as usize,
+        }
+    }
+
+    fn allocation_life(&self, resource: &Raw) -> AllocationLife {
+        AllocationLife(match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Life::Buffer(Arc::downgrade(&b.0)),
+            Resource::ShapeTable(table) => Life::Buffer(Arc::downgrade(&table.buffer().0)),
+            Resource::Image(i) => Life::Image(Arc::downgrade(&i.0)),
+            Resource::Accel(a) => Life::Acceleration(Arc::downgrade(&a.0)),
+            _ => Life::Other,
+        })
+    }
+
+    fn allocation_alive(&self, life: &AllocationLife) -> bool {
+        match &life.0 {
+            Life::Buffer(b) => b.strong_count() != 0,
+            Life::Image(i) => i.strong_count() != 0,
+            Life::Acceleration(a) => a.strong_count() != 0,
+            Life::Other => false,
+        }
+    }
+}
+
 impl Use {
     fn vk(self) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
         use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
@@ -579,13 +719,25 @@ impl Use {
                 S::ACCELERATION_STRUCTURE_BUILD_KHR,
                 A::ACCELERATION_STRUCTURE_WRITE_KHR,
             ),
+            Self::BuildUpdate => (
+                S::ACCELERATION_STRUCTURE_BUILD_KHR,
+                A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR,
+            ),
             Self::ShaderRead => (
                 S::COMPUTE_SHADER | S::ALL_GRAPHICS,
                 A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR,
             ),
             Self::ShaderWrite => (S::COMPUTE_SHADER | S::ALL_GRAPHICS, A::SHADER_WRITE),
+            Self::ShaderUpdate => (
+                S::COMPUTE_SHADER | S::ALL_GRAPHICS,
+                A::SHADER_READ | A::SHADER_WRITE,
+            ),
             Self::Color => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
-            Self::Depth => (
+            Self::ColorLoad => (
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+            ),
+            Self::Depth | Self::DepthLoad => (
                 S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
                 A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
             ),

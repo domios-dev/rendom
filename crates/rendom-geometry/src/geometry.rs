@@ -63,7 +63,7 @@ pub struct RasterMeshDraw {
 }
 
 /// One hardware-instanced mesh draw batch for `Build::Copies` referencing a `Build::Mesh` model.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RasterInstancedMeshDraw {
     pub first_triangle: u32,
     /// Number of opaque triangles (`0..solid_count`). Triangles `solid_count..triangle_count` require alpha-mask testing.
@@ -93,8 +93,38 @@ pub struct RasterData {
     /// GPU-resident static Cluster-LOD buffers `(lod_triangles, lod_meshlet_first_tri, Option<lod_meshlet_parts>)`.
     pub lod_meshlets: Option<(BufferId, BufferId, Option<BufferId>)>,
     pub mesh_draws: Vec<RasterMeshDraw>,
-    pub instanced_mesh_draws: Vec<RasterInstancedMeshDraw>,
+    pub instanced_mesh_draws: Arc<[RasterInstancedMeshDraw]>,
+    /// The batch row arrays in order, packed in a persistent buffer when available.
+    pub instanced_mesh_rows: Option<BufferId>,
     pub box_rows: Vec<u32>,
+}
+
+type MeshDrawKey = (u32, u32, u32, u32);
+
+#[derive(Default)]
+struct PreparedRasterRange {
+    mesh_rows: Vec<u32>,
+    box_rows: Vec<u32>,
+    batches: Vec<RasterInstancedMeshDraw>,
+    prototypes: std::collections::HashMap<u32, Option<MeshDrawKey>>,
+}
+
+/// Prepared raster rows for one scene. Active range order is part of the cache key.
+#[derive(Default)]
+pub struct RasterGatherCache {
+    skip_ranges: Vec<(u32, u32)>,
+    order: Vec<[u32; 2]>,
+    ranges: std::collections::HashMap<[u32; 2], PreparedRasterRange>,
+    batches: Arc<[RasterInstancedMeshDraw]>,
+    resident_rows: Option<Buffer>,
+    resident_submitted: bool,
+}
+
+impl RasterGatherCache {
+    /// Marks the current copy rows ready after the graph that writes them has been submitted.
+    pub fn submitted(&mut self) {
+        self.resident_submitted = self.resident_rows.as_ref().is_some_and(Buffer::is_filled);
+    }
 }
 
 /// The time of one sample.
@@ -1490,49 +1520,71 @@ impl Now {
     /// As [`Now::raster_data`], omitting whole row ranges owned by a dedicated instanced pass
     /// (e.g. `FastInstances` / `FastFoliage` drawing copies directly from GPU instance buffers).
     pub fn raster_data_skip(&self, g: &mut Graph, skip_ranges: &[(u32, u32)]) -> RasterData {
+        self.raster_data_using(g, skip_ranges, &mut RasterGatherCache::default(), None)
+            .expect("transient raster gather does not allocate resident buffers")
+    }
+
+    /// Retains instanced copy rows until their range membership, order or model draw changes.
+    pub fn raster_data_cached(
+        &self,
+        g: &mut Graph,
+        skip_ranges: &[(u32, u32)],
+        cache: &mut RasterGatherCache,
+        gpu: &Device,
+    ) -> Result<RasterData> {
+        self.raster_data_using(g, skip_ranges, cache, Some(gpu))
+    }
+
+    fn raster_data_using(
+        &self,
+        g: &mut Graph,
+        skip_ranges: &[(u32, u32)],
+        cache: &mut RasterGatherCache,
+        gpu: Option<&Device>,
+    ) -> Result<RasterData> {
         let moment = self.moment.expect("Now::sample comes before raster_data");
         let now = self.now.unwrap_or_else(|| g.buffer(&self.unused_now));
+        if cache.skip_ranges.as_slice() != skip_ranges {
+            *cache = RasterGatherCache {
+                skip_ranges: skip_ranges.to_vec(),
+                ..Default::default()
+            };
+        }
         let mut mesh_draws = Vec::new();
-        let mut instanced_mesh_draws: Vec<RasterInstancedMeshDraw> = Vec::new();
-        let mut instanced_map: std::collections::HashMap<(u32, u32, u32, u32), usize> =
-            std::collections::HashMap::new();
         let mut box_rows = Vec::new();
-        let copy_info = self.copies_row_info.as_deref();
-        for range in self
-            .landed_ranges
-            .iter()
-            .chain(&self.flying_ranges)
-            .chain(&self.unlit_ranges)
-        {
-            // Skip mirror-only objects (not directly seen by the camera).
+        let mut order = Vec::new();
+        let mut changed = false;
+
+        for range in self.landed_ranges.iter().chain(&self.flying_ranges).chain(&self.unlit_ranges) {
             if (range.seen & CAMERA) == 0 {
                 continue;
             }
-            let r_start = range.first_row;
-            let r_end = range.first_row + range.rows;
-            if skip_ranges
-                .iter()
-                .any(|&(s, e)| r_start >= s && r_end <= e)
-            {
+            let span = [range.first_row, range.first_row + range.rows];
+            if skip_ranges.iter().any(|&(first, end)| span[0] >= first && span[1] <= end) {
                 continue;
             }
+            order.push(span);
+            let plan = cache.ranges.entry(span).or_insert_with(|| {
+                changed = true;
+                self.prepare_raster_range(span, skip_ranges, moment.tick)
+            });
+            if plan.prototypes.iter().any(|(&row, &draw)| self.raster_draw_key(row, moment.tick) != draw) {
+                *plan = self.prepare_raster_range(span, skip_ranges, moment.tick);
+                changed = true;
+            }
+
             let obj_idx = range.object as usize;
             let obj_first = self.objects.get(obj_idx).map_or(range.first_row, |o| o[0]);
             let obj_static = self.static_rows.get(obj_idx).copied().unwrap_or(0);
-            for r in r_start..r_end {
-                if !skip_ranges.is_empty()
-                    && skip_ranges.iter().any(|&(s, e)| r >= s && r < e)
-                {
-                    continue;
-                }
+            for &row in &plan.mesh_rows {
                 if let Some((first_triangle, solid_count, triangle_count, first_corner)) =
-                    self.forms_of.as_ref().and_then(|m| m.draw_for_row(r, moment.tick))
+                    self.raster_draw_key(row, moment.tick)
                 {
-                    let is_static = r.saturating_sub(obj_first) < obj_static;
+                    let is_static = row.saturating_sub(obj_first) < obj_static;
                     let meshlets = if is_static && solid_count == triangle_count {
                         self.forms_of
                             .as_ref()
-                            .and_then(|m| m.meshlet_entry_for_row(r))
+                            .and_then(|m| m.meshlet_entry_for_row(row))
                             .map(|e| RasterMeshletData {
                                 hierarchy: e.hierarchy,
                                 meshlet_first_tri: e.meshlet_first_tri,
@@ -1544,7 +1596,7 @@ impl Now {
                         None
                     };
                     mesh_draws.push(RasterMeshDraw {
-                        row: r,
+                        row,
                         first_triangle,
                         solid_count,
                         triangle_count,
@@ -1552,33 +1604,58 @@ impl Now {
                         is_static,
                         meshlets,
                     });
-                } else if let Some(info) = copy_info.and_then(|v| v.get(r as usize))
-                    && info.first != u32::MAX
-                    && let Some((first_triangle, solid_count, triangle_count, first_corner)) = self
-                        .forms_of
-                        .as_ref()
-                        .and_then(|m| m.draw_for_row(info.first, moment.tick))
-                {
-                    let key = (first_triangle, solid_count, triangle_count, first_corner);
-                    if let Some(&idx) = instanced_map.get(&key) {
-                        instanced_mesh_draws[idx].rows.push(r);
-                    } else {
-                        let idx = instanced_mesh_draws.len();
-                        instanced_map.insert(key, idx);
-                        instanced_mesh_draws.push(RasterInstancedMeshDraw {
-                            first_triangle,
-                            solid_count,
-                            triangle_count,
-                            first_corner,
-                            rows: vec![r],
-                        });
-                    }
-                } else {
-                    box_rows.push(r);
                 }
             }
+            box_rows.extend_from_slice(&plan.box_rows);
         }
-        RasterData {
+
+        if changed || order != cache.order {
+            cache.order = order;
+            let live: std::collections::HashSet<_> = cache.order.iter().copied().collect();
+            cache.ranges.retain(|span, _| live.contains(span));
+            let mut batches: Vec<RasterInstancedMeshDraw> = Vec::new();
+            let mut by_key = std::collections::HashMap::new();
+            for span in &cache.order {
+                for batch in &cache.ranges[span].batches {
+                    let key = (batch.first_triangle, batch.solid_count, batch.triangle_count, batch.first_corner);
+                    let index = *by_key.entry(key).or_insert_with(|| {
+                        let index = batches.len();
+                        batches.push(RasterInstancedMeshDraw {
+                            first_triangle: batch.first_triangle,
+                            solid_count: batch.solid_count,
+                            triangle_count: batch.triangle_count,
+                            first_corner: batch.first_corner,
+                            rows: Vec::new(),
+                        });
+                        index
+                    });
+                    batches[index].rows.extend_from_slice(&batch.rows);
+                }
+            }
+            if batches.as_slice() != cache.batches.as_ref() {
+                cache.batches = batches.into();
+                cache.resident_rows = None;
+                cache.resident_submitted = false;
+            }
+        }
+
+        let instanced_mesh_rows = if let Some(gpu) = gpu.filter(|_| !cache.batches.is_empty()) {
+            if cache.resident_rows.is_none() {
+                let count: usize = cache.batches.iter().map(|batch| batch.rows.len()).sum();
+                cache.resident_rows = Some(gpu.buffer("copy mesh rows", 4 * count as u64, rendom_gpu::Memory::Device)?);
+            }
+            let buffer = cache.resident_rows.as_ref().expect("copy rows allocated");
+            let id = g.buffer(buffer);
+            // A graph built for a frame that failed or was dropped cannot establish the payload.
+            if !cache.resident_submitted {
+                let rows: Vec<_> = cache.batches.iter().flat_map(|batch| batch.rows.iter().copied()).collect();
+                g.upload(id, &rows);
+            }
+            Some(id)
+        } else {
+            None
+        };
+        Ok(RasterData {
             rest: self.graph_rest,
             now,
             planes: self.planes,
@@ -1594,10 +1671,53 @@ impl Now {
             patterns: self.patterns,
             lod_meshlets: self.lod_meshlets,
             mesh_draws,
-            instanced_mesh_draws,
+            instanced_mesh_draws: cache.batches.clone(),
+            instanced_mesh_rows,
             box_rows,
-        }
+        })
     }
+
+    fn raster_draw_key(&self, row: u32, tick: Tick) -> Option<MeshDrawKey> {
+        self.forms_of.as_ref()?.draw_for_row(row, tick)
+    }
+
+    fn prepare_raster_range(&self, [first, end]: [u32; 2], skip_ranges: &[(u32, u32)], tick: Tick) -> PreparedRasterRange {
+        let mut prepared = PreparedRasterRange::default();
+        let mut groups = std::collections::HashMap::new();
+        let copies = self.copies_row_info.as_deref();
+        for row in first..end {
+            if skip_ranges.iter().any(|&(start, end)| row >= start && row < end) {
+                continue;
+            }
+            if self.raster_draw_key(row, tick).is_some() {
+                prepared.mesh_rows.push(row);
+                continue;
+            }
+            let copied = copies.and_then(|rows| rows.get(row as usize))
+                .filter(|info| info.first != u32::MAX)
+                .and_then(|info| *prepared.prototypes.entry(info.first)
+                    .or_insert_with(|| self.raster_draw_key(info.first, tick)));
+            if let Some((first_triangle, solid_count, triangle_count, first_corner)) = copied {
+                let index = *groups.entry((first_triangle, solid_count, triangle_count, first_corner))
+                    .or_insert_with(|| {
+                        let index = prepared.batches.len();
+                        prepared.batches.push(RasterInstancedMeshDraw {
+                            first_triangle,
+                            solid_count,
+                            triangle_count,
+                            first_corner,
+                            rows: Vec::new(),
+                        });
+                        index
+                    });
+                prepared.batches[index].rows.push(row);
+            } else {
+                prepared.box_rows.push(row);
+            }
+        }
+        prepared
+    }
+
 
     /// Gives a buffer with a `uint2` for each ray if [`World::skins`] asks for it: the triangle of the mesh that was met,
     /// and in 16 bits each the shares of its second and third corner. Where no mesh was met it holds anything.
