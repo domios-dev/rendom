@@ -30,7 +30,7 @@ mod views;
 mod wake;
 
 pub use cache::{Cache, CacheStats, MeshCacheCounts};
-pub use fast::FastLodStats;
+pub use fast::{FastLodStats, HiddenCounts};
 pub use fast::light_grid::{
     ProposedZone, ZoneState, ZoneStatus, check_film_light_zones, check_light_zones, propose_light_zones,
 };

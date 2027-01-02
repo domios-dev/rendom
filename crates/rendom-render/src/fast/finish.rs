@@ -221,6 +221,8 @@ impl<'a> Finish<'a> {
         let views = self.views.as_ref().expect("view kernel initialized");
         let view_code = if self.albedo_view {
             crate::views::VIEW_ALBEDO_CODE
+        } else if view.kind == View::Hidden {
+            View::Depth as u32
         } else {
             view.kind as u32
         };
@@ -456,9 +458,10 @@ impl Fast<'_> {
         let (frame, picture) = match started.output {
             FastOutput::Rgba8(rb) => {
                 let bytes = done.bytes(rb).map_err(of_card)?;
-                let pixels = (self.quality.size[0] * self.quality.size[1]) as usize;
+                let [width, height] = self.quality.size;
+                let pixels = width as usize * height as usize;
                 let mut rgb = Vec::with_capacity(pixels * 3);
-                for chunk in bytes.chunks_exact(4) {
+                for chunk in bytes[..pixels * 4].chunks_exact(4) {
                     rgb.push(chunk[0]);
                     rgb.push(chunk[1]);
                     rgb.push(chunk[2]);
@@ -483,6 +486,7 @@ impl Fast<'_> {
                 pack(&done, layers, started.metadata, self.quality.size)?
             }
         };
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok(Drawn {
             frame,
             picture,
@@ -510,6 +514,7 @@ impl Fast<'_> {
             ));
         };
         let img = take_gpu_image(target)?;
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok((img, done.report))
     }
 
@@ -534,6 +539,7 @@ impl Fast<'_> {
         let used = self.quality.size[0] as usize * self.quality.size[1] as usize * 4;
         out.clear();
         out.extend_from_slice(&bytes[..used]);
+        self.last_hidden_counts = super::HiddenCounts::read(&done, started.hidden_counts)?;
         Ok(done.report)
     }
 }

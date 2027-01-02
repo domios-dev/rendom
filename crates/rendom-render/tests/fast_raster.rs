@@ -2389,9 +2389,9 @@ fn foliage_copies_high_above_ground_stay_visible_in_plain_fast_and_gouache() {
         hits
     };
 
-    for (label, with_gouache) in [("plain fast", false), ("gouache fast", true)] {
-        let path = dir.path().join(if with_gouache { "gouache.json" } else { "plain.json" });
-        std::fs::write(&path, build_scene(with_gouache).to_string()).unwrap();
+    let draw = |authored: serde_json::Value| {
+        let path = dir.path().join("scene.json");
+        std::fs::write(&path, authored.to_string()).unwrap();
         let scene = Scene::load_file(&path).unwrap();
         let film = Film { scene: &scene, time: &time, folder: dir.path(), rows: None };
         let q = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
@@ -2400,10 +2400,27 @@ fn foliage_copies_high_above_ground_stay_visible_in_plain_fast_and_gouache() {
         let s = r.start(0).unwrap();
         let mut rgba = Vec::new();
         r.finish_rgba8(s, &mut rgba).unwrap();
+        rgba
+    };
+
+    for (label, with_gouache) in [("plain fast", false), ("gouache fast", true)] {
+        let rgba = draw(build_scene(with_gouache));
         let tree_px = count_non_sky(&rgba);
         assert!(
             tree_px >= 400,
             "{label}: high-altitude (z=+72m) rendom.foliage/1 Build::Copies disappeared (only {tree_px} non-sky px)"
+        );
+
+        let mut mirror_only = build_scene(with_gouache);
+        mirror_only["objects"][1]["seen"] = json!("mirror");
+        let mirror_rgba = draw(mirror_only.clone());
+        mirror_only["objects"].as_array_mut().unwrap().pop();
+        let clear_rgba = draw(mirror_only);
+        // The upper picture contains sky and the camera-visible canopies, above the ground shadows.
+        let sky = 320 * 140 * 4;
+        assert!(
+            mirror_rgba[..sky] == clear_rgba[..sky],
+            "{label}: mirror-only foliage reached the camera picture"
         );
     }
     GPU.check().unwrap();
