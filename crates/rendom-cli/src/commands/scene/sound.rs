@@ -820,6 +820,38 @@ fn gain_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<film::Gain, E
     Ok(film::Gain { keys, steps })
 }
 
+/// A short-lived WAV for the video writer. It stays available until the mux
+/// finishes, including on Windows, where an open file can prevent replacement.
+pub(crate) struct VideoTrack {
+    _folder: tempfile::TempDir,
+    pub path: PathBuf,
+}
+
+pub(crate) fn video_track(
+    snapshot: &Snapshot,
+    scene_path: &Path,
+    start: u32,
+    stop: u32,
+) -> Result<Option<VideoTrack>, Error> {
+    if snapshot.film().scene.sounds.is_empty() {
+        return Ok(None);
+    }
+    let prepared = prepare(snapshot, scene_path)?;
+    let rate = snapshot.film().time.rate;
+    let from = rate.frame_to_tick(i64::from(start)).0;
+    let count = rate.frame_to_tick(i64::from(stop - start)).0;
+    let folder = tempfile::Builder::new()
+        .prefix("rendom-mix-")
+        .tempdir()
+        .map_err(|why| Error::new(Failure::Refused, "sound.temp", why.to_string(), NEXT))?;
+    let path = folder.path().join("mix.wav");
+    write_wav(&prepared.mix, from, count, &path)?;
+    Ok(Some(VideoTrack {
+        _folder: folder,
+        path,
+    }))
+}
+
 /// Write exactly the requested film slice. A frame range may extend past the
 /// film clock by a fraction of a frame, in which case its audio ends in silence.
 pub(crate) fn write_wav(mix: &Mix, from: i64, count: i64, path: &Path) -> Result<(), Error> {

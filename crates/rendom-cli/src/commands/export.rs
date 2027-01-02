@@ -9,7 +9,7 @@ use crate::commands::{
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Envelope, Error, Failure};
 use rendom_output::{
-    VideoCodec, VideoConfig, VideoEncoder, encode_png_sequence_to_video, frame_file_size, read_exr,
+    VideoCodec, VideoConfig, VideoEncoder, frame_file_size, read_exr,
 };
 use rendom_render::{FileFormat, Quality};
 use rendom_sheet::{ClipMetadata, ClipQuality};
@@ -24,7 +24,7 @@ const EXPORT_CLIP_ARGS: &[Arg] = &[
         required: false,
         unit: "path",
         default: "scene.json in this folder (optional when --time is given)",
-        about: "Scene JSON file (for the scene revision and the time file beside it).",
+        about: "Scene JSON file providing the scene revision, default time and automatic AAC mix.",
     },
     Arg {
         name: "--dir",
@@ -196,6 +196,12 @@ impl Asked {
         while let Some(word) = iter.next() {
             match word.as_str() {
                 "--json" => continue,
+                "--sound" => {
+                    return Err(usage_error(
+                        "--sound belongs to rendom play; use rendom export clip --scene scene.json --dir DIR to include the scene cues automatically",
+                        usage,
+                    ));
+                }
                 "--dry-run" => {
                     dry_run = true;
                     continue;
@@ -267,7 +273,23 @@ impl Asked {
 }
 
 fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
-    let loaded_time = load_time(asked.scene.as_deref(), asked.time.as_deref(), usage)?;
+    let scene = asked.scene.as_deref();
+    // Cue-free exports only need the frame sequence and clock. In particular,
+    // a clip can still be encoded after the original scene has been moved.
+    let sound_scene = scene.filter(|path| {
+        super::read_text(path, usage)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|mut scene| scene.as_object_mut()?.remove("sounds"))
+            .is_some_and(|cues| !cues.as_array().is_some_and(Vec::is_empty))
+    });
+    let (snapshot, loaded_time) = match sound_scene {
+        Some(path) if !asked.dry_run => {
+            let (snapshot, _, time) = crate::load::preview_file(path, asked.time.as_deref(), usage)?;
+            (Some((snapshot, path)), time)
+        }
+        _ => (None, load_time(scene, asked.time.as_deref(), usage)?),
+    };
     let time = &loaded_time.time;
 
     let prelim_dir = asked.dir.clone().unwrap_or_else(|| {
@@ -413,6 +435,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
             "clip_json": shown(&clip_json_path),
             "codec": codec_label(asked.codec),
             "crf": asked.crf,
+            "sound": sound_scene.is_some(),
             "source_format": format_extension(file_format),
             "metadata": metadata,
             "duration_seconds": metadata.duration_seconds(),
@@ -458,8 +481,14 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         ),
     );
 
+    let audio = if let Some((snapshot, path)) = &snapshot {
+        super::scene::sound::video_track(snapshot, path, start_frame, end_frame)?
+    } else {
+        None
+    };
+    let wav = audio.as_ref().map(|track| track.path.as_path());
     if matches!(file_format, FileFormat::Exr) {
-        let mut encoder = VideoEncoder::start(&out_path, config).map_err(of_output)?;
+        let mut encoder = VideoEncoder::start_with_audio(&out_path, config, wav).map_err(of_output)?;
         for frame in start_frame..end_frame {
             let path = frame_file_path(&prelim_dir, frame, file_format);
             let exr = read_exr(&path).map_err(of_output)?;
@@ -476,7 +505,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         encoder.finish().map_err(of_output)?;
     } else {
         let pattern = prelim_dir.join("f_%05d.png");
-        encode_png_sequence_to_video(&pattern, start_frame, &out_path, config)
+        config.encode_png_sequence_with_audio(&pattern, start_frame, &out_path, wav)
             .map_err(of_output)?;
     }
 
@@ -504,6 +533,7 @@ fn execute(asked: &Asked, usage: &str) -> Result<(Value, Vec<String>), Error> {
         "clip_json": shown(&written_sidecar),
         "codec": codec_label(asked.codec),
         "crf": asked.crf,
+        "sound": wav.is_some(),
         "metadata": metadata,
         "probe": probed,
         "duration_seconds": metadata.duration_seconds(),
