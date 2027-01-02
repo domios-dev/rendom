@@ -103,6 +103,9 @@ fn one_minute_with_ten_bodies_and_twenty_channels_fits_the_machine_budget() {
             })
             .collect(),
     );
+    for i in 1..=20 {
+        scene["looks"][format!("signal{i}")] = json!({"kind":"light.small"});
+    }
     scene["shots"][0]["to"] = json!(60);
     scene["shots"][0]["camera"]
         .as_array_mut()
@@ -126,7 +129,7 @@ fn one_minute_with_ten_bodies_and_twenty_channels_fits_the_machine_budget() {
     }
     text.push_str(
         "for i = 1,20 do
-    track('signal' .. i, function(t) return 7 + 2 * wobble(7 * t) end)
+    track('signal' .. i .. '.strength', function(t) return 7 + 2 * wobble(7 * t) end)
 end",
     );
     let machine = Vm::new(false).unwrap();
@@ -146,4 +149,114 @@ end",
     assert_eq!(last.values.len(), 20);
     assert_eq!(snapshot.strike("walk9.starts").unwrap().seconds(), 9.0);
     eprintln!("one-minute film used {checkpoints} VM and host checkpoints");
+}
+
+#[test]
+fn channels_refuse_unknown_targets_values_ranges_and_memory() {
+    let vm = Vm::new(false).unwrap();
+    let prefix = "actor('box'):stand { name = 'arrival' }\n";
+    for (line, code) in [
+        (
+            "track('glwo.strength', function() return 7 end)",
+            "script.unknown_name",
+        ),
+        (
+            "track('glow.strenght', function() return 7 end)",
+            "script.unknown_name",
+        ),
+        (
+            "track('box.yaw', function() return 7 end)",
+            "script.unknown_name",
+        ),
+        (
+            "track('glow.strength', function(t) return t < 9 and 7 or -5 end)",
+            "look.outside_range",
+        ),
+        (
+            "local n=0; track('glow.strength', function() n+=0.1; return n end)",
+            "script.track_memory",
+        ),
+        ("thing('box'):place(10)", "perform.outside"),
+    ] {
+        let refusal = run(&vm, &format!("{prefix}{line}")).unwrap_err();
+        assert_eq!(refusal.code, code, "{line}");
+        assert_eq!(refusal.place.unwrap().line, 2, "{line}");
+    }
+}
+
+#[test]
+fn thing_keys_keep_the_same_order_in_independent_luau_processes() {
+    const CHILD: &str = "RENDOM_TEST_DIRECTED_THING_KEYS";
+    const TEST: &str = "film::tests::thing_keys_keep_the_same_order_in_independent_luau_processes";
+    if std::env::var_os(CHILD).is_some() {
+        let mut scene: Json = serde_json::from_str(example("json scene")).unwrap();
+        scene["objects"] = Json::Array(
+            (0..8)
+                .map(|i| {
+                    json!({
+                        "name": format!("body{i}"), "class": "block", "look": "blue",
+                        "at": [0, 3 * i, 0.3], "size": [0.6, 0.6, 0.6]
+                    })
+                })
+                .collect(),
+        );
+        scene["shots"][0]["camera"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+        let time = FilmTime::read("time.json", example("json time")).unwrap();
+        let draft = Draft::new(SceneId::of(0, &scene, &time), scene, time, Path::new(".")).unwrap();
+        let solid = Solid::prepare_draft(&draft).unwrap();
+        let mut play = Play::new(draft, &solid).unwrap();
+        let text = r#"
+            local keys = {}
+            for i = 0,7 do
+                local label = 'body' .. i
+                assert(actor(label) == thing(label))
+                keys[thing(label)] = true
+            end
+            local at = 0
+            for body in keys do
+                body:stand {name = body.name, from = at}
+                at += 0.5
+            end
+        "#;
+        film_script(
+            &Source {
+                api: 1,
+                file: "keys.luau",
+                text,
+            },
+            &mut play,
+        )
+        .unwrap();
+        let film = play.finish().unwrap();
+        let bytes = serde_json::to_vec(&film.film().time.strikes).unwrap();
+        assert_eq!(film.film().time.strikes.0.len(), 16);
+        println!("thing-key-digest {}", Digest::of(&bytes));
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let digests: std::collections::BTreeSet<_> = (0..6)
+        .map(|_| {
+            let result = std::process::Command::new(&exe)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                result.status.success(),
+                "{stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("thing-key-digest "))
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(digests.len(), 1, "{digests:?}");
 }

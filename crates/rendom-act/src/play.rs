@@ -216,6 +216,16 @@ impl<'s> Play<'s> {
         self.draft.scene()
     }
 
+    /// The first tick outside the film.
+    pub fn end(&self) -> Tick {
+        self.draft.time().end
+    }
+
+    /// Work a declaration can do against the authored bodies and preceding acts.
+    pub fn act_work(&self) -> usize {
+        32 + self.objects.len() + self.made.0.len() / 2
+    }
+
     /// Declares an act and returns its real start and end as soon as its path is known.
     pub fn act(&mut self, act: Act, place: &Place) -> Result<Span, Error> {
         self.declare(act, place, None)

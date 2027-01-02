@@ -596,12 +596,13 @@ struct FilmSource {
     file: String,
     text: String,
     api: u32,
+    name: Option<Name>,
 }
 
 impl FilmSource {
     fn read(path: std::path::PathBuf, file: String, api: u32) -> Result<Self, Error> {
         let text = crate::commands::script::read_script(&crate::commands::shown(&path))?;
-        Ok(Self { path, file, text, api })
+        Ok(Self { path, file, text, api, name: None })
     }
 }
 
@@ -624,13 +625,16 @@ fn film_sources(draft: rendom_scene::Draft) -> Result<(rendom_scene::Draft, Vec<
                 format!("script {file:?} is spelled {spelling:?} on disk"),
                 "match the spelling of the script on disk"));
         }
-        let script = FilmSource::read(draft.folder().join(file), file.into(), script.api())?;
-        bytes = bytes.saturating_add(script.text.len());
+        let mut script_file = FilmSource::read(draft.folder().join(file), file.into(), script.api())?;
+        if let rendom_scene::Script::Named(named) = script {
+            script_file.name = Some(named.name.clone());
+        }
+        bytes = bytes.saturating_add(script_file.text.len());
         if bytes > rendom_script::MAX_FILE_BYTES {
             return Err(Error::new(Failure::Refused, "script.too_much",
                 "the film's scripts total more than 64 MiB", "reduce the total size of the scripts"));
         }
-        scripts.push(script);
+        scripts.push(script_file);
     }
     let id = draft.id().digest;
     let version = rendom_script::direction_version();
@@ -649,11 +653,11 @@ fn direct(
     }
     let vm = rendom_script::Vm::new(untrusted)?;
     for item in scripts {
-        vm.film_script(&rendom_script::Source {
+        vm.named_film_script(&rendom_script::Source {
             file: &item.file,
             text: item.text.trim_start_matches('\u{feff}'),
             api: item.api,
-        }, play)?;
+        }, item.name.as_ref(), play)?;
     }
     Ok(())
 }

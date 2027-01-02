@@ -1,6 +1,6 @@
-use crate::Source;
 use crate::vm::{Vm, Work, charge, current_line, diagnose, finite, refused, strict};
-use mlua::{AnyUserData, Function, Lua, Table, UserData, UserDataFields, UserDataMethods, Value};
+use crate::{Source, thing};
+use mlua::{Function, LightUserData, Lua, Table, Value};
 use rendom_act::{Play, Span};
 use rendom_core::{Digest, Error, Name, Place, Tick, When, random};
 use rendom_scene::{Act, Deed, Goal};
@@ -15,14 +15,33 @@ impl Vm {
     /// Add a script's acts and sampled channels to a performance in declaration order.
     /// Discard the unfinished performance if this returns an error.
     pub fn film_script(&self, source: &Source<'_>, play: &mut Play<'_>) -> Result<(), Error> {
+        self.named_film_script(source, None, play)
+    }
+
+    /// Direct a scene declaration with its authored script name as the prefix for unnamed acts.
+    pub fn named_film_script(
+        &self,
+        source: &Source<'_>,
+        script: Option<&Name>,
+        play: &mut Play<'_>,
+    ) -> Result<(), Error> {
         let seed = play.scene().seed;
+        let end = play.end();
         let play = RefCell::new(play);
         let declarations = Cell::new(0);
         let track_seed = Cell::new(0);
-        let act_prefix = format!(
-            "script_{}",
-            &Digest::of(source.file.as_bytes()).to_string()[..16]
-        );
+        let act_prefix = match script {
+            Some(name) if name.as_str().contains(['.', '/']) => format!(
+                "script_{}_{}",
+                name.as_str().replace(['.', '/'], "_"),
+                &Digest::of(name.as_str().as_bytes()).to_string()[..16],
+            ),
+            Some(name) => format!("script_{name}"),
+            None => format!(
+                "script_{}",
+                &Digest::of(source.file.as_bytes()).to_string()[..16]
+            ),
+        };
         self.run(source, |lua, env, scope| {
             let play = &play;
             let file = source.file;
@@ -30,15 +49,19 @@ impl Vm {
             let act_prefix = &act_prefix;
             let track_seed = &track_seed;
             let host = lua.create_table()?;
+            let things = lua.create_table()?;
+            let places = things.clone();
             host.raw_set(
                 "place",
-                scope.create_function(move |lua, (thing, seconds): (AnyUserData, f64)| {
-                    let name = thing.borrow::<Thing>()?.0.clone();
+                scope.create_function(move |lua, (thing, seconds): (LightUserData, f64)| {
+                    let name = name_of(&places, thing)?;
                     let tick = Tick::from_seconds(finite(seconds)?);
-                    let world = play
-                        .try_borrow_mut()
-                        .map_err(|_| in_track())?
-                        .place_of_at(&name, tick, &location(lua, file))
+                    if !(0.0..end.seconds()).contains(&seconds) || tick >= end {
+                        return Err(fault("perform.outside", format!("the film has no place at {seconds} s")));
+                    }
+                    let mut play = play.try_borrow_mut().map_err(|_| in_track())?;
+                    charge(lua, 64 + play.act_work())?;
+                    let world = play.place_of_at(&name, tick, &location(lua, file))
                         .map_err(mlua::Error::external)?;
                     let place = lua.create_table()?;
                     place.raw_set("middle", lua.create_sequence_from(world.middle)?)?;
@@ -47,92 +70,101 @@ impl Vm {
                     Ok(place)
                 })?,
             )?;
+            let walkers = things.clone();
             host.raw_set(
                 "walk_to",
                 scope.create_function(
-                    move |lua, (actor, to, opts): (AnyUserData, Value, Option<Table>)| {
+                    move |lua, (actor, to, opts): (LightUserData, Value, Option<Table>)| {
                         let opts = opts.unwrap_or(lua.create_table()?);
                         options(&opts, "walk_to", &["name", "from", "stop", "pace", "by"])?;
-                        let to = goal(lua, to)?;
+                        let to = goal(lua, &walkers, to)?;
                         let mut by = Vec::new();
                         if let Some(path) = opts.raw_get::<Option<Table>>("by")? {
                             let count = path.raw_len();
                             Work::Places.charge(lua, count)?;
                             sequence(lua, &path, count)?;
                             for i in 1..=count {
-                                by.push(goal(lua, path.raw_get(i)?)?);
+                                by.push(goal(lua, &walkers, path.raw_get(i)?)?);
                             }
                         }
                         let stop = optional_number(&opts, "stop")?.unwrap_or(0.0);
                         let pace = optional_number(&opts, "pace")?;
+                        let play = &mut *play.try_borrow_mut().map_err(|_| in_track())?;
+                        charge(lua, play.act_work().saturating_mul(1 + by.len()))?;
                         let deed = Deed::WalkTo { to, by, stop, pace };
-                        let act = act(&opts, &actor, deed, declarations, act_prefix)?;
-                        let span = play
-                            .try_borrow_mut()
-                            .map_err(|_| in_track())?
-                            .act(act, &location(lua, file))
+                        let act = act(&opts, name_of(&walkers, actor)?, deed, declarations, act_prefix)?;
+                        let span = play.act(act, &location(lua, file))
                             .map_err(mlua::Error::external)?;
                         span_table(lua, span)
                     },
                 )?,
             )?;
+            let standers = things.clone();
             host.raw_set(
                 "stand",
                 scope.create_function(
-                    move |lua, (actor, opts): (AnyUserData, Option<Table>)| {
+                    move |lua, (actor, opts): (LightUserData, Option<Table>)| {
                         let opts = opts.unwrap_or(lua.create_table()?);
                         options(&opts, "stand", &["name", "from", "at", "face"])?;
                         let at = opts
                             .raw_get::<Option<Value>>("at")?
-                            .map(|value| goal(lua, value))
+                            .map(|value| goal(lua, &standers, value))
                             .transpose()?;
                         let face = opts
                             .raw_get::<Option<Value>>("face")?
-                            .map(|value| goal(lua, value))
+                            .map(|value| goal(lua, &standers, value))
                             .transpose()?;
+                        let play = &mut *play.try_borrow_mut().map_err(|_| in_track())?;
+                        charge(lua, play.act_work())?;
                         let act = act(
                             &opts,
-                            &actor,
+                            name_of(&standers, actor)?,
                             Deed::Stand { at, face },
                             declarations,
                             act_prefix,
                         )?;
-                        let span = play
-                            .try_borrow_mut()
-                            .map_err(|_| in_track())?
-                            .act(act, &location(lua, file))
+                        let span = play.act(act, &location(lua, file))
                             .map_err(mlua::Error::external)?;
                         span_table(lua, span)
                     },
                 )?,
             )?;
+            for word in ["look_at", "play"] {
+                host.raw_set(word, lua.create_function(move |_, _: mlua::MultiValue| {
+                    Err::<(), _>(fault("scene.not_yet", format!("{word} is not available in film scripts yet")))
+                })?)?;
+            }
+            let fields = lua.create_table()?;
+            let names = things.clone();
+            fields.raw_set("__index", lua.create_function(move |_, (handle, key): (LightUserData, String)| {
+                let name = thing::name(&names, handle)?;
+                if key == "name" {
+                    Ok(Value::String(name))
+                } else {
+                    host.raw_get::<Option<Value>>(key.as_str())?.ok_or_else(|| fault(
+                        "script.unknown_name",
+                        format!("unknown thing field {key:?}. Use name, place, walk_to, stand, look_at or play."),
+                    ))
+                }
+            })?)?;
+            fields.set_readonly(true);
+            lua.set_type_metatable::<LightUserData>(Some(fields));
             for word in ["actor", "thing"] {
-                let host = host.clone();
-                env.raw_set(
-                    word,
-                    scope.create_function(move |lua, name: String| {
-                        let play = play.try_borrow().map_err(|_| in_track())?;
-                        let name = Name::new(&name).map_err(mlua::Error::external)?;
-                        let objects = &play.scene().objects;
-                        if !objects.iter().any(|object| object.name == name) {
-                            let nearest = rendom_layout::nearest_names(
-                                name.as_str(),
-                                objects.iter().map(|object| object.name.as_str()),
-                                5,
-                            );
-                            return Err(fault(
-                                "script.unknown_name",
-                                format!(
-                                    "unknown {word} {name:?}. Nearby names are {}.",
-                                    nearest.join(", ")
-                                ),
-                            ));
-                        }
-                        let handle = lua.create_userdata(Thing(name, word == "actor"))?;
-                        handle.set_user_value(host.clone())?;
-                        Ok(handle)
-                    })?,
-                )?;
+                let names = things.clone();
+                env.raw_set(word, scope.create_function(move |lua, name: String| {
+                    let play = play.try_borrow().map_err(|_| in_track())?;
+                    let objects = &play.scene().objects;
+                    charge(lua, objects.len().max(1))?;
+                    if !objects.iter().any(|object| object.name.as_str() == name) {
+                        let nearest = rendom_layout::nearest_names(
+                            &name, objects.iter().map(|object| object.name.as_str()), 5,
+                        );
+                        return Err(fault("script.unknown_name", format!(
+                            "unknown {word} {name:?}. Nearby names are {}.", nearest.join(", ")
+                        )));
+                    }
+                    thing::handle(&names, &name)
+                })?)?;
             }
             env.raw_set(
                 "track",
@@ -140,31 +172,23 @@ impl Vm {
                     move |lua, (key, function, opts): (String, Function, Option<Table>)| {
                         let steps = if let Some(opts) = opts {
                             options(&opts, "track", &["steps"])?;
-                            opts.raw_get::<Option<bool>>("steps")?.unwrap_or(false)
+                            match opts.raw_get("steps")? {
+                                Value::Nil => false,
+                                Value::Boolean(steps) => steps,
+                                _ => return Err(fault("script.run", "give steps as true or false")),
+                            }
                         } else {
                             false
                         };
                         let name = Name::new(&key).map_err(mlua::Error::external)?;
+                        let place = location(lua, file);
+                        let mut play = play.try_borrow_mut().map_err(|_| in_track())?;
+                        charge(lua, play.act_work())?;
+                        let check = track_check(play.scene(), &name).map_err(mlua::Error::external)?;
                         let before = track_seed.replace(key_words(key.as_bytes())[0]);
-                        let mut count = 0;
-                        let result = play.try_borrow_mut().map_err(|_| in_track())?.channel_at(
-                            name,
-                            steps,
-                            |tick| {
-                                count += 1;
-                                let sample = || -> mlua::Result<f32> {
-                                    Work::Rows.check(count)?;
-                                    charge(lua, 1)?;
-                                    number(function.call::<Value>(tick.seconds())?).and_then(scalar)
-                                };
-                                sample().map_err(|error| {
-                                    diagnose(source, &error, current_line(lua).unwrap_or(1))
-                                })
-                            },
-                            &location(lua, file),
-                        );
+                        let result = sample_track(lua, source, &mut play, name, steps, function, &place, check);
                         track_seed.set(before);
-                        result.map_err(mlua::Error::external)
+                        result
                     },
                 )?,
             )?;
@@ -213,57 +237,223 @@ impl Vm {
     }
 }
 
-struct Thing(Name, bool);
+enum TrackCheck {
+    Look(Name, rendom_scene::Look),
+    Knob(rendom_core::Knob),
+    Number,
+}
 
-impl UserData for Thing {
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("name", |_, thing| Ok(thing.0.as_str().to_owned()));
-    }
-
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_function("place", |_, (thing, at): (AnyUserData, f64)| {
-            let host = thing.user_value::<Table>()?;
-            host.raw_get::<Function>("place")?
-                .call::<Table>((thing, at))
-        });
-        methods.add_function(
-            "walk_to",
-            |_, (actor, to, opts): (AnyUserData, Value, Option<Table>)| {
-                actor_method(&actor, "walk_to")?.call::<Table>((actor, to, opts))
-            },
-        );
-        methods.add_function("stand", |_, (actor, opts): (AnyUserData, Option<Table>)| {
-            actor_method(&actor, "stand")?.call::<Table>((actor, opts))
-        });
-        for word in ["look_at", "play"] {
-            methods.add_method(word, move |_, _, _: mlua::MultiValue| {
-                Err::<(), _>(fault(
-                    "scene.not_yet",
-                    format!("{word} is not available in film scripts yet"),
-                ))
-            });
+impl TrackCheck {
+    fn range(&self, channel: &Name, low: f32, high: f32) -> Result<(), Error> {
+        for value in [low, high] {
+            match self {
+                Self::Look(name, look) => {
+                    rendom_look::look_block(name, look, &[(channel.clone(), value)].into())?;
+                }
+                Self::Knob(knob) => {
+                    knob.setting(Some(rendom_core::Setting::Number(value)))?;
+                }
+                Self::Number => {}
+            }
         }
-        methods.add_meta_method(mlua::MetaMethod::Index, |_, _, key: String| {
-            Err::<Value, _>(fault(
-                "script.unknown_name",
-                format!(
-                    "unknown thing field {key:?}. Use name, place, walk_to, stand, look_at or play."
-                ),
-            ))
-        });
+        Ok(())
     }
 }
 
-fn actor_method(actor: &AnyUserData, method: &str) -> mlua::Result<Function> {
-    if !actor.borrow::<Thing>()?.1 {
-        return Err(fault("script.run", "use actor to give a thing an act"));
+fn track_check(scene: &rendom_scene::Scene, channel: &Name) -> Result<TrackCheck, Error> {
+    if scene.tracks.contains_key(channel) {
+        return Ok(TrackCheck::Number);
     }
-    actor.user_value::<Table>()?.raw_get(method)
+    let own = |name: &Name| {
+        channel
+            .as_str()
+            .strip_prefix(name.as_str())?
+            .strip_prefix('.')
+    };
+    let unknown = |what: &str, name: &str, candidates: Vec<&str>| {
+        let near = rendom_layout::nearest_names(name, candidates.into_iter(), 5);
+        refused(
+            "script.unknown_name",
+            format!(
+                "unknown {what} {name:?}. Nearby names are {}.",
+                near.join(", ")
+            ),
+        )
+    };
+    if let Some((name, look, field)) = scene
+        .looks
+        .iter()
+        .filter_map(|(name, look)| own(name).map(|field| (name, look, field)))
+        .max_by_key(|(name, _, _)| name.as_str().len())
+    {
+        let knobs = rendom_look::knobs(look.kind.as_str());
+        if knobs.iter().any(|knob| knob.name.as_ref() == field)
+            || look.values.keys().any(|key| key.as_str() == field)
+        {
+            return Ok(TrackCheck::Look(name.clone(), look.clone()));
+        }
+        return Err(unknown(
+            "look value",
+            field,
+            knobs.iter().map(|knob| knob.name.as_ref()).collect(),
+        ));
+    }
+    if let Some((object, field)) = scene
+        .objects
+        .iter()
+        .filter_map(|object| own(&object.name).map(|field| (object, field)))
+        .max_by_key(|(object, _)| object.name.as_str().len())
+    {
+        if let Some((shape, _)) = scene.shape_of(object, &Default::default())? {
+            let names = shape.values.iter().map(|knob| knob.name.as_ref()).collect();
+            let found = shape.values.iter().find(|knob| knob.name.as_ref() == field);
+            return found
+                .cloned()
+                .map(TrackCheck::Knob)
+                .ok_or_else(|| unknown("field value", field, names));
+        }
+        if let rendom_scene::Build::Mesh { ik, .. } = &object.build {
+            const MOTION: &[&str] = &["clip", "time", "pace", "phase"];
+            const GOAL: &[&str] = &["x", "y", "z", "weight", "pole.x", "pole.y", "pole.z"];
+            if MOTION.contains(&field) {
+                return Ok(TrackCheck::Number);
+            }
+            if let Some(goal) = field.strip_prefix("ik.") {
+                for limb in ik {
+                    if let Some(axis) = goal
+                        .strip_prefix(limb.name.as_str())
+                        .and_then(|part| part.strip_prefix('.'))
+                    {
+                        return if GOAL.contains(&axis) {
+                            Ok(TrackCheck::Number)
+                        } else {
+                            Err(unknown("limb value", axis, GOAL.to_vec()))
+                        };
+                    }
+                }
+                return Err(unknown(
+                    "limb",
+                    goal,
+                    ik.iter().map(|limb| limb.name.as_str()).collect(),
+                ));
+            }
+            return Err(unknown("thing value", field, MOTION.to_vec()));
+        }
+        return Err(unknown("thing value", field, Vec::new()));
+    }
+    if let Some(field) = channel.as_str().strip_prefix("picture.")
+        && let Some(picture) = scene.film.picture.as_deref()
+    {
+        if let Some(style) = rendom_look::styles::STYLES
+            .iter()
+            .find(|style| style.name == picture)
+        {
+            return style
+                .knobs
+                .iter()
+                .find(|knob| knob.name.as_ref() == field)
+                .cloned()
+                .map(TrackCheck::Knob)
+                .ok_or_else(|| {
+                    unknown(
+                        "picture value",
+                        field,
+                        style.knobs.iter().map(|knob| knob.name.as_ref()).collect(),
+                    )
+                });
+        }
+        if scene.film.picture_file().is_some()
+            && scene
+                .film
+                .picture_values
+                .keys()
+                .any(|name| name.as_str() == field)
+        {
+            return Ok(TrackCheck::Number);
+        }
+    }
+    let names = scene
+        .looks
+        .keys()
+        .map(Name::as_str)
+        .chain(scene.objects.iter().map(|object| object.name.as_str()))
+        .chain(scene.tracks.keys().map(Name::as_str))
+        .collect();
+    Err(unknown(
+        "track target",
+        channel.as_str().split('.').next().unwrap_or_default(),
+        names,
+    ))
+}
+
+fn sample_track(
+    lua: &Lua,
+    source: &Source<'_>,
+    play: &mut Play<'_>,
+    name: Name,
+    steps: bool,
+    function: Function,
+    place: &Place,
+    check: TrackCheck,
+) -> mlua::Result<()> {
+    let sample = |tick: Tick| -> Result<f32, Error> {
+        charge(lua, 1)
+            .and_then(|_| number(function.call::<Value>(tick.seconds())?))
+            .and_then(scalar)
+            .map_err(|error| diagnose(source, &error, current_line(lua).unwrap_or(1)))
+    };
+    let mut count = 0usize;
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut probes = [None; 4];
+    play.channel_at(
+        name.clone(),
+        steps,
+        |tick| {
+            count += 1;
+            Work::Rows
+                .check(count)
+                .map_err(|error| diagnose(source, &error, place.line as usize))?;
+            let value = sample(tick)?;
+            low = low.min(value);
+            high = high.max(value);
+            if count <= 2 {
+                probes[count - 1] = Some((tick, value));
+            } else if count.is_power_of_two() {
+                probes[2] = Some((tick, value));
+            }
+            probes[3] = Some((tick, value));
+            Ok(value)
+        },
+        place,
+    )
+    .map_err(mlua::Error::external)?;
+    if count != 0 {
+        check
+            .range(&name, low, high)
+            .map_err(|error| mlua::Error::external(error.at(&place.file, place.line)))?;
+    }
+    for (tick, value) in probes.into_iter().rev().flatten() {
+        let again = sample(tick).map_err(mlua::Error::external)?;
+        if again.to_bits() != value.to_bits() {
+            return Err(fault(
+                "script.track_memory",
+                format!(
+                    "track {name} gave {value} at {:.3} s and later gave {again} at the same time",
+                    tick.seconds(),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn name_of(names: &Table, handle: LightUserData) -> mlua::Result<Name> {
+    Name::new(&thing::name(names, handle)?.to_str()?).map_err(mlua::Error::external)
 }
 
 fn act(
     options: &Table,
-    actor: &AnyUserData,
+    who: Name,
     deed: Deed,
     declarations: &Cell<usize>,
     prefix: &str,
@@ -281,7 +471,7 @@ fn act(
     };
     Ok(Act {
         name: Name::new(&name).map_err(mlua::Error::external)?,
-        who: actor.borrow::<Thing>()?.0.clone(),
+        who,
         from,
         deed,
     })
@@ -295,12 +485,12 @@ fn span_table(lua: &Lua, span: Span) -> mlua::Result<Table> {
     Ok(table)
 }
 
-fn goal(lua: &Lua, value: Value) -> mlua::Result<Goal> {
+fn goal(lua: &Lua, names: &Table, value: Value) -> mlua::Result<Goal> {
     match value {
         Value::String(name) => Name::new(&name.to_str()?)
             .map(Goal::Thing)
             .map_err(mlua::Error::external),
-        Value::UserData(thing) => Ok(Goal::Thing(thing.borrow::<Thing>()?.0.clone())),
+        Value::LightUserData(thing) => Ok(Goal::Thing(name_of(names, thing)?)),
         Value::Table(point) => {
             sequence(lua, &point, 3)?;
             Ok(Goal::Place([

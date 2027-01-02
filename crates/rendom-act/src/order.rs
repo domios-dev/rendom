@@ -188,6 +188,17 @@ impl Order {
                         let Some(writer) =
                             when.strike.as_ref().and_then(|name| self.strikes.get(name))
                         else {
+                            let fault = if !draft.scene().scripts.is_empty()
+                                && rendom_scene::waits_for_script(when, &fault)
+                            {
+                                refused(
+                                    "act.script_order",
+                                    format!("{} needs {when}, but scene acts run before film scripts", self.nodes[index].label),
+                                    "move the act into a script, or give it an authored strike or a time in seconds",
+                                )
+                            } else {
+                                fault
+                            };
                             return Err(located(fault, draft.place(&self.nodes[node].path)));
                         };
                         if node == index

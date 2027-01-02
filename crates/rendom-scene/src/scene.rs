@@ -1649,7 +1649,11 @@ impl Scene {
         let waiting: Vec<_> = self.acts.iter().flat_map(|act| crate::act_strikes(&act.name))
             .filter_map(|name| time.strikes.get(&name).err()).collect();
         check_time(self, time, !self.scripts.is_empty()).into_iter()
-            .chain(self.acts.iter().filter_map(|act| act.from.resolve(&time.strikes).err()))
+            .chain(self.acts.iter().filter_map(|act| {
+                act.from.resolve(&time.strikes).err().filter(|error| {
+                    self.scripts.is_empty() || !waits_for_script(&act.from, error)
+                })
+            }))
             .filter(|error| !waiting.contains(error))
             .collect()
     }

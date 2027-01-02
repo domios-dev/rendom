@@ -17,6 +17,7 @@ mlua = { version = "=0.11.6", default-features = false, features = ["luau"] }
 rendom-core = { path = "../rendom-core" }
 rendom-layout = { path = "../rendom-layout" }
 rendom-act = { path = "../rendom-act" }
+rendom-look = { path = "../rendom-look" }
 rendom-scene = { path = "../rendom-scene" }
 rendom-store = { path = "../rendom-store", optional = true }
 serde_json = { version = "1", optional = true }

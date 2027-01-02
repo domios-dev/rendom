@@ -2000,6 +2000,7 @@ dependencies = [
  "rendom-act",
  "rendom-core",
  "rendom-layout",
+ "rendom-look",
  "rendom-scene",
  "rendom-solid",
  "rendom-store",

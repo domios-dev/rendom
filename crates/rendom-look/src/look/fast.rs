@@ -22,7 +22,7 @@ impl<'a> Look<'a> {
         }
         let template = Self::base_template();
         let source = |file: &str| template.clone().with_path(format!("{SLANG_FOLDER}/{file}.slang"));
-        let screens = screens(film.scene, film.strikes)?;
+        let screens = screens(film.scene, film.strikes, film.resolved)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let mut sources = Vec::with_capacity(7);
         let _ = FastOurKernels::list(&source, shines, &mut |s| {

@@ -56,7 +56,7 @@ pub struct Film<'a> {
     pub resolved: Option<rendom_scene::Film<'a>>,
 }
 
-fn has_track(scene: &Scene, film: Option<rendom_scene::Film<'_>>, name: &str) -> bool {
+pub(crate) fn has_track(scene: &Scene, film: Option<rendom_scene::Film<'_>>, name: &str) -> bool {
     let matches = |key: &Name| key.as_str() == name;
     film.map_or_else(|| scene.tracks.keys().any(matches), |film| film.has_track_matching(matches))
 }
@@ -1267,7 +1267,7 @@ impl<'a> Look<'a> {
         let faces = crate::shapes::faces(film.scene)?;
         let shapes = u32::from(!faces.all.is_empty());
         let skins = asks_for_skins(film.scene);
-        let screens = screens(film.scene, film.strikes)?;
+        let screens = screens(film.scene, film.strikes, film.resolved)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
 

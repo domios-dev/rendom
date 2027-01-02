@@ -31,6 +31,7 @@ mod edit;
 mod film;
 #[cfg(feature = "edit")]
 mod space;
+mod thing;
 mod vm;
 
 #[cfg(feature = "edit")]
@@ -51,6 +52,7 @@ pub fn direction_version() -> rendom_core::Digest {
         rendom_core::Digest::of_parts([
             ("film", include_bytes!("film.rs").as_slice()),
             ("vm", include_bytes!("vm.rs").as_slice()),
+            ("thing", include_bytes!("thing.rs").as_slice()),
         ])
     })
 }

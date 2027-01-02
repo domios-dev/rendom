@@ -966,6 +966,34 @@ pub fn check(scene: &Scene) -> Vec<Error> {
             ));
         }
     }
+    // Film shaders can give their own meanings to channels. Keep their authored names.
+    let custom = scene.film.distance.is_some()
+        || scene.film.light.is_some()
+        || scene.film.air.is_some()
+        || scene.film.picture_file().is_some()
+        || !scene.film.operators.is_empty()
+        || !scene.film.shapes.is_empty()
+        || scene.looks.values().any(|look| look.surface.is_some());
+    if !custom {
+        let known: Vec<_> = scene.looks.keys().map(Name::as_str)
+            .chain(scene.objects.iter().chain(scene.model_objects()).map(|object| object.name.as_str()))
+            .collect();
+        for track in scene.tracks.keys() {
+            let Some((first, _)) = track.as_str().split_once('.') else { continue };
+            if matches!(first, "picture" | "film" | "wind")
+                || known.iter().any(|name| track.as_str().strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
+            {
+                continue;
+            }
+            let mut near = known.clone();
+            near.sort_by_key(|name| (edit_distance(name, first), *name));
+            errors.push(Error::new(
+                Failure::NotFound, "look.unknown",
+                format!("track {track} names an unknown look {first:?}"),
+                format!("nearest names: {}", near.into_iter().take(4).collect::<Vec<_>>().join(", ")),
+            ));
+        }
+    }
     let things = scene.objects.iter().chain(scene.model_objects());
     for (object, name) in things.flat_map(|object| object.looks().map(move |look| (object, look))) {
         if let Some(look) = scene.looks.get(name) {

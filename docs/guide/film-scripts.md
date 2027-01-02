@@ -51,7 +51,7 @@ rendom scene script list
 ```
 
 ```sh gpu
-rendom sheet --at 0,1.5,3 --quality fast --out out/arrival.png
+rendom sheet --at 0,1.5,3 --quality fast_half --out out/arrival.png
 ```
 
 A thing can be a goal and an actor. Replace the walk and stand with this relay.
@@ -65,7 +65,7 @@ actor("lamp"):walk_to({3.2,0,0.45}, {from = walk.ends})
 A point is `{x,y,z}`. Height is the middle of the thing.
 The default pace is 1.4 metres per second.
 `wobble(x)` can reach −1 and stays below 1.
-Set the value outside a span as well as inside it.
+Set the value outside a span too. A switch on arrival with `{steps = true}` can be one sample late.
 
 ```lua
 track("glow.strength", function(t)

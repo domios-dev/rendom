@@ -90,9 +90,9 @@
     "width": 187
   },
   "film-scripts": {
-    "bytes": 16685,
-    "example_sha256": "6ef0c1528b095dd7aca6bc2f0e8d124776e36d2924894c49efa2b2b8cb8cefb8",
-    "height": 174,
+    "bytes": 40256,
+    "example_sha256": "fc983f725584ef1513f71f6e9fbd5d4de090885cc5cb69e8c2c623ceaf6d399b",
+    "height": 161,
     "width": 480
   },
   "finish": {
