@@ -121,7 +121,7 @@ static const float A_MIRROR = 0.15;
 struct Path
 {
     float3 carry;     // share of the light that still arrives at the eye
-    float last;       // how often the last direction was chosen; 0 for the camera
+    float last;       // last direction's PDF (0 for the camera/clear transmission); in Rules 2 the sign marks a rough or diffuse hop
     float3 shine;     // the same share for glowing panes, whose light on dull faces is already counted
     float soft;       // roughest surface on the way; its sign: the path runs with the time
 };
@@ -339,12 +339,13 @@ float chance_of(Skin s, float3 l, float3 v)
     float mirror = a2 / (PI * d * d) / (2.0 * (nv + sqrt(a2 + (1.0 - a2) * nv * nv)));
     return lerp(nl / PI, mirror, mirror_part(s, nv));
 }
-float3 chosen_way(Skin s, float3 v, float pick, float2 u)
+float3 chosen_way(Skin s, float3 v, float pick, float2 u, out bool diffuse)
 {
     float3 a, b;
     frame_of(s.normal, a, b);
     float t = u.y * TURN, nv = max(dot(s.normal, v), 0.012);
-    if (pick >= mirror_part(s, nv))
+    diffuse = pick >= mirror_part(s, nv);
+    if (diffuse)
     {
         float r = sqrt(u.x);
         return normalize(a * (r * cos(t)) + b * (r * sin(t)) + s.normal * sqrt(max(0.0, 1.0 - u.x)));
