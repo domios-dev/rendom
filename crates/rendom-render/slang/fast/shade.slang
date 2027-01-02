@@ -6,7 +6,6 @@
 #include "fast_gbuf.slang"
 #if FOLIAGE_COVERAGE
 #include "foliage_coverage.slang"
-static const uint FOLIAGE_COVERAGE_FLAG = 16u;
 ConstantBuffer<FoliageCam> foliage_cam;
 Texture2D<float> foliage_depth;
 #endif
@@ -156,7 +155,7 @@ StructuredBuffer<AreaVisibility> area_visibility;
 float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float end, float slope, uint packed_face)
 {
     uint2 size = areaGridSize();
-    float2 at = (float2(pixel) - 2.0) * 0.25;
+    float2 at = areaGridPosition(pixel);
     int2 base = int2(floor(at));
     float2 share = frac(at);
     float3 point = h.place - frame.eye;

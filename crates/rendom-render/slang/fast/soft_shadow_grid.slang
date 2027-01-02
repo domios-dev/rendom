@@ -14,6 +14,20 @@ StructuredBuffer<AreaVisibility> area_in;
 #include "sky_probe.slang"
 StructuredBuffer<LookStage> stage;
 StructuredBuffer<Lamp> lamps;
+#if AREA_COVERAGE
+#include "foliage_coverage.slang"
+StructuredBuffer<uint> covered_rows;
+
+bool areaTraceCovered(uint2 cell, uint2 grid)
+{
+    for (int i = -AREA_FILTER_REACH; i <= AREA_FILTER_REACH + 1; ++i)
+    {
+        uint y = uint(clamp(int(cell.y) + i, 0, int(grid.y)));
+        if (covered_rows[y * grid.x + cell.x] == 0u) return false;
+    }
+    return true;
+}
+#endif
 #if MESHES
 StructuredBuffer<uint> face_normals;
 #endif
@@ -96,6 +110,14 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 size = areaGridSize();
     if (any(id.xy >= size)) return;
     uint at = id.y * size.x + id.x;
+#if AREA_COVERAGE && !FILTER_GRID
+    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u && areaTraceCovered(id.xy, size))
+    {
+        AreaVisibility empty = {};
+        area_out[at] = empty;
+        return;
+    }
+#endif
     Hit h = fastUnpackHitBasic(hits[index_of(areaPixel(id.xy))]);
     AreaVisibility sample = {};
 #if FILTER_GRID
@@ -111,7 +133,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float2 pen_total = sample.penumbra;
         float2 pen_weights = float2(sample.penumbra.x > 0.0 ? 1.0 : 0.0,
                                     sample.penumbra.y > 0.0 ? 1.0 : 0.0);
-        for (int i = -5; i <= 5; i++)
+        for (int i = -AREA_FILTER_REACH; i <= AREA_FILTER_REACH; i++)
         {
             if (i == 0) continue;
             int2 cell = int2(id.xy) + axis * i;
