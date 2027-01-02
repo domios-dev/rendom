@@ -2,7 +2,7 @@
 //! damping, exact RT60 decay calibration, and block-checkpointable state.
 
 use crate::Sample;
-use crate::place::LowPass;
+use crate::ear::LowPass;
 use rendom_core::Name;
 
 const RATE: f32 = 48_000.0;
@@ -66,6 +66,28 @@ impl ReverbState {
         self.silent
     }
 
+    /// Whether two reverb states match within `eps` (used for edit cache convergence
+    /// when continuous beds keep floating-point rounding 1-2 ULPs apart).
+    pub fn approx_eq(&self, other: &Self, eps: f32) -> bool {
+        if self.silent && other.silent {
+            return true;
+        }
+        if self.silent != other.silent || self.pos != other.pos || self.ap_pos != other.ap_pos {
+            return false;
+        }
+        let close = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| (x - y).abs() <= eps)
+        };
+        close(&self.damp, &other.damp)
+            && self
+                .lines
+                .iter()
+                .zip(&other.lines)
+                .all(|(a, b)| close(a, b))
+            && self.ap_l.iter().zip(&other.ap_l).all(|(a, b)| close(a, b))
+            && self.ap_r.iter().zip(&other.ap_r).all(|(a, b)| close(a, b))
+    }
+
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.lines.iter().map(|v| v.len() * 4).sum::<usize>()
@@ -81,16 +103,31 @@ impl ReverbState {
         gains: [f32; 4],
         damp_hz: f32,
     ) {
+        self.process_buffer_marked(input, out, None, gains, damp_hz);
+    }
+
+    /// Process a stereo buffer and optionally mark every sample where the room holds energy.
+    pub fn process_buffer_marked(
+        &mut self,
+        input: &[Sample],
+        out: &mut [Sample],
+        mut active: Option<&mut [bool]>,
+        gains: [f32; 4],
+        damp_hz: f32,
+    ) {
         debug_assert_eq!(input.len(), out.len());
         let damp_alpha = LowPass::alpha(damp_hz);
         let mut peak = 0.0_f32;
-        for (&sample, dest) in input.iter().zip(out.iter_mut()) {
+        for (i, (&sample, dest)) in input.iter().zip(out.iter_mut()).enumerate() {
             let quiet_in = sample[0] == 0.0 && sample[1] == 0.0;
             if self.silent && quiet_in {
                 continue;
             }
             if !quiet_in {
                 self.silent = false;
+            }
+            if let Some(flags) = active.as_deref_mut() {
+                flags[i] = true;
             }
             let wet = self.push(sample, gains, damp_alpha);
             dest[0] += wet[0];
@@ -160,6 +197,8 @@ impl ReverbState {
         for buf in self.lines.iter_mut().chain(&mut self.ap_l).chain(&mut self.ap_r) {
             buf.fill(0.0);
         }
+        self.pos = [0; 4];
+        self.ap_pos = [0; 2];
         self.damp = [0.0; 4];
         self.silent = true;
     }

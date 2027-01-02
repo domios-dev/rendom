@@ -11,7 +11,7 @@ use rendom_output::{OutputError, OutputErrorCode, write_atomically};
 use rendom_scene::{Bus, Ease, Room, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
-use rendom_sound::place::{FilePicker, Placement, Settings as PlaceSettings, WorldShare};
+use rendom_sound::place::{FilePicker, InScene, Placement, Settings as PlaceSettings};
 use rendom_sound::room::RoomSpec;
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
@@ -126,11 +126,20 @@ pub const COMMANDS: &[Command] = &[
     command!(
         &["scene", "room", "set"],
         "Add or change a reverberant room.",
-        "rendom scene room set NAME inside=OBJECT decay=S wet=SHARE --by NAME [--dry-run]",
+        "rendom scene room set NAME inside=BOX decay=S wet=SHARE --by NAME [--dry-run]",
         CHANGE,
         "rendom scene room set hall inside=still_box decay=1.2 wet=0.35 --by demo",
         "one revision",
         room_set
+    ),
+    command!(
+        &["scene", "room", "rm"],
+        "Remove a reverberant room.",
+        "rendom scene room rm NAME --by NAME [--dry-run]",
+        CHANGE,
+        "rendom scene room rm hall --by demo --dry-run",
+        "a proposed removal",
+        room_rm
     ),
     command!(
         &["sound", "check"],
@@ -179,6 +188,10 @@ fn room_set(rest: &[String]) -> Envelope {
     run(&COMMANDS[5], rest, |words| change(words, "room set"))
 }
 
+fn room_rm(rest: &[String]) -> Envelope {
+    run(&COMMANDS[6], rest, |words| change(words, "room rm"))
+}
+
 fn list(rest: &[String]) -> Envelope {
     run(&COMMANDS[3], rest, |words| {
         words.exactly::<0>("no positional words")?;
@@ -196,7 +209,7 @@ fn list(rest: &[String]) -> Envelope {
 }
 
 fn check(rest: &[String]) -> Envelope {
-    run(&COMMANDS[6], rest, |words| {
+    run(&COMMANDS[7], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
@@ -227,7 +240,7 @@ fn check(rest: &[String]) -> Envelope {
 }
 
 fn mix(rest: &[String]) -> Envelope {
-    run(&COMMANDS[7], rest, |words| {
+    run(&COMMANDS[8], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let out = Path::new(
             words
@@ -284,6 +297,7 @@ fn change(words: &Words, verb: &str) -> Answer {
         ("room set", [name, pairs @ ..]) if !pairs.is_empty() => {
             ("rooms", name, fields(words, pairs)?, false, false)
         }
+        ("room rm", [name]) => ("rooms", name, Map::new(), true, false),
         _ => return Err(words.wrong("give the name and fields as in the usage")),
     };
     perform(verb, words, true, |scene| {
@@ -291,10 +305,11 @@ fn change(words: &Words, verb: &str) -> Answer {
             .iter()
             .find(|row| row["name"].as_str() == Some(name));
         let missing = || {
+            let what = if collection == "rooms" { "room" } else { "cue" };
             Error::new(
                 Failure::NotFound,
                 "sound.unknown",
-                format!("no cue named {name}"),
+                format!("no {what} named {name}"),
                 NEXT,
             )
         };
@@ -533,24 +548,24 @@ fn check_cue(cue: &Sound) -> Result<(), Error> {
             NEXT,
         ));
     }
-    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some() || cue.world.is_some()) {
+    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some() || cue.in_scene.is_some()) {
         return Err(Error::new(
             Failure::Refused,
             "sound.no_place",
-            format!("{} sets near, far or world without at", cue.name),
+            format!("{} sets near, far or in_scene without at", cue.name),
             NEXT,
         ));
     }
-    if let Some(world) = &cue.world
-        && world
+    if let Some(in_scene) = &cue.in_scene
+        && in_scene
             .keys
             .iter()
             .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
     {
         return Err(Error::new(
             Failure::Refused,
-            "sound.bad_world",
-            format!("{} world values must lie in 0..=1", cue.name),
+            "sound.bad_in_scene",
+            format!("{} in_scene values must lie in 0..=1", cue.name),
             NEXT,
         ));
     }
@@ -786,14 +801,14 @@ pub(crate) fn prepare_with<'s>(
     let mut warnings = Vec::new();
     for (cue_index, cue) in film.scene.sounds.iter().enumerate() {
         let settings = cue.filled()?;
-        let world_share = world_keys(cue.world.as_ref(), snapshot)?;
+        let in_scene = in_scene_keys(cue.in_scene.as_ref(), snapshot)?;
         let triggers = match settings.start {
             SoundStart::From(when) => vec![Trigger {
                 tick: when.resolve(&film.time.strikes)?,
                 strength: 1.0,
                 place: cue.at.as_ref().map(|at| {
                     Placement::object(at.clone(), settings.near, settings.far)
-                        .with_world(world_share.clone())
+                        .with_in_scene(in_scene.clone())
                 }),
                 report_place: None,
                 report_strength: None,
@@ -817,10 +832,10 @@ pub(crate) fn prepare_with<'s>(
                         let place = cue.at.as_ref().map(|target| {
                             if at_foot {
                                 Placement::point(event.place, settings.near, settings.far)
-                                    .with_world(world_share.clone())
+                                    .with_in_scene(in_scene.clone())
                             } else {
                                 Placement::object(target.clone(), settings.near, settings.far)
-                                    .with_world(world_share.clone())
+                                    .with_in_scene(in_scene.clone())
                             }
                         });
                         Trigger {
@@ -965,9 +980,9 @@ fn gain_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<film::Gain, E
     Ok(film::Gain { keys, steps })
 }
 
-fn world_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<WorldShare, Error> {
+fn in_scene_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<InScene, Error> {
     let Some(track) = track else {
-        return Ok(WorldShare::default());
+        return Ok(InScene::default());
     };
     let mut keys = Vec::with_capacity(track.keys.len());
     let steps = track.keys.first().is_some_and(|key| key.ease == Ease::Hold);
@@ -975,22 +990,22 @@ fn world_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<WorldShare, 
         if index + 1 < track.keys.len() && key.ease != if steps { Ease::Hold } else { Ease::Line } {
             return Err(Error::new(
                 Failure::Refused,
-                "sound.bad_world",
-                "Use linear world keys or hold on every world segment",
+                "sound.bad_in_scene",
+                "Use linear in_scene keys or hold on every segment",
                 NEXT,
             ));
         }
         if !key.value.is_finite() || !(0.0..=1.0).contains(&key.value) {
             return Err(Error::new(
                 Failure::Refused,
-                "sound.bad_world",
-                "World track values must lie in 0..=1",
+                "sound.bad_in_scene",
+                "in_scene track values must lie in 0..=1",
                 NEXT,
             ));
         }
         keys.push((key.at.resolve(&snapshot.film().time.strikes)?.0, key.value));
     }
-    Ok(WorldShare { keys, steps })
+    Ok(InScene { keys, steps })
 }
 
 /// A short-lived WAV for the video writer. It stays available until the mux

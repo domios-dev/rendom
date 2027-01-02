@@ -284,8 +284,8 @@ pub(crate) fn check_located(
     let mut errors = Vec::new();
     for (index, room) in scene.rooms.iter().enumerate() {
         let path = format!("/rooms/{index}");
-        if scene.object(room.inside.as_str()).is_none() {
-            errors.push(locate(
+        match scene.object(room.inside.as_str()) {
+            None => errors.push(locate(
                 Error::new(
                     Failure::NotFound,
                     "sound.no_place",
@@ -294,7 +294,20 @@ pub(crate) fn check_located(
                 ),
                 &format!("{path}/inside"),
                 &path,
-            ));
+            )),
+            Some(object) if !matches!(object.build, Build::Solid { .. }) => errors.push(locate(
+                refused(
+                    "sound.room_open",
+                    format!(
+                        "room {} inside \"{}\" must be a solid box",
+                        room.name, room.inside
+                    ),
+                    "add a hidden box the size of the room",
+                ),
+                &format!("{path}/inside"),
+                &path,
+            )),
+            Some(_) => {}
         }
         if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
             errors.push(locate(
@@ -359,30 +372,30 @@ pub(crate) fn check_located(
     }
     for (index, cue) in scene.sounds.iter().enumerate() {
         let path = format!("/sounds/{index}");
-        if let Some(world) = &cue.world {
+        if let Some(in_scene) = &cue.in_scene {
             if cue.at.is_none() {
                 errors.push(locate(
                     refused(
                         "sound.no_place",
-                        format!("cue {} sets world without at", cue.name),
-                        "give at=OBJECT or remove world",
+                        format!("cue {} sets in_scene without at", cue.name),
+                        "give at=OBJECT or remove in_scene",
                     ),
-                    &format!("{path}/world"),
+                    &format!("{path}/in_scene"),
                     &path,
                 ));
             }
-            if world
+            if in_scene
                 .keys
                 .iter()
                 .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
             {
                 errors.push(locate(
                     refused(
-                        "sound.bad_world",
-                        format!("cue {} world values must lie in 0..=1", cue.name),
-                        "set every world key value between 0 (film) and 1 (place)",
+                        "sound.bad_in_scene",
+                        format!("cue {} in_scene values must lie in 0..=1", cue.name),
+                        "set every in_scene key value between 0 (film) and 1 (in the scene)",
                     ),
-                    &format!("{path}/world"),
+                    &format!("{path}/in_scene"),
                     &path,
                 ));
             }

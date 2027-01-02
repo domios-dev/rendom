@@ -272,6 +272,9 @@ mod tests {
         assert_eq!(cancelled.unwrap_err(), "Audio decoding stopped");
     }
 }
+pub mod ear;
 pub mod film;
 pub mod place;
 pub mod room;
+pub mod settings;
+pub(crate) mod stage;

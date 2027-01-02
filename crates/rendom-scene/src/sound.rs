@@ -23,9 +23,9 @@ pub struct Sound {
     /// Object that emits the sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<Name>,
-    /// Share heard from the object, from 0 to 1.
+    /// Share heard in the scene (1) versus directly on the film (0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world: Option<Track>,
+    pub in_scene: Option<Track>,
     /// Gain in dB, default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<f32>,
@@ -91,7 +91,7 @@ impl Sound {
         }
     }
 
-    /// The bus and the default world share. A world track replaces that share.
+    /// The bus and the default in-scene share. An `in_scene` track replaces that share.
     pub fn routing(&self) -> (&str, f32) {
         let (bus, share) = if self.at.is_some() {
             ("world", 1.0)
@@ -103,11 +103,11 @@ impl Sound {
 
     /// Playback parameters with authored omissions filled in.
     pub fn filled(&self) -> Result<FilledSound<'_>, Error> {
-        let (bus, world_share) = self.routing();
+        let (bus, in_scene) = self.routing();
         Ok(FilledSound {
             start: self.start()?,
             bus,
-            world_share,
+            in_scene,
             gain: self.gain.unwrap_or(0.0),
             near: self.near.unwrap_or(1.0),
             far: self.far.unwrap_or(20.0),
@@ -125,8 +125,8 @@ pub struct FilledSound<'a> {
     pub start: SoundStart,
     /// Destination bus name.
     pub bus: &'a str,
-    /// Default world mix share from 0 to 1. An authored world track can replace it.
-    pub world_share: f32,
+    /// Default in-scene share from 0 to 1. An authored `in_scene` track can replace it.
+    pub in_scene: f32,
     /// Gain in dB.
     pub gain: f32,
     /// Full-volume listening radius in metres.
@@ -262,9 +262,10 @@ mod tests {
         let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
         assert_eq!(err.code, "sound.no_place");
 
+        let solid_box = raw["objects"][2]["name"].clone();
         raw["sounds"] = json!([]);
         raw["rooms"] = json!([{
-            "name": "hall", "inside": target, "decay": 1.2, "wet": 0.35
+            "name": "hall", "inside": solid_box, "decay": 1.2, "wet": 0.35
         }]);
         assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
 
@@ -273,7 +274,7 @@ mod tests {
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
             "sound.no_place"
         );
-        raw["rooms"][0]["inside"] = target.clone();
+        raw["rooms"][0]["inside"] = solid_box.clone();
         raw["rooms"][0]["wet"] = json!(1.5);
         assert_eq!(
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
@@ -285,23 +286,40 @@ mod tests {
             "name": "radio",
             "files": ["song.wav"],
             "at": target,
-            "world": [{"at": 0, "value": 1.0}, {"at": 2, "value": 0.0}]
+            "in_scene": [{"at": 0, "value": 1.0}, {"at": 2, "value": 0.0}]
         }]);
         assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
 
-        raw["sounds"][0]["world"][1]["value"] = json!(1.5);
+        raw["sounds"][0]["in_scene"][1]["value"] = json!(1.5);
         assert_eq!(
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
-            "sound.bad_world"
+            "sound.bad_in_scene"
         );
         raw["sounds"] = json!([{
             "name": "radio",
             "files": ["song.wav"],
-            "world": [{"at": 0, "value": 1.0}]
+            "in_scene": [{"at": 0, "value": 1.0}]
         }]);
         assert_eq!(
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
             "sound.no_place"
+        );
+        // Plane and mesh rooms are refused: rooms require a solid box (hidden allowed).
+        raw["sounds"] = json!([]);
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": target, "decay": 1.2, "wet": 0.35
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.room_open"
+        );
+        raw["objects"][2]["build"] = json!({"kind": "mesh", "file": "m.glb", "digest": "0".repeat(64)});
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": solid_box, "decay": 1.2, "wet": 0.35
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.room_open"
         );
     }
 }

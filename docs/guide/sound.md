@@ -20,8 +20,8 @@ rendom play --scene scene.json --sound tone.wav --samples 1 --seconds 1 --port 4
 ## Five values
 
 - `scene sound add NAME FILE from=STRIKE` starts once; `on=HERO.step` follows footfalls by place and strength. Comma-separated files vary without consecutive repeats.
-- Place cues with `at=OBJECT`, `near=1`, `far=20`. Walls dull and soften sound; `world` fades smoothly between object (1) and film (0).
-- Add reverberation with `scene room set NAME inside=OBJECT decay=1.2 wet=0.35`. Rooms answer for emitters and listener, changing smoothly across doors.
+- Place cues with `at=OBJECT`, `near=1`, `far=20`. Walls drop -10 dB at 750 Hz; `in_scene` fades smoothly between scene (1) and film (0).
+- Set rooms with `scene room set NAME inside=BOX decay=1.2 wet=0.35` (solid box, hidden allowed) and remove with `scene room rm`.
 - Buses are voice, effects, world and music (`world` when placed). Use `scene bus set` with `into=BUS` or `under=BUS,DB` to duck.
 - `rendom render fast --video out/film.mp4` and `rendom export clip --scene scene.json --dir out/fast` automatically include the scene mix.
 

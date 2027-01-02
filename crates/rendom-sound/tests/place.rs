@@ -1,8 +1,8 @@
 use rendom_core::{Camera, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_scene::{Draft, Scene, SceneId, Snapshot};
-use rendom_sound::film::{Clip, Mix, RATE, Read};
+use rendom_sound::film::{Bus, Clip, Mix, RATE, Read};
 use rendom_sound::place::{
-    FilePicker, Placement, Settings, WorldShare, direction_pan, distance_gain, equal_power,
+    FilePicker, InScene, Placement, Settings, direction_pan, distance_gain, equal_power,
 };
 use rendom_sound::room::RoomSpec;
 use rendom_sound::{Block, BlockSource, Sample};
@@ -338,21 +338,40 @@ fn placed_blocks_in_any_order_equal_the_whole_to_the_byte() {
 }
 
 #[test]
-fn unplaced_film_keeps_exact_samples_and_ignores_snapshot() {
+fn unplaced_film_keeps_exact_samples_and_asks_solid_nothing() {
     let end_ticks = 2 * RATE;
     let clip = Clip::new(tone(end_ticks, 330.0, 0.25), 100, "effects");
     let baseline = Mix::prepare(Some(end_ticks as i64), vec![clip.clone()], vec![]).unwrap();
     let snapshot = build_snapshot(base_scene(2.0), 2.0);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snapshot).unwrap());
     let with_snap = Mix::prepare_in(
         Some(end_ticks as i64),
-        vec![clip],
+        vec![clip.clone()],
         vec![],
-        Some(snapshot),
-        None,
+        Some(snapshot.clone()),
+        Some(Arc::clone(&solid)),
         vec![],
         Settings::default(),
     )
     .unwrap();
+    // Unplaced film must drop Solid immediately and never retain or query it.
+    assert_eq!(Arc::strong_count(&solid), 1, "unplaced mix retained Solid");
+
+    // Control check: a placed film DOES retain Solid (proving the assertion above can fail).
+    let mut placed_clip = clip;
+    placed_clip.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 12.0));
+    let placed_mix = Mix::prepare_in(
+        Some(end_ticks as i64),
+        vec![placed_clip],
+        vec![],
+        Some(snapshot),
+        Some(Arc::clone(&solid)),
+        vec![],
+        Settings::default(),
+    )
+    .unwrap();
+    assert_eq!(Arc::strong_count(&solid), 2, "placed mix must retain Solid");
+    drop(placed_mix);
 
     let a: Vec<[u32; 2]> = read_all(&baseline, 0, end_ticks)
         .into_iter()
@@ -1159,7 +1178,7 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
         })
         .collect();
 
-    let world = WorldShare {
+    let in_scene = InScene {
         keys: vec![
             (0, 1.0),
             ((RATE / 2) as i64, 1.0),
@@ -1173,7 +1192,8 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
     let make = || {
         let mut clip = Clip::new(Arc::clone(&song), 0, "music");
         clip.place = Some(
-            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0).with_world(world.clone()),
+            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0)
+                .with_in_scene(in_scene.clone()),
         );
         Mix::prepare_in(
             Some(end_ticks as i64),
@@ -1190,11 +1210,11 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
     let mix = make();
     let samples = read_all(&mix, 0, end_ticks);
 
-    // At 0.25 s (world = 1): strictly right ear (radio on the right), left channel silent!
+    // At 0.25 s (in_scene = 1): strictly right ear (radio on the right), left channel silent!
     let early = rms_window(&samples[RATE / 5..RATE / 3]);
     assert!(early[0] < 1e-5 && early[1] > 0.02, "expected radio on right: {early:?}");
 
-    // At 1.75 s (world = 0): exact film stereo song (zero time/phase jump, exact bit match!).
+    // At 1.75 s (in_scene = 0): exact film stereo song (zero time/phase jump, exact bit match!).
     let film_only = Mix::prepare(
         Some(end_ticks as i64),
         vec![Clip::new(Arc::clone(&song), 0, "music")],
@@ -1206,11 +1226,11 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
         assert_eq!(
             samples[i].map(f32::to_bits),
             film_samples[i].map(f32::to_bits),
-            "world=0 at sample {i} must match film song exactly"
+            "in_scene=0 at sample {i} must match film song exactly"
         );
     }
 
-    // At 2.75 s (world = 1 again): back on the right-hand radio!
+    // At 2.75 s (in_scene = 1 again): back on the right-hand radio!
     let late = rms_window(&samples[RATE * 27 / 10..RATE * 29 / 10]);
     assert!(late[0] < 1e-5 && late[1] > 0.02, "expected return to radio on right: {late:?}");
 
@@ -1218,7 +1238,7 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
     for steps in [false, true] {
         let mut env_clip = Clip::new(dc(end_ticks, 0.35), 0, "music");
         env_clip.place = Some(
-            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0).with_world(WorldShare {
+            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0).with_in_scene(InScene {
                 keys: vec![(0, 1.0), (RATE as i64, 0.0), (2 * RATE as i64, 1.0)],
                 steps,
             }),
@@ -1240,7 +1260,7 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
             .fold(0.0_f32, f32::max);
         assert!(
             max_step < 0.001,
-            "world transition (steps={steps}) clicked with step {max_step}"
+            "in_scene transition (steps={steps}) clicked with step {max_step}"
         );
     }
 
@@ -1253,8 +1273,469 @@ fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
             .into_iter()
             .map(|s| s.map(f32::to_bits))
             .collect();
-        assert_eq!(part, seq_bits[start..start + RATE], "world block {block} mismatch");
+        assert_eq!(part, seq_bits[start..start + RATE], "in_scene block {block} mismatch");
     }
+}
+
+fn db(x: f32) -> f32 {
+    20.0 * x.max(1e-9).log10()
+}
+
+fn stereo_rms(samples: &[Sample]) -> f32 {
+    (samples
+        .iter()
+        .map(|s| s[0] * s[0] + s[1] * s[1])
+        .sum::<f32>()
+        / samples.len() as f32)
+        .sqrt()
+}
+
+#[test]
+fn echo_follows_the_bus_of_its_sound_and_ducks_music() {
+    let raw = json!({
+        "schema": "rendom.scene/1",
+        "name": "bus_echo",
+        "frame": [320, 180],
+        "seed": 1,
+        "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+        "objects": [
+            {"name": "lamp", "class": "block", "at": [0.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"},
+            {"name": "hall", "class": "block", "at": [0.0, 0.0, 1.5], "size": [8.0, 8.0, 3.0], "hidden": true, "look": "stone"}
+        ],
+        "shots": [{"name": "main", "from": 0.0, "to": 3.0, "camera": [
+            {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+        ]}]
+    });
+    let snap = build_snapshot(raw, 3.0);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+    let room = RoomSpec {
+        name: "hall".into(),
+        inside: Name::new("hall").unwrap(),
+        decay: 1.2,
+        wet: 0.4,
+    };
+    let echo_at = |gain_db: f32| {
+        let mut bus = Bus::new("effects");
+        bus.gain = gain_db;
+        let mut c = Clip::new(tone(RATE, 400.0, 0.3), 0, "effects");
+        c.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+        let m = Mix::prepare_in(
+            Some(3 * RATE as i64),
+            vec![c],
+            vec![bus],
+            Some(snap.clone()),
+            Some(Arc::clone(&solid)),
+            vec![room.clone()],
+            Settings::default(),
+        )
+        .unwrap();
+        let out = read_all(&m, 0, 3 * RATE);
+        db(stereo_rms(&out[RATE + 2000..RATE + 12_000]))
+    };
+    let loud_echo = echo_at(0.0);
+    let quiet_echo = echo_at(-60.0);
+    assert!(
+        (loud_echo - quiet_echo - 60.0).abs() < 0.25,
+        "expected echo to fall by 60 dB with bus gain: 0 dB={loud_echo:.2}, -60 dB={quiet_echo:.2}"
+    );
+}
+
+#[test]
+fn cut_out_of_and_into_a_ringing_room_behaves_physically() {
+    let make_scene = |cam0: [f32; 3], cam_cut: [f32; 3], cut_at: f64| {
+        let raw = json!({
+            "schema": "rendom.scene/1",
+            "name": "room_cut",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {"name": "bell", "class": "block", "at": [0.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"},
+                {"name": "hall", "class": "block", "at": [0.0, 0.0, 1.5], "size": [8.0, 8.0, 3.0], "hidden": true, "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 5.0, "camera": [
+                {"at": 0.0, "pos": cam0, "target": [cam0[0], cam0[1] + 1.0, cam0[2]], "vfov": 50.0, "ease": "hold"},
+                {"at": cut_at, "pos": cam_cut, "target": [cam_cut[0], cam_cut[1] + 1.0, cam_cut[2]], "vfov": 50.0, "ease": "hold"}
+            ]}]
+        });
+        build_snapshot(raw, 5.0)
+    };
+    let room = RoomSpec {
+        name: "hall".into(),
+        inside: Name::new("hall").unwrap(),
+        decay: 3.0,
+        wet: 0.5,
+    };
+
+    // Cut OUT of the hall to 500 m away: reverb tail silences within 20 ms without a click.
+    let snap_out = make_scene([0.0, 0.0, 1.4], [500.0, 0.0, 1.4], 2.0);
+    let solid_out = Arc::new(rendom_solid::Solid::prepare(&snap_out).unwrap());
+    let mut bell = Clip::new(tone(2 * RATE, 400.0, 0.3), 0, "world");
+    bell.place = Some(Placement::object(Name::new("bell").unwrap(), 1.0, 9.0));
+    let m_out = Mix::prepare_in(
+        Some(5 * RATE as i64),
+        vec![bell],
+        vec![],
+        Some(snap_out),
+        Some(solid_out),
+        vec![room.clone()],
+        Settings::default(),
+    )
+    .unwrap();
+    let out = read_all(&m_out, 0, 5 * RATE);
+    let after_cut = db(stereo_rms(&out[RATE * 21 / 10..RATE * 22 / 10]));
+    assert!(after_cut < -120.0, "old room kept ringing after cut: {after_cut:.1} dB");
+
+    // Cut INTO a ringing hall 0.01 s after the bell stopped: ear hears the live tail.
+    let snap_in = make_scene([0.0, -30.0, 1.4], [0.0, 0.0, 1.4], 1.0);
+    let solid_in = Arc::new(rendom_solid::Solid::prepare(&snap_in).unwrap());
+    let mut bell_in = Clip::new(tone(RATE * 99 / 100, 400.0, 0.3), 0, "world");
+    bell_in.place = Some(Placement::object(Name::new("bell").unwrap(), 1.0, 9.0));
+    let m_in = Mix::prepare_in(
+        Some(5 * RATE as i64),
+        vec![bell_in],
+        vec![],
+        Some(snap_in),
+        Some(solid_in),
+        vec![room],
+        Settings::default(),
+    )
+    .unwrap();
+    let into = read_all(&m_in, 0, 5 * RATE);
+    let before_in = db(stereo_rms(&into[RATE / 2..RATE * 9 / 10]));
+    let after_in = db(stereo_rms(&into[RATE * 11 / 10..RATE * 12 / 10]));
+    assert!(before_in < -120.0, "far camera should not hear hall before cut: {before_in:.1} dB");
+    assert!(after_in > -40.0, "cut into ringing hall must hear tail: {after_in:.1} dB");
+}
+
+#[test]
+fn thin_post_and_own_group_shade_do_not_behave_like_a_solid_wall() {
+    let measure = |extra_objs: Vec<serde_json::Value>, groups: Vec<serde_json::Value>, hz: f32| {
+        let mut objects = vec![json!({
+            "name": "lamp", "class": "block", "at": [0.0, 3.0, 1.4], "size": [0.1, 0.1, 0.1], "look": "stone"
+        })];
+        objects.extend(extra_objs);
+        let raw = json!({
+            "schema": "rendom.scene/1",
+            "name": "thin_obs",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": objects,
+            "groups": groups,
+            "shots": [{"name": "main", "from": 0.0, "to": 1.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 3.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        });
+        let snap = build_snapshot(raw, 1.0);
+        let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+        let mut c = Clip::new(tone(RATE, hz, 0.3), 0, "world");
+        c.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0));
+        let m = Mix::prepare_in(
+            Some(RATE as i64),
+            vec![c],
+            vec![],
+            Some(snap),
+            Some(solid),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        let out = read_all(&m, 0, RATE);
+        db(stereo_rms(&out[RATE / 4..]))
+    };
+
+    let open = measure(vec![], vec![], 3000.0);
+    let stick = measure(
+        vec![json!({"name": "stick", "class": "block", "at": [0.0, 1.5, 1.4], "size": [0.01, 0.01, 3.0], "look": "stone"})],
+        vec![],
+        3000.0,
+    );
+    let grouped_shade = measure(
+        vec![json!({"name": "shade", "class": "block", "at": [0.0, 3.0, 1.4], "size": [0.4, 0.4, 0.4], "look": "stone"})],
+        vec![json!({"name": "lantern", "members": ["lamp", "shade"]})],
+        3000.0,
+    );
+    let wall = measure(
+        vec![json!({"name": "w", "class": "block", "at": [0.0, 1.5, 1.4], "size": [6.0, 1.0, 3.0], "look": "stone"})],
+        vec![],
+        3000.0,
+    );
+    assert!((grouped_shade - open).abs() < 0.05, "own-group shade occluded lamp: open={open:.1}, shade={grouped_shade:.1}");
+    assert!(open - stick < 8.0, "1 cm stick acted like a wall: open={open:.1}, stick={stick:.1}");
+    assert!(open - wall > 20.0, "real wall must strongly dull 3 kHz: open={open:.1}, wall={wall:.1}");
+}
+
+#[test]
+fn living_mix_edit_reuses_kept_blocks_handles_add_remove_and_ignores_colour_edits() {
+    let make_snap = |colour: [f32; 3]| {
+        build_snapshot(
+            json!({
+                "schema": "rendom.scene/1",
+                "name": "edit_live",
+                "frame": [320, 180],
+                "seed": 1,
+                "looks": {"stone": {"kind": "material.plain", "values": {"colour": colour, "roughness": [0.6]}}},
+                "objects": [
+                    {"name": "lamp", "class": "block", "at": [1.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"},
+                    {"name": "hall", "class": "block", "at": [0.0, 0.0, 1.5], "size": [8.0, 8.0, 3.0], "hidden": true, "look": "stone"}
+                ],
+                "shots": [{"name": "main", "from": 0.0, "to": 6.0, "camera": [
+                    {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+                ]}]
+            }),
+            6.0,
+        )
+    };
+    let snap = make_snap([0.5, 0.5, 0.5]);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+    let mk = |s: &Snapshot, sol: &Arc<rendom_solid::Solid>, clips: Vec<Clip>| {
+        Mix::prepare_in(
+            Some(6 * RATE as i64),
+            clips,
+            vec![],
+            Some(s.clone()),
+            Some(Arc::clone(sol)),
+            vec![RoomSpec {
+                name: "hall".into(),
+                inside: Name::new("hall").unwrap(),
+                decay: 0.6,
+                wet: 0.35,
+            }],
+            Settings::default(),
+        )
+        .unwrap()
+    };
+    let mut a = Clip::new(tone(RATE, 400.0, 0.1), 0, "world");
+    a.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+    let mut b = Clip::new(tone(RATE, 700.0, 0.1), 4 * RATE as i64, "world");
+    b.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+
+    // Add, remove, and gain-edit placed cues on a living mix: zero panics, bit-exact against fresh.
+    for (old, new) in [
+        (vec![a.clone()], vec![a.clone(), b.clone()]),
+        (vec![b.clone(), a.clone()], vec![a.clone()]),
+        (vec![a.clone(), b.clone()], {
+            let mut q = b.clone();
+            q.gain = 3.0;
+            vec![a.clone(), q]
+        }),
+    ] {
+        let fresh: Vec<[u32; 2]> = read_all(&mk(&snap, &solid, new.clone()), 0, 6 * RATE)
+            .into_iter()
+            .map(|s| s.map(f32::to_bits))
+            .collect();
+        let before = mk(&snap, &solid, old);
+        let _ = read_all(&before, 0, 6 * RATE);
+        let after = mk(&snap, &solid, new).after_edit(&before);
+        let edited: Vec<[u32; 2]> = read_all(&after, 0, 6 * RATE)
+            .into_iter()
+            .map(|s| s.map(f32::to_bits))
+            .collect();
+        assert_eq!(edited, fresh);
+    }
+
+    // Colour-only edit throws away zero kept blocks!
+    let before = mk(&snap, &solid, vec![a.clone()]);
+    let _ = read_all(&before, 0, 6 * RATE);
+    let kept_before = before.kept_bytes();
+    assert!(kept_before > 0);
+    let recoloured = make_snap([0.9, 0.1, 0.2]);
+    let solid2 = Arc::new(rendom_solid::Solid::prepare(&recoloured).unwrap());
+    let after_colour = mk(&recoloured, &solid2, vec![a]).after_edit(&before);
+    assert_eq!(
+        after_colour.kept_bytes(),
+        kept_before,
+        "colour-only edit must keep every cached audio block"
+    );
+    let mut probe_buf = [[0.0; 2]; 100];
+    assert_eq!(after_colour.read_kept(5 * RATE as i64, &mut probe_buf), Ok(Read::Samples(100)));
+}
+
+#[test]
+fn voice_cap_holds_by_3db_and_ranks_after_walls_and_buses() {
+    let mut lamp = json!({"name": "lamp", "class": "block", "at": [0.0, 3.0, 1.4], "size": [0.1, 0.1, 0.1], "look": "stone"});
+    lamp["keys"] = json!((0..=100)
+        .map(|k| json!({
+            "at": k as f64 * 0.02,
+            "pos": [0.0, 3.0 + if k % 3 == 0 { 0.02 } else { -0.02 }, 1.4],
+            "ease": "line"
+        }))
+        .collect::<Vec<_>>());
+    let snap = build_snapshot(
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "cap_wall_bus",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                lamp,
+                {"name": "rival", "class": "block", "at": [0.0, -3.0, 1.4], "size": [0.1, 0.1, 0.1], "look": "stone"},
+                {"name": "w", "class": "block", "at": [0.0, 1.5, 1.4], "size": [6.0, 0.2, 3.0], "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 2.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        }),
+        2.0,
+    );
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+    let mut set = Settings::default();
+    set.set("max_voices", 1.0).unwrap();
+    let mut mute = Bus::new("mute");
+    mute.gain = -160.0;
+    let mut c_lamp = Clip::new(tone(2 * RATE, 3000.0, 0.3), 0, "world");
+    c_lamp.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0));
+    let mut c_rival = Clip::new(tone(2 * RATE, 3000.0, 0.3), 0, "mute");
+    c_rival.place = Some(Placement::object(Name::new("rival").unwrap(), 1.0, 20.0));
+    let m = Mix::prepare_in(
+        Some(2 * RATE as i64),
+        vec![c_lamp, c_rival],
+        vec![mute],
+        Some(snap),
+        Some(solid),
+        vec![],
+        set,
+    )
+    .unwrap();
+    let out = read_all(&m, 0, 2 * RATE);
+    let windows: Vec<f32> = out[RATE / 4..].chunks(240).map(|w| db(stereo_rms(w))).collect();
+    let lo = windows.iter().copied().fold(0.0_f32, f32::min);
+    let hi = windows.iter().copied().fold(-200.0_f32, f32::max);
+    assert!(
+        hi < -45.0 && (hi - lo) < 3.0,
+        "muted rival must not evict muffled lamp or cause bright blinks: {lo:.1}..{hi:.1} dB"
+    );
+}
+
+// Adopted from review probe: shifting the same film by 0.5 s places every block border
+// elsewhere, exposing any state not saved cleanly across blocks.
+#[test]
+fn n_block_borders_are_not_heard() {
+    struct R(u64);
+    impl R {
+        fn f(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+        fn r(&mut self, a: f32, b: f32) -> f32 {
+            a + (b - a) * self.f()
+        }
+    }
+    let cam = |at: f64, pos: [f32; 3], ease: &str| {
+        json!({"at": at, "pos": pos, "target": [pos[0], pos[1] + 1.0, pos[2]], "vfov": 50.0, "ease": ease})
+    };
+    let obj = |name: &str, at: [f32; 3], size: [f32; 3], hidden: bool| {
+        json!({"name": name, "class": "block", "at": at, "size": size, "look": "stone", "hidden": hidden})
+    };
+    let room = |name: &str, decay: f32, wet: f32| RoomSpec {
+        name: name.into(),
+        inside: Name::new(name).unwrap(),
+        decay,
+        wet,
+    };
+
+    let (mut worst, mut at_seed, mut where_) = (0.0_f32, 0u64, 0usize);
+    for seed in 1..=24u64 {
+        let mut films = Vec::new();
+        for late in [0.0_f64, 0.5] {
+            let mut r = R(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let end = 4.0 + late;
+            let shift = (late * RATE as f64) as i64;
+            let mut objects = vec![
+                obj("hall", [0.0, 5.0, 1.5], [6.0, 6.0, 3.0], true),
+                obj("hall2", [4.0, 5.0, 1.5], [6.0, 6.0, 3.0], true),
+                obj("wall", [0.0, 2.0, 1.5], [3.0, 0.2, 3.0], false),
+            ];
+            for i in 0..6 {
+                let mut o = obj(&format!("s{i}"), [0.0, 4.0, 1.2], [0.2; 3], false);
+                o["keys"] = json!([
+                    {"at": late, "pos": [r.r(-5.0, 5.0), r.r(0.0, 9.0), 1.2], "ease": "line"},
+                    {"at": end, "pos": [r.r(-5.0, 5.0), r.r(0.0, 9.0), 1.2], "ease": "line"}
+                ]);
+                objects.push(o);
+            }
+            let mut cams = vec![
+                cam(late, [0.0, 0.0, 1.4], "hold"),
+                cam(1.7 + late, [r.r(-2.0, 2.0), 4.0, 1.4], "line"),
+                cam(end, [0.0, 1.0, 1.4], "line"),
+            ];
+            if late > 0.0 {
+                cams.insert(0, cam(0.0, [0.0, 0.0, 1.4], "line"));
+            }
+            let snap = build_snapshot(
+                json!({
+                    "schema": "rendom.scene/1",
+                    "name": "p",
+                    "frame": [320, 180],
+                    "seed": 1,
+                    "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+                    "objects": objects,
+                    "shots": [{"name": "main", "from": 0.0, "to": end, "camera": cams}]
+                }),
+                end,
+            );
+            let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+            let clips: Vec<Clip> = (0..8)
+                .map(|i| {
+                    let mut c = Clip::new(
+                        tone(
+                            9000 + (r.f() * 90_000.0) as usize,
+                            r.r(100.0, 3000.0),
+                            0.03,
+                        ),
+                        480 * (r.f() * 250.0) as i64 + shift,
+                        "world",
+                    );
+                    let mut p =
+                        Placement::object(Name::new(&format!("s{}", i % 6)).unwrap(), 1.0, 9.0);
+                    if r.f() > 0.5 {
+                        p.in_scene = InScene {
+                            keys: vec![(20_000 + shift, r.f()), (90_000 + shift, r.f())],
+                            steps: false,
+                        };
+                    }
+                    c.place = Some(p);
+                    c
+                })
+                .collect();
+            let rooms = match seed % 3 {
+                0 => vec![],
+                1 => vec![room("hall", 0.8, 0.6)],
+                _ => vec![room("hall", 0.8, 0.6), room("hall2", 2.5, 0.7)],
+            };
+            let mut set = Settings::default();
+            if seed % 2 == 0 {
+                set.set("max_voices", 4.0).unwrap();
+            }
+            let m = Mix::prepare_in(
+                Some((end * RATE as f64) as i64),
+                clips,
+                vec![],
+                Some(snap),
+                Some(solid),
+                rooms,
+                set,
+            )
+            .unwrap();
+            films.push(read_all(&m, shift as usize, 4 * RATE - 480));
+        }
+        for (i, (a, b)) in films[0].iter().zip(&films[1]).enumerate() {
+            let d = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+            if d > worst {
+                worst = d;
+                at_seed = seed;
+                where_ = i;
+            }
+        }
+    }
+    assert!(
+        worst < 1.0e-5,
+        "block border mismatch {worst:.7} at seed {at_seed}, sample {where_}"
+    );
 }
 
 #[test]
