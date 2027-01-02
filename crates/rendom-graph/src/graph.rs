@@ -4,6 +4,7 @@ use rendom_gpu::{
 };
 use rendom_gpu::backend::{Backend, CopyRegion, GraphBackend, Slot, Use as GpuUse};
 use rendom_shader::ParamKind;
+use std::collections::{HashMap, HashSet};
 use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,7 +20,7 @@ pub struct ImageId(pub(crate) Id);
 pub struct AccelId(pub(crate) Id);
 
 /// Anything a pass can read or write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Id {
     pub(crate) graph: u32,
     pub(crate) index: u32,
@@ -91,6 +92,72 @@ pub(crate) enum Use {
 }
 
 pub(crate) type Access = (Id, Use, GpuUse);
+
+pub(crate) struct SceneReads {
+    ordered: Vec<Access>,
+    ids: HashSet<Id>,
+}
+
+impl SceneReads {
+    fn new(ids: impl IntoIterator<Item = Id>) -> Self {
+        let mut seen = HashSet::new();
+        let ordered = ids.into_iter().filter(|id| seen.insert(*id))
+            .map(|id| (id, Use::Read, GpuUse::ShaderRead))
+            .collect();
+        Self { ordered, ids: seen }
+    }
+
+    fn without_explicit_reads(self: &Arc<Self>, explicit: &[Access]) -> Arc<Self> {
+        let covered: HashSet<_> = explicit.iter().filter_map(|&(id, use_, stage)| {
+            (use_ == Use::Read && stage == GpuUse::ShaderRead && self.ids.contains(&id))
+                .then_some(id)
+        }).collect();
+        if covered.is_empty() {
+            self.clone()
+        } else {
+            Arc::new(Self::new(self.ordered.iter().filter_map(|&(id, _, _)| {
+                (!covered.contains(&id)).then_some(id)
+            })))
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SceneDependencies {
+    children: HashMap<Id, Option<Arc<[Id]>>>,
+    reads: HashMap<Vec<Id>, Arc<SceneReads>>,
+}
+
+impl SceneDependencies {
+    fn children(
+        &mut self,
+        scene: Id,
+        expand: impl FnOnce() -> Vec<Id>,
+    ) -> Option<Arc<[Id]>> {
+        self.children.entry(scene).or_insert_with(|| {
+            let mut ids = expand();
+            if ids.is_empty() {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            ids.retain(|&id| seen.insert(id));
+            Some(ids.into())
+        }).clone()
+    }
+
+    fn reads(&mut self, scenes: Vec<Id>, explicit: &[Access]) -> Option<Arc<SceneReads>> {
+        if scenes.is_empty() {
+            return None;
+        }
+        let children = &self.children;
+        let reads = self.reads.entry(scenes).or_insert_with_key(|scenes| {
+            Arc::new(SceneReads::new(scenes.iter().flat_map(|scene| {
+                children[scene].as_deref().expect("registered scene").iter().copied()
+            })))
+        });
+        Some(reads.without_explicit_reads(explicit))
+    }
+}
 
 #[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) enum Input {
@@ -180,7 +247,14 @@ pub(crate) struct Pass<R> {
     pub name: String,
     pub work: Work<R>,
     pub uses: Vec<Access>,
+    pub scene_reads: Option<Arc<SceneReads>>,
     pub place: &'static Location<'static>,
+}
+
+impl<R> Pass<R> {
+    pub(crate) fn accesses(&self) -> impl Iterator<Item = &Access> {
+        self.uses.iter().chain(self.scene_reads.iter().flat_map(|reads| &reads.ordered))
+    }
 }
 
 /// The work of one frame: passes in the order they are to be done, each with what it reads and writes.
@@ -197,6 +271,8 @@ pub struct GraphData<R> {
     pub(crate) readbacks: u32,
     pub(crate) checkpoints: Vec<usize>,
     pub(crate) error: Option<Error>,
+    pub(crate) imports: HashMap<usize, Id>,
+    pub(crate) scene_dependencies: SceneDependencies,
 }
 
 /// Fills in one compute pass. Finish it with [`PassBuilder::threads`].
@@ -469,6 +545,8 @@ impl Graph {
             readbacks: 0,
             checkpoints: Vec::new(),
             error: None,
+            imports: HashMap::new(),
+            scene_dependencies: SceneDependencies::default(),
         }
     }
 
@@ -485,14 +563,6 @@ impl Graph {
             graph: self.id,
             index: self.resources.len() as u32 - 1,
         }
-    }
-
-    /// The same lasting thing twice is one thing.
-    fn known(&self, same: impl Fn(&Resource<NativeResource>) -> bool) -> Option<Id> {
-        self.resources.iter().position(same).map(|i| Id {
-            graph: self.id,
-            index: i as u32,
-        })
     }
 
     /// A buffer that lives only inside this frame. Its room is used again by others when nobody needs it any more.
@@ -557,9 +627,21 @@ impl Graph {
     }
 
     fn import(&mut self, handle: NativeResource) -> Id {
-        let key = Device::identity(&handle);
-        self.known(|r| matches!(r, Resource::Imported(raw) if Device::identity(raw) == key))
-            .unwrap_or_else(|| self.add(Resource::Imported(handle)))
+        import_resource(self.id, &mut self.resources, &mut self.imports, handle)
+    }
+
+    fn scene_children(&mut self, id: Id) -> Option<Arc<[Id]>> {
+        let graph = self.id;
+        let imports = &mut self.imports;
+        let resources = &mut self.resources;
+        self.scene_dependencies.children(id, || {
+            let Resource::Imported(handle) = &resources[id.index as usize] else {
+                return Vec::new();
+            };
+            handle.trace_inputs()
+                .map(|child| import_resource(graph, resources, imports, child))
+                .collect()
+        })
     }
 
     /// A compute pass. The inputs are given by their names in the shader.
@@ -620,11 +702,15 @@ impl Graph {
         let stage = if access == Use::Update { GpuUse::BuildUpdate } else { GpuUse::BuildOutput };
         let mut uses = vec![(accel.0, access, stage)];
         if accel.0.graph == self.id {
-            if let Resource::Imported(handle) = &self.resources[accel.0.index as usize] {
+            if let Some(children) = self.scene_children(accel.0) {
+                uses.extend(children.iter().copied().filter(|&id| id != accel.0)
+                    .map(|id| (id, Use::Read, GpuUse::BuildInput)));
+            } else if let Resource::Imported(handle) = &self.resources[accel.0.index as usize] {
                 let handle = handle.clone();
+                let mut seen = HashSet::from([accel.0]);
                 for input in handle.build_inputs() {
                     let id = self.import(input);
-                    if !uses.iter().any(|(existing, _, _)| *existing == id) {
+                    if seen.insert(id) {
                         uses.push((id, Use::Read, GpuUse::BuildInput));
                     }
                 }
@@ -730,30 +816,21 @@ impl Graph {
         &mut self,
         name: &str,
         work: Work<NativeResource>,
-        mut uses: Vec<Access>,
+        uses: Vec<Access>,
         place: &'static Location<'static>,
     ) {
         // A ray query can read any child of a bound scene. Include those
         // allocations for liveness and dependencies, even without a direct binding.
-        for at in 0..uses.len() {
-            let (id, _, stage) = uses[at];
-            if stage != GpuUse::ShaderRead || id.graph != self.id {
-                continue;
-            }
-            if let Resource::Imported(handle) = &self.resources[id.index as usize] {
-                for child in handle.trace_inputs() {
-                    let id = self.import(child);
-                    let read = (id, Use::Read, GpuUse::ShaderRead);
-                    if !uses.contains(&read) {
-                        uses.push(read);
-                    }
-                }
-            }
-        }
+        let scenes = uses.iter().filter_map(|&(id, _, stage)| {
+            (stage == GpuUse::ShaderRead && id.graph == self.id
+                && self.scene_children(id).is_some()).then_some(id)
+        }).collect();
+        let scene_reads = self.scene_dependencies.reads(scenes, &uses);
         self.passes.push(Pass {
             name: name.into(),
             work,
             uses,
+            scene_reads,
             place,
         });
     }
@@ -764,27 +841,53 @@ impl Graph {
 
 }
 
+fn import_resource(
+    graph: u32,
+    resources: &mut Vec<Resource<NativeResource>>,
+    imports: &mut HashMap<usize, Id>,
+    handle: NativeResource,
+) -> Id {
+    *imports.entry(Device::identity(&handle)).or_insert_with(|| {
+        let index = resources.len() as u32;
+        resources.push(Resource::Imported(handle));
+        Id { graph, index }
+    })
+}
+
 impl<R: Clone> GraphData<R> {
     /// Finds mistakes and passes nobody needs. Returns for each pass whether it is needed.
     pub(crate) fn check(&mut self, gpu: &impl GraphBackend<Raw = R>) -> Result<Vec<bool>> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
-        for p in &self.passes {
-            for (i, (id, u, _)) in p.uses.iter().enumerate() {
+        let mut seen = vec![None; self.resources.len()];
+        for (number, p) in self.passes.iter().enumerate() {
+            let alias = |id: Id| {
+                let name = self.resources[id.index as usize].name(gpu);
+                Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, name), "Bind it once with .update(...), or write into another image and swap them.").at(p.place)
+            };
+            for &(id, u, _) in &p.uses {
                 if id.graph != self.id {
                     return Err(Error::new("graph.foreign_id", format!("Pass '{}' uses something that belongs to another graph", p.name), "Temporary things live in one graph. Declare it again, or make a lasting buffer or image with the device.").at(p.place));
                 }
-                let r = &self.resources[id.index as usize];
-                if p.uses[..i]
-                    .iter()
-                    .any(|(o, w, _)| o == id && (*w != Use::Read || *u != Use::Read))
+                let previous = &mut seen[id.index as usize];
+                if previous.is_some_and(|(pass, access)| pass == number && (access != Use::Read || u != Use::Read)) {
+                    return Err(alias(id));
+                }
+                *previous = Some((number, u));
+            }
+            if let Some(reads) = &p.scene_reads {
+                // Scene reads are unique. The only possible conflict is an explicit write.
+                if p.uses.iter().any(|&(id, use_, _)| use_ != Use::Read && reads.ids.contains(&id))
+                    && let Some(&(id, _, _)) = reads.ordered.iter().find(|&&(id, _, _)| {
+                        seen[id.index as usize].is_some_and(|(pass, access)| pass == number && access != Use::Read)
+                    })
                 {
-                    return Err(Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name(gpu)), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
+                    return Err(alias(id));
                 }
             }
         }
-        // from the end: a pass counts if somebody after it needs its result, or if the result stays
+        // Imported child shapes never enter the transient pool and their writes are always live.
         let mut needed = vec![false; self.resources.len()];
         let mut live = vec![false; self.passes.len()];
         for (i, p) in self.passes.iter().enumerate().rev() {
@@ -799,8 +902,9 @@ impl<R: Clone> GraphData<R> {
                 }
             }
         }
-        // from the start: nobody reads what was never written
+        // Once all members of a scene read set are filled, later passes can reuse that check.
         let mut filled: Vec<bool> = self.resources.iter().map(|r| r.is_filled(gpu)).collect();
+        let mut verified_reads = HashSet::new();
         for (p, _) in self.passes.iter().zip(&live).filter(|(_, l)| **l) {
             for (id, u, _) in &p.uses {
                 let i = id.index as usize;
@@ -809,6 +913,17 @@ impl<R: Clone> GraphData<R> {
                     return Err(Error::new("graph.read_before_write", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name(gpu)), format!("Add a pass before it that writes '{}', or clear it first. The frame was not drawn.", r.name(gpu))).at(p.place));
                 }
                 filled[i] = true;
+            }
+            if let Some(reads) = &p.scene_reads
+                && verified_reads.insert(Arc::as_ptr(reads))
+            {
+                for &(id, _, _) in &reads.ordered {
+                    let i = id.index as usize;
+                    if !filled[i] {
+                        let r = &self.resources[i];
+                        return Err(Error::new("graph.read_before_write", format!("Pass '{}' reads '{}', but nothing has been written there", p.name, r.name(gpu)), "Add a pass before this one that writes '{}', or clear it first. The frame was not drawn.").at(p.place));
+                    }
+                }
             }
         }
         if !live.contains(&true) {
@@ -819,6 +934,46 @@ impl<R: Clone> GraphData<R> {
             ));
         }
         Ok(live)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_scene_reads_expand_children_once_and_keep_first_use_order() {
+        let id = |index| Id { graph: 1, index };
+        let mut dependencies = SceneDependencies::default();
+        let mut visits = 0;
+        let mut shared = None;
+        for _ in 0..64 {
+            for (scene, first) in [(id(1), 16), (id(2), 1040)] {
+                dependencies.children(scene, || {
+                    visits += 2048;
+                    (first..first + 2048).map(id).collect()
+                });
+            }
+            let reads = dependencies.reads(vec![id(1), id(2)], &[]).unwrap();
+            if let Some(first) = &shared {
+                assert!(Arc::ptr_eq(first, &reads));
+            } else {
+                shared = Some(reads);
+            }
+        }
+        assert_eq!(visits, 4096);
+        let shared = shared.unwrap();
+        let expected = (16..3088).map(|i| (id(i), Use::Read, GpuUse::ShaderRead));
+        assert!(shared.ordered.iter().copied().eq(expected));
+        let explicit = [
+            (id(17), Use::Read, GpuUse::ShaderRead),
+            (id(18), Use::Read, GpuUse::BuildInput),
+            (id(19), Use::Write, GpuUse::ShaderWrite),
+        ];
+        let reads = dependencies.reads(vec![id(1), id(2)], &explicit).unwrap();
+        assert!(reads.ordered.iter().copied().eq(
+            shared.ordered.iter().copied().filter(|access| *access != explicit[0])
+        ));
     }
 }
 
