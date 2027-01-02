@@ -437,3 +437,35 @@ fn duplicate_script_act_names_report_both_declarations() {
         })
     );
 }
+
+#[test]
+fn walk_to_script_accepts_all_walk_knobs_and_rejects_bad_values() {
+    let vm = Vm::new(false).unwrap();
+    let snapshot = run(
+        &vm,
+        r#"
+            actor('box'):walk_to('lamp', {
+                name = 'arrival',
+                from = 0,
+                stop = 0.9,
+                pace = 1.0,
+                stride = 0.5,
+                cadence = 2.0,
+                crouch = 0.01,
+                turn_rate = 25,
+                body_lead = 20,
+                reaim_limit = 0.55,
+                toe_clearance = 0.015,
+            })
+        "#,
+    )
+    .unwrap();
+    assert!(snapshot.strike("arrival.ends").is_ok());
+
+    let err = run(
+        &vm,
+        "actor('box'):walk_to('lamp', { name = 'arrival', from = 0, turn_rate = 120 })",
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "act.bad_walk");
+}

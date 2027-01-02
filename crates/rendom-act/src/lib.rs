@@ -3,13 +3,22 @@
 mod feet;
 mod float;
 mod order;
+mod pelvis;
 mod play;
 mod rows;
+mod shoe;
+mod steps;
 mod stored;
+mod swing;
 mod walk;
 
+pub use feet::Walker as WalkProfile;
 pub use play::{Play, Span};
-pub use feet::{FootstepState, StepPlan, StepPose, WalkStep, Walker as WalkProfile};
+pub use rendom_scene::{
+    DEFAULT_BODY_LEAD_DEG, DEFAULT_REAIM_LIMIT, DEFAULT_TOE_CLEARANCE_M, DEFAULT_TURN_RATE_DEG,
+    MIN_CADENCE, WalkKnobs,
+};
+pub use steps::{FootstepState, StepInput, StepPlan, StepPose, WalkCheckpoint, WalkStep};
 pub use stored::{Stored, freeze, home, open_frozen, perform_cached, perform_cached_with, preview, preview_with};
 pub use walk::{Walk as WalkPath, WalkState};
 

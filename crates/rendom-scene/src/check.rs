@@ -750,6 +750,11 @@ pub(crate) fn check_located(
                 errors.push(locate(unknown("act target", name, scene.objects.iter().map(|object| &object.name)), &path, &path));
             }
         }
+        if let Some(knobs) = act.deed.walk_knobs()
+            && let Err(error) = knobs.check()
+        {
+            errors.push(locate(error, &path, &path));
+        }
         let problem = match scene.object(act.who.as_str()) {
             None => Some(unknown("act subject", &act.who, scene.objects.iter().map(|object| &object.name))),
             Some(object) if !crate::writers::admits_rows(object) => Some(refused(
