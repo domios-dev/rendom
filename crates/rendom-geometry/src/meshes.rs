@@ -2,6 +2,7 @@
 
 use crate::cache::{CachedMeshlets, GeometryCache, GeometryCacheStats, MeshFormsKey, MeshesLayoutKey};
 use crate::foliage::{FoliageActor, FoliageDeform};
+use crate::water;
 use crate::world::{World, refused};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -345,6 +346,7 @@ pub(crate) struct Meshes {
     pub skinning: Option<Skinning>,
     /// Wind-deformed foliage actors and their shared rest/wind buffers, if any standalone mesh carries a wind map.
     pub foliage: Option<FoliageDeform>,
+    pub water: Vec<water::Actor>,
     /// Identity addresses used only for matching live inputs, not for accessing mesh data.
     /// One per entry of `meshes` (static deduplicated; one entry per skinned actor),
     /// their optional content digests, and whether each entry is skinned.
@@ -422,6 +424,7 @@ impl Meshes {
     pub fn new_cached(
         gpu: &Device,
         world: &World,
+        water_pools: &[water::Pool],
         mut cache: Option<&mut GeometryCache>,
     ) -> Result<Option<Arc<Self>>> {
         if let Some(c) = cache.as_deref_mut() {
@@ -468,7 +471,7 @@ impl Meshes {
         if !any_mesh {
             return Ok(None);
         }
-        let layout_key = (all_have_keys && cache.is_some()).then_some(MeshesLayoutKey {
+        let layout_key = (all_have_keys && cache.is_some() && water_pools.is_empty()).then_some(MeshesLayoutKey {
             groups: layout_groups,
             meshlets: world.meshlets,
         });
@@ -530,6 +533,9 @@ impl Meshes {
         if entries.is_empty() {
             return Ok(None);
         }
+        let pools: Vec<_> = entry_keys.iter().map(|key| {
+            water_pools.iter().find(|pool| Some(pool.mesh) == *key)
+        }).collect();
         // Check 32-bit buffer limits (accounting for shared triangles across skinned actors).
         let mut unique_tris = 0usize;
         let mut seen_ptrs: Vec<*const Mesh> = Vec::new();
@@ -558,7 +564,7 @@ impl Meshes {
         let mut blas_reused = 0usize;
         let mut blas_built = 0usize;
         for (n, ((mesh, key), fol_piece)) in entries.iter().zip(&entry_keys).zip(&entry_foliage_piece).enumerate() {
-            if mesh.skeleton.is_some() || fol_piece.is_some() {
+            if mesh.skeleton.is_some() || fol_piece.is_some() || pools[n].is_some() {
                 continue;
             }
             let blas_key = key.map(|digest| MeshFormsKey {
@@ -644,9 +650,31 @@ impl Meshes {
         let mut fol_wind_corners: Vec<GpuWindCorner> = Vec::new();
         let mut fol_wind_branches: Vec<GpuWindBranch> = Vec::new();
         let mut foliage_actors: Vec<FoliageActor> = Vec::new();
+        let mut water = Vec::new();
 
         for (number, (mesh, fol_piece)) in entries.iter().zip(&entry_foliage_piece).enumerate() {
-            if let Some(skel) = &mesh.skeleton {
+            if let Some(pool) = pools[number] {
+                let first_triangle = triangles.len() as u32;
+                let first_corner = corners.len() as u32;
+                let resting = unit(mesh);
+                let actor = water::Actor::new(gpu, pool, mesh, &resting, first_corner)?;
+                triangles.extend_from_slice(&mesh.triangles);
+                corners.extend(resting);
+                normals.resize(corners.len(), fold([0.0, 0.0, 1.0]));
+                let count = mesh.triangles.len() as u32;
+                last.push(MeshRest {
+                    shape: shapes.push(actor.blas.clone()),
+                    first_triangle,
+                    first_corner,
+                    size: size(mesh),
+                    first_colour: NO_COLOURS,
+                    solid: count,
+                    asks: 2,
+                });
+                last_counts.push(count);
+                first_triangles.push(first_triangle);
+                water.push(actor);
+            } else if let Some(skel) = &mesh.skeleton {
                 let shared_idx = if let Some(idx) = shared_skinned.iter().position(|s| std::ptr::eq(s.ptr, *mesh)) {
                     idx
                 } else {
@@ -914,7 +942,8 @@ impl Meshes {
         if world.meshlets {
             let mut to_build = Vec::new();
             for (idx, ((mesh, key), fol_p)) in entries.iter().zip(&entry_keys).zip(&entry_foliage_piece).enumerate() {
-                if mesh.skeleton.is_some()
+                if pools[idx].is_some()
+                    || mesh.skeleton.is_some()
                     || fol_p.is_some()
                     || mesh.moments.len() > 1
                     || mesh.triangles.len() < MESHLET_MIN_TRIANGLES
@@ -1054,6 +1083,15 @@ impl Meshes {
         };
         let meshlet_count = meshlets.iter().filter(|h| h.is_some()).count();
 
+        if !water.is_empty() {
+            let mut commands = gpu.commands()?;
+            for pool in &water {
+                commands.build(&pool.blas, None)?;
+            }
+            let work = gpu.submit(commands)?;
+            gpu.wait(&work, "build the pool grids")?;
+        }
+
         // A selected window can contain only empty mesh moments.
         triangles.resize(triangles.len().max(1), [0; 3]);
         corners.resize(corners.len().max(1), [0.0; 3]);
@@ -1076,6 +1114,7 @@ impl Meshes {
             patterns: Patterns::new(gpu, &entries)?,
             skinning,
             foliage,
+            water,
             entries_skinned: entries.iter().zip(&entry_foliage_piece).map(|(m, fp)| m.skeleton.is_some() || fp.is_some()).collect(),
             entries: entries.into_iter().map(|mesh| std::ptr::from_ref(mesh).addr()).collect(),
             entry_keys,
@@ -1205,8 +1244,9 @@ impl Meshes {
         let patterns = self.patterns.iter().flat_map(|patterns| &patterns.buffers);
         let skin = self.skinning.as_ref().map_or(0, Skinning::bytes);
         let fol = self.foliage.as_ref().map_or(0, FoliageDeform::bytes);
+        let water: u64 = self.water.iter().map(water::Actor::corner_bytes).sum();
         let lod = self.lod_gpu.as_ref().map_or(0, LodMeshletGpu::bytes);
-        structures + skin + fol + lod + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
+        structures + skin + fol + lod + water + self.buffers.iter().chain(cuts).chain(patterns).map(Buffer::size).sum::<u64>()
     }
 }
 

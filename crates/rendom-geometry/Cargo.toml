@@ -18,6 +18,7 @@ rendom-mesh = { path = "../rendom-mesh" }
 rendom-graph = { path = "../rendom-graph" }
 rendom-shading = { path = "../rendom-shading" }
 rendom-shader = { path = "../rendom-shader" }
+rendom-water = { path = "../rendom-water" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

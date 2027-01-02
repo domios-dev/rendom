@@ -319,6 +319,7 @@ pub(crate) struct FrameKernels {
     skin: Option<Kernel>,
     /// Only for a film with wind-mapped foliage meshes.
     foliage: Option<Kernel>,
+    water: Option<Kernel>,
 }
 
 /// The geometry of one frame, while its graph is written. First [`Now::sample`] for a moment,
@@ -587,6 +588,7 @@ impl FrameKernels {
         copies: bool,
         skinned: bool,
         foliage: bool,
+        water: bool,
         fast_only: bool,
         fast_need_shadow: bool,
         compile: &mut dyn Compile,
@@ -594,6 +596,7 @@ impl FrameKernels {
         let [flying, landed, trace, shadow, layers, mask, lean] = sources;
         let skin_src = skinned.then(skin_source);
         let fol_src = foliage.then(foliage_source);
+        let water_src = water.then(crate::water::source);
         let need_trace = !fast_only;
         let need_shadow = !fast_only || fast_need_shadow;
         let need_layers = !fast_only;
@@ -623,6 +626,9 @@ impl FrameKernels {
         if let Some(ref s) = fol_src {
             batch.push(s);
         }
+        if let Some(ref s) = water_src {
+            batch.push(s);
+        }
         compile.ahead(&batch);
 
         Ok(Self {
@@ -636,6 +642,7 @@ impl FrameKernels {
             lean: copies.then(|| compile.kernel(lean)).transpose()?,
             skin: skin_src.as_ref().map(|s| compile.kernel(s)).transpose()?,
             foliage: fol_src.as_ref().map(|s| compile.kernel(s)).transpose()?,
+            water: water_src.as_ref().map(|s| compile.kernel(s)).transpose()?,
         })
     }
 }
@@ -663,7 +670,7 @@ impl Geometry {
         world: &World,
         cache: Option<&mut GeometryCache>,
     ) -> Result<Self> {
-        Self::build_with_cache(gpu, compile, world, false, false, cache)
+        Self::new_with_pools(gpu, compile, world, &[], false, false, cache)
     }
 
     /// Brings a world to the card for `Way::Fast`, skipping ray-traced `trace`, `layers`, `mask`
@@ -675,26 +682,33 @@ impl Geometry {
         need_shadow: bool,
         cache: Option<&mut GeometryCache>,
     ) -> Result<Self> {
-        Self::build_with_cache(gpu, compile, world, true, need_shadow, cache)
+        Self::new_with_pools(gpu, compile, world, &[], true, need_shadow, cache)
     }
 
-    fn build_with_cache(
+    /// Brings a world and its displaced pool meshes to the card.
+    pub fn new_with_pools(
         gpu: &Device,
         compile: &mut dyn Compile,
         world: &World,
+        pools: &[crate::water::Pool],
         fast_only: bool,
         fast_need_shadow: bool,
         mut cache: Option<&mut GeometryCache>,
     ) -> Result<Self> {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
-        let meshes = Meshes::new_cached(gpu, world, cache.as_deref_mut())?;
+        let meshes = Meshes::new_cached(gpu, world, pools, cache.as_deref_mut())?;
         let mut shapes = meshes.as_ref().map_or_else(ShapeTable::default, |m| m.shapes.clone());
         let copies = Copies::new(gpu, world, meshes.as_deref(), &mut shapes)?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
         let patterns = meshes.as_ref().is_some_and(|m| m.patterns().is_some());
         let mut sources = sources(world.field.as_ref(), bodies.is_some(), words, meshes.as_ref().map(|m| m.cuts().is_some()), patterns, world.skins, bits)?;
+        if !pools.is_empty() {
+            for source in &mut sources {
+                *source = source.clone().define("POOL_MESHES", 1u32);
+            }
+        }
         if bodies.as_ref().is_some_and(|bodies| bodies.forms.is_some()) {
             for source in &mut sources[2..4] {
                 *source = with_forms(source.clone(), &world.forms)?;
@@ -702,7 +716,8 @@ impl Geometry {
         }
         let skinned = meshes.as_ref().is_some_and(|m| m.has_skinned());
         let foliage = meshes.as_ref().is_some_and(|m| m.has_foliage());
-        let kernels = FrameKernels::new(&sources, bits > 0, skinned, foliage, fast_only, fast_need_shadow, compile)?;
+        let water = !pools.is_empty();
+        let kernels = FrameKernels::new(&sources, bits > 0, skinned, foliage, water, fast_only, fast_need_shadow, compile)?;
 
         let mut rest: Vec<PieceRest> = Vec::new();
         let mut objects = Vec::new();
@@ -759,7 +774,8 @@ impl Geometry {
             skinned: world
                 .pieces
                 .iter()
-                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some() || m.foliage.is_some()))
+                .map(|p| p.shapes.mesh.is_some_and(|m| m.skeleton.is_some() || m.foliage.is_some())
+                    || pools.iter().any(|pool| p.shapes.mesh_key == Some(pool.mesh)))
                 .collect(),
             has_field: world.field.is_some(),
             flying: None,
@@ -793,11 +809,13 @@ impl Geometry {
     pub fn reload(&mut self, compile: &mut dyn Compile) -> Result<()> {
         let skinned = self.meshes.as_ref().is_some_and(|m| m.has_skinned());
         let foliage = self.meshes.as_ref().is_some_and(|m| m.has_foliage());
+        let water = self.meshes.as_ref().is_some_and(|m| !m.water.is_empty());
         self.kernels = FrameKernels::new(
             &self.sources,
             self.copy_bits > 0,
             skinned,
             foliage,
+            water,
             self.fast_only,
             self.fast_need_shadow,
             compile,
@@ -899,6 +917,10 @@ impl Geometry {
     /// Are any meshes present in this geometry?
     pub fn has_meshes(&self) -> bool {
         self.meshes.is_some()
+    }
+
+    pub fn has_pool_meshes(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|meshes| !meshes.water.is_empty())
     }
 
     /// Do any meshes carry `alphaMode: MASK` cut-out textures?
@@ -1375,6 +1397,13 @@ impl Now {
                 } else {
                     g.build_mesh("build foliage mesh", blas);
                 }
+            }
+        }
+        if let (Some(meshes), Some(kernel), Some(buffers)) =
+            (&self.forms_of, &self.kernels.water, &self.meshes)
+        {
+            for pool in &meshes.water {
+                pool.record(g, kernel, moment.tick, buffers[3], buffers[4]);
             }
         }
         if let (Some(now), Some(buffers)) = (self.forms_of.as_ref().and_then(|m| m.at(moment.tick)), &mut self.meshes) {

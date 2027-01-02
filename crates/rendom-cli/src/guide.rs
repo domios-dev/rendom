@@ -442,6 +442,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/materials.png"),
     },
     Topic {
+        name: "water",
+        section: "looks",
+        summary: "Build a moving pool and probe its height, normal and depth",
+        markdown: include_str!("../../../docs/guide/water.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/water.png"),
+    },
+    Topic {
         name: "screens",
         section: "looks",
         summary: "A picture, numbered frames, or a video on the front of a thing",

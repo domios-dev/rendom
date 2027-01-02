@@ -1666,6 +1666,7 @@ dependencies = [
  "rendom-sound",
  "rendom-speaker",
  "rendom-store",
+ "rendom-water",
  "serde",
  "serde_json",
  "tempfile",
@@ -1749,6 +1750,7 @@ dependencies = [
  "rendom-scene",
  "rendom-shader",
  "rendom-shading",
+ "rendom-water",
  "serde",
  "serde_json",
  "tempfile",
@@ -1976,6 +1978,7 @@ dependencies = [
  "rendom-scene",
  "rendom-shader",
  "rendom-sim",
+ "rendom-water",
  "serde",
  "serde_json",
  "tempfile",
@@ -2091,6 +2094,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "rendom-water"
+version = "0.1.0"
+dependencies = [
+ "rendom-core",
+ "rendom-scene",
+ "rendom-solid",
+ "wide",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
 use rendom_solid::{Capsule, What};
 #[cfg(test)]
 use rendom_solid::Solid;
+use rendom_water::Water;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -89,7 +90,7 @@ pub const COMMANDS: &[Command] = &[
         path: &["probe"],
         topic: "changing",
         summary: "Inspect objects in the picture, find ground, test a sight line or sweep a body.",
-        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME | --xy X,Y] [--scene FILE] [--time FILE]\nrendom probe [NAME] (--below X,Y,Z [--most M] | --between A B | --sweep A B --radius R --height H) [--at T] [--out PNG] [--scene FILE] [--time FILE]",
+        usage: "rendom probe [NAME...] [--at T | --range A..B | --shot NAME | --xy X,Y] [--scene FILE] [--time FILE]\nrendom probe [NAME] (--below X,Y,Z [--most M] | --between A B | --sweep A B --radius R --height H) [--at T] [--out PNG] [--scene FILE] [--time FILE]\nrendom probe POOL --at T --place X,Y [--scene FILE] [--time FILE]",
         args: &[
             Arg {
                 name: "[name...]",
@@ -100,6 +101,14 @@ pub const COMMANDS: &[Command] = &[
                 about: "What to ask about.",
             },
             AT,
+            Arg {
+                name: "--place",
+                value: "X,Y",
+                required: false,
+                unit: "metres",
+                default: "none",
+                about: "Ask a pool for its height, normal and depth at a world point.",
+            },
             Arg {
                 name: "--range",
                 value: "A..B",
@@ -188,7 +197,29 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "For each name in_frame (yes, part, no), screen box in points, stands_on, gap_m, size_m. Over several frames also bad_frames and the first and last of them.",
         },
-        errors: &[UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE, SOLID_UNKNOWN, SOLID_CANNOT],
+        errors: &[
+            UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE, SOLID_UNKNOWN, SOLID_CANNOT,
+            ErrorDoc {
+                code: "water.rules",
+                failure: Failure::Refused,
+                when: "A pool requires film.rules set to 2.",
+            },
+            ErrorDoc {
+                code: "water.too_fine",
+                failure: Failure::Refused,
+                when: "A pool needs more than 512 cells on an axis. The answer gives the spacing that fits.",
+            },
+            ErrorDoc {
+                code: "water.overlap",
+                failure: Failure::Refused,
+                when: "Two pool footprints overlap.",
+            },
+            ErrorDoc {
+                code: "water.bed_moves",
+                failure: Failure::Refused,
+                when: "The named bed moves during the film.",
+            },
+        ],
         next: "If something is outside, the answer names the change that brings it back.",
         needs_gpu: false,
         run: Action::Json(|rest| run(0, rest, probe)),
@@ -318,7 +349,7 @@ fn film_time(words: &Words, scene: &Scene) -> Result<FilmTime, Error> {
 /// A probe with what was counted over several frames.
 type Probed = (Name, ObjectProbe, Value);
 
-fn parse_xy(words: &Words, text: &str) -> Result<[f64; 2], Error> {
+fn parse_xy(words: &Words, flag: &str, text: &str) -> Result<[f64; 2], Error> {
     let trimmed = text.trim().trim_start_matches('[').trim_end_matches(']');
     let parts: Vec<&str> = if trimmed.contains(',') {
         trimmed.split(',').map(str::trim).collect()
@@ -326,18 +357,18 @@ fn parse_xy(words: &Words, text: &str) -> Result<[f64; 2], Error> {
         trimmed.split_whitespace().collect()
     };
     if parts.len() != 2 {
-        return Err(words.wrong(format!("--xy {text} is not X,Y (for example --xy 12,42)")));
+        return Err(words.wrong(format!("{flag} {text} is not X,Y (for example {flag} 12,42)")));
     }
     let x: f64 = parts[0]
         .parse()
         .ok()
         .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| words.wrong(format!("--xy {text}: \"{}\" is not a finite number", parts[0])))?;
+        .ok_or_else(|| words.wrong(format!("{flag} {text}: \"{}\" is not a finite number", parts[0])))?;
     let y: f64 = parts[1]
         .parse()
         .ok()
         .filter(|v: &f64| v.is_finite())
-        .ok_or_else(|| words.wrong(format!("--xy {text}: \"{}\" is not a finite number", parts[1])))?;
+        .ok_or_else(|| words.wrong(format!("{flag} {text}: \"{}\" is not a finite number", parts[1])))?;
     Ok([x, y])
 }
 
@@ -345,7 +376,7 @@ fn probe_xy(words: &Words, xy_text: &str) -> Answer {
     if ["--at", "--range", "--shot"].iter().any(|flag| words.has(flag)) {
         return Err(words.wrong("--xy cannot be combined with --at, --range or --shot"));
     }
-    let [x, y] = parse_xy(words, xy_text)?;
+    let [x, y] = parse_xy(words, "--xy", xy_text)?;
     let laid = Laid::read(&words.scene(), &words.strikes()?)?;
     let scene = &laid.solved.scene;
     let known: Vec<&str> = scene
@@ -466,6 +497,12 @@ fn probe_xy(words: &Words, xy_text: &str) -> Answer {
 
 fn probe(words: &Words) -> Answer {
     let solid_flags = ["--below", "--between", "--sweep", "--most", "--radius", "--height", "--out"];
+    if let Some(place) = words.get("--place") {
+        if solid_flags.iter().chain(&["--xy", "--range", "--shot"]).any(|flag| words.has(flag)) {
+            return Err(words.wrong("--place requires a single pool query"));
+        }
+        return probe_water(words, place);
+    }
     if solid_flags.iter().any(|flag| words.has(flag)) {
         return probe_solid(words);
     }
@@ -598,6 +635,34 @@ fn probe(words: &Words) -> Answer {
         next.push(format!("rendom frame --at {frame}f"));
     }
     Ok((data, next))
+}
+
+fn probe_water(words: &Words, place: &str) -> Answer {
+    let [pool] = words.exactly::<1>("one pool name")?;
+    let pool = Name::new(pool)?;
+    let at = words.get("--at").ok_or_else(|| words.wrong("--place needs --at T"))?;
+    let place = parse_xy(words, "--place", place)?.map(|axis| axis as f32);
+    if !place.into_iter().all(f32::is_finite) {
+        return Err(words.wrong("--place is outside the range of world coordinates"));
+    }
+    let path = words.scene();
+    let loaded = load::scene(&path, || words.strikes())?;
+    let time = film_time(words, &loaded.scene)?;
+    let folder = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let snapshot = load::snapshot(&loaded.scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
+    let tick = moment(at, Some(film.time))?.resolve(&film.time.strikes)?;
+    let water = Water::prepare(film, &pool)?;
+    let surface = water.at(place, tick).map(|surface| {
+        json!({
+            "height_m": surface.height, "normal": surface.up, "depth_m": surface.depth,
+            "velocity_m_s": surface.velocity,
+        })
+    });
+    Ok((json!({"pool": pool, "tick": tick.0, "place_m": place, "surface": surface}), Vec::new()))
 }
 
 /// A thing that flies, or whose support does, stands on nothing yet. Its contact is judged where both have landed: at

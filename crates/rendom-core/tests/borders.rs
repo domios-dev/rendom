@@ -85,7 +85,7 @@ fn crates_depend_only_downwards() {
 #[test]
 fn no_file_belongs_to_two_workers() {
     let split = block("```text files");
-    assert_eq!(split.len(), 14);
+    assert_eq!(split.len(), 15);
     let whole = |path: &str| path.strip_suffix("**").map(str::to_owned);
     let covers = |a: &str, b: &str| a == b || whole(a).is_some_and(|folder| b.starts_with(&folder));
     for (i, (worker, files)) in split.iter().enumerate() {
