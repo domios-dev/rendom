@@ -666,7 +666,7 @@ impl Runner {
                 Real::Buffer(b) => self.gpu.record(c, Command::Fill {
                     to: &Raw::from(b), value: f32::NAN.to_bits(),
                 })?,
-                Real::Image(i) if i.desc().samples <= 1 && !i.desc().format.is_depth() =>
+                Real::Image(i) if i.desc().can_clear_color() =>
                     self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: [f32::NAN; 4] })?,
                 _ => {}
             }

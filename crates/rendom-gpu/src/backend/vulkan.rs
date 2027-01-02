@@ -1,5 +1,5 @@
 use super::{
-    Abilities, Backend, Command, ConstantBytes, CopyRegion, Input, MeshBuild, Presentation, Rays,
+    Abilities, Backend, Command, ConstantBytes, CopyRegion, Input, MeshBuild, Presentation,
     Screen, Slot, Thing, Use,
 };
 use crate::accel::Kind;
@@ -251,9 +251,7 @@ impl Backend for Device {
     }
 
     fn abilities(&self) -> Abilities {
-        Abilities {
-            rays: Rays::Hardware,
-        }
+        self.0.core.abilities
     }
 
     fn make(&self, thing: Thing<'_, Raw>) -> Result<Raw> {
@@ -430,6 +428,9 @@ impl Backend for Device {
                     .map(|color| {
                         let image = color.image.image()?;
                         image.require_usage(ImageUsage::ATTACHMENT)?;
+                        if image.desc().format.is_depth() {
+                            return Err(Raw::wrong("a color attachment"));
+                        }
                         Ok(ColorAttachment {
                             image: image.clone(),
                             clear: color.clear,
@@ -441,6 +442,9 @@ impl Backend for Device {
                     .map(|depth| {
                         let image = depth.image.image()?;
                         image.require_usage(ImageUsage::ATTACHMENT)?;
+                        if !image.desc().format.is_depth() {
+                            return Err(Raw::wrong("a depth attachment"));
+                        }
                         Ok(DepthAttachment {
                             image: image.clone(),
                             clear: depth.clear,
@@ -473,6 +477,9 @@ impl Backend for Device {
             Command::Clear { to, color } => {
                 let image = to.image()?;
                 image.require_usage(ImageUsage::COPY_TO)?;
+                if !image.desc().can_clear_color() {
+                    return Err(Raw::wrong("a single-sampled color image"));
+                }
                 encoder.encode_clear(image, color);
                 Ok(())
             }

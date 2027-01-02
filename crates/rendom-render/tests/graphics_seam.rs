@@ -1,53 +1,173 @@
 use std::fs;
 use std::path::Path;
 
-fn identifier(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+fn word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
 }
 
-fn forbidden(line: &str) -> Option<&'static str> {
-    let code = line.split("//").next().unwrap();
-    for symbol in ["ash", "vk", "spirv", "metal"] {
-        for (start, name) in code.match_indices(symbol) {
-            let before = &code[..start];
-            let after = &code[start + name.len()..];
-            if before.ends_with(identifier) || after.starts_with(identifier) {
-                continue;
+fn tokens(source: &str) -> Vec<(&str, usize)> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut line = 1;
+    while start < bytes.len() {
+        let rest = &bytes[start..];
+        let mut end = start + 1;
+        let mut include = true;
+        let mut token_start = start;
+        match rest {
+            [byte, ..] if byte.is_ascii_whitespace() => include = false,
+            [b'/', b'/', ..] => {
+                end = start + rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                include = false;
             }
-            if symbol == "spirv" || after.trim_start().starts_with("::") {
-                return Some(symbol);
+            [b'/', b'*', ..] => {
+                let mut depth = 1;
+                end += 1;
+                while end < bytes.len() && depth > 0 {
+                    match &bytes[end..] {
+                        [b'/', b'*', ..] => {
+                            depth += 1;
+                            end += 2;
+                        }
+                        [b'*', b'/', ..] => {
+                            depth -= 1;
+                            end += 2;
+                        }
+                        _ => end += 1,
+                    }
+                }
+                include = false;
             }
-            // These declarations name backend modules. Material variables such as
-            // `surface.metal` and the engine's `metal.slang` are ordinary scene code.
-            if matches!(symbol, "ash" | "metal")
-                && matches!(
-                    before.trim_end().rsplit(|c: char| !identifier(c)).next(),
-                    Some("use" | "crate" | "mod" | "import" | "namespace")
-                )
+            [b'r' | b'b' | b'c', ..] if raw_string(rest).is_some() => {
+                end = start + raw_string(rest).unwrap();
+            }
+            [b'r', b'#', first, ..] if word(*first) => {
+                token_start += 2;
+                let name = &rest[2..];
+                end = token_start + name.iter().position(|&b| !word(b)).unwrap_or(name.len());
+            }
+            [b'"', ..] => {
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    end += 1;
+                    if byte == b'"' {
+                        break;
+                    }
+                    if byte == b'\\' && end < bytes.len() {
+                        end += 1;
+                    }
+                }
+            }
+            [b'\'', ..] => {
+                // Lifetimes and labels start with the same punctuation as character literals.
+                let character = source[end..].chars().next();
+                if let Some(value) = character {
+                    let close = if value == '\\' {
+                        rest[2..]
+                            .iter()
+                            .position(|&b| matches!(b, b'\'' | b'\n'))
+                            .map(|offset| start + offset + 2 + usize::from(rest[2] == b'\''))
+                    } else {
+                        Some(end + value.len_utf8())
+                    };
+                    if let Some(close) = close.filter(|&close| bytes.get(close) == Some(&b'\'')) {
+                        end = close + 1;
+                    }
+                }
+            }
+            [b':', b':', ..] => end += 1,
+            [byte, ..] if word(*byte) => {
+                end = start + rest.iter().position(|&b| !word(b)).unwrap_or(rest.len());
+            }
+            _ => {}
+        }
+        if include {
+            tokens.push((&source[token_start..end], line));
+        }
+        line += bytes[start..end].iter().filter(|&&b| b == b'\n').count();
+        start = end;
+    }
+    tokens
+}
+
+fn raw_string(rest: &[u8]) -> Option<usize> {
+    let text = rest
+        .strip_prefix(b"b")
+        .or_else(|| rest.strip_prefix(b"c"))
+        .unwrap_or(rest);
+    let tail = text.strip_prefix(b"r")?;
+    let hashes = tail.iter().take_while(|&&b| b == b'#').count();
+    let body = tail[hashes..].strip_prefix(b"\"")?;
+    let close = body
+        .windows(hashes + 1)
+        .position(|window| window[0] == b'"' && window[1..].iter().all(|&b| b == b'#'));
+    Some(close.map_or(rest.len(), |close| {
+        rest.len() - body.len() + close + hashes + 1
+    }))
+}
+
+fn forbidden(source: &str) -> Option<(&str, usize)> {
+    let tokens = tokens(source);
+    let mut import = false;
+    let mut macro_scope = Vec::new();
+    let token = |index: usize| tokens.get(index).map_or("", |&(token, _)| token);
+    for (index, &(name, line)) in tokens.iter().enumerate() {
+        let previous = token(index.wrapping_sub(1));
+        let next = token(index + 1);
+        let in_macro = macro_scope.last().copied().unwrap_or(false);
+        let qualified = previous == "::" || next == "::";
+        match name {
+            "use" | "import" | "extern" => import = true,
+            ";" => import = false,
+            "(" | "[" | "{" => macro_scope.push(in_macro || previous == "!"),
+            ")" | "]" | "}" => {
+                macro_scope.pop();
+            }
+            "spirv" => return Some((name, line)),
+            "ash" | "vk" | "metal"
+                if qualified
+                    || import
+                    || matches!(previous, "mod" | "namespace")
+                    || (in_macro && previous != "." && next != ":") =>
             {
-                return Some(symbol);
+                return Some((name, line));
             }
+            "metal_stdlib" => return Some(("metal", line)),
+            "\"metal_stdlib\"" if previous == "include" => return Some(("metal", line)),
+            literal if in_macro => {
+                if let Some(library) = literal
+                    .strip_prefix("\"cargo:rustc-link-lib=")
+                    .or_else(|| literal.strip_prefix("\"cargo::rustc-link-lib="))
+                    .and_then(|value| value.strip_suffix('"'))
+                    .map(|value| value.rsplit('=').next().unwrap())
+                {
+                    if library.eq_ignore_ascii_case("metal") {
+                        return Some(("metal", line));
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    code.contains("metal_stdlib").then_some("metal")
+    None
 }
 
 fn scan(path: &Path, violations: &mut Vec<String>) {
     if path.is_dir() {
         for entry in fs::read_dir(path).unwrap() {
-            scan(&entry.unwrap().path(), violations);
+            let entry = entry.unwrap();
+            if entry.file_name() != "target" && !entry.file_type().unwrap().is_symlink() {
+                scan(&entry.path(), violations);
+            }
         }
     } else if matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some("rs" | "slang")
-    ) {
-        if path == Path::new(file!()) || path.ends_with("rendom-render/tests/graphics_seam.rs") {
-            return;
-        }
-        for (line, text) in fs::read_to_string(path).unwrap().lines().enumerate() {
-            if let Some(api) = forbidden(text) {
-                violations.push(format!("{}:{} uses {api}", path.display(), line + 1));
-            }
+        Some("rs" | "slang" | "slangh")
+    ) && !path.ends_with("rendom-render/tests/graphics_seam.rs")
+    {
+        if let Some((api, line)) = forbidden(&fs::read_to_string(path).unwrap()) {
+            violations.push(format!("{}:{} uses {api}", path.display(), line));
         }
     }
 }
@@ -58,17 +178,11 @@ fn backend_names_stay_below_the_graphics_seam() {
     let mut violations = Vec::new();
     for entry in fs::read_dir(crates).unwrap() {
         let entry = entry.unwrap();
-        if matches!(
+        if !matches!(
             entry.file_name().to_str(),
             Some("rendom-gpu" | "rendom-shader")
         ) {
-            continue;
-        }
-        for folder in ["src", "slang", "tests", "examples"] {
-            let root = entry.path().join(folder);
-            if root.is_dir() {
-                scan(&root, &mut violations);
-            }
+            scan(&entry.path(), &mut violations);
         }
     }
     violations.sort();
@@ -77,18 +191,69 @@ fn backend_names_stay_below_the_graphics_seam() {
 
 #[test]
 fn planted_backend_names_are_rejected() {
-    for (line, api) in [
-        ("use ash as driver;", "ash"),
-        ("let _ = vk :: Buffer::null();", "vk"),
-        ("let b = program.spirv;", "spirv"),
-        ("use metal;", "metal"),
-        ("[[vk::binding(1, 0)]] Texture2D image;", "vk"),
-        ("import spirv;", "spirv"),
-        ("using namespace metal;", "metal"),
-        ("#include <metal_stdlib>", "metal"),
+    for (source, api, line) in [
+        ("use ash as driver;", "ash", 1),
+        ("let _ = vk\n :: Buffer::null();", "vk", 1),
+        ("let b = program.spirv;", "spirv", 1),
+        (
+            "pub use driver::{Buffer, nested::{metal as device}};",
+            "metal",
+            1,
+        ),
+        ("bridge!(glue(vk));", "vk", 1),
+        ("bridge!{metal}", "metal", 1),
+        ("let _ = r#vk::Frame;", "vk", 1),
+        ("let url = \"https://a\";\n let _ = vk::COLOR;", "vk", 2),
+        ("[[vk::binding(1, 0)]] Texture2D image;", "vk", 1),
+        ("import spirv;", "spirv", 1),
+        ("using namespace metal;", "metal", 1),
+        ("#include <metal_stdlib>", "metal", 1),
+        ("#include \"metal_stdlib\"", "metal", 1),
     ] {
-        assert_eq!(forbidden(line), Some(api), "{line}");
+        assert_eq!(forbidden(source), Some((api, line)), "{source}");
     }
-    assert_eq!(forbidden("surface.metal = 0.0;"), None);
-    assert_eq!(forbidden("#include \"rendom/shading/metal.slang\""), None);
+    for source in [
+        "surface.metal = 0.0;",
+        "let (uk, vk) = frames[k];",
+        "#include \"rendom/shading/metal.slang\"",
+        r##"let raw = br#"// vk::Buffer"#; /* outer /* vk::Buffer */ ash::X */"##,
+        r##"let raw = br#"vk::Buffer"#; /* ash::X */"##,
+    ] {
+        assert_eq!(forbidden(source), None, "{source}");
+    }
+}
+
+#[test]
+fn scans_build_scripts_and_included_shader_headers() {
+    let root = std::env::temp_dir().join(format!(
+        "rendom-graphics-seam-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("build.rs"),
+        "fn main() { println!(\"cargo::rustc-link-lib=framework=Metal\"); }",
+    )
+    .unwrap();
+    fs::write(root.join("entry.slang"), "#include \"api.slangh\"").unwrap();
+    fs::write(
+        root.join("api.slangh"),
+        "\n[[vk::binding(0, 0)]] Texture2D t;",
+    )
+    .unwrap();
+    let mut violations = Vec::new();
+    scan(&root, &mut violations);
+    fs::remove_dir_all(&root).unwrap();
+    violations.sort();
+    assert_eq!(
+        violations,
+        [
+            format!("{}:2 uses vk", root.join("api.slangh").display()),
+            format!("{}:1 uses metal", root.join("build.rs").display()),
+        ]
+    );
 }

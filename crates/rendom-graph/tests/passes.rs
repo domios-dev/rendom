@@ -362,6 +362,33 @@ Texture2D<float4> small; SamplerState smooth; RWTexture2D<float4> big;
 }
 
 #[test]
+fn validation_runs_a_pass_with_a_storage_only_temporary_image() {
+    let (_one, gpu) = gpu();
+    let k = kernel(r#"
+RWTexture2D<float4> image;
+RWStructuredBuffer<uint> result;
+[shader("compute")] [numthreads(1, 1, 1)]
+void main() {
+    image[uint2(0, 0)] = float4(1, 2, 3, 4);
+    result[0] = 9;
+}
+"#);
+    let mut g = Graph::new("storage-only image");
+    let image = g.temp_image("storage only", ImageDesc {
+        usage: Some(ImageUsage::STORAGE),
+        ..ImageDesc::new(1, 1, Format::Rgba32Float)
+    });
+    let result = g.temp_buffer("result", 4);
+    g.pass("write", &k)
+        .write("image", image)
+        .write("result", result)
+        .threads([1, 1, 1]);
+    let back = g.read_back(result);
+    let frame = Runner::new(gpu).run(g).unwrap();
+    assert_eq!(frame.values::<u32>(back).unwrap()[0], 9);
+}
+
+#[test]
 fn mistakes_in_a_declaration_point_at_their_line() {
     let (_one, gpu) = gpu();
     let add = kernel(ADD);

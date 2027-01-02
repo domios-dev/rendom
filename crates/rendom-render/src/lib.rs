@@ -40,6 +40,7 @@ pub use pack_out::PictureOut;
 pub use parts::{Film, Parts};
 pub use picture::for_file;
 pub use pictures::Pictures;
+pub use plan::open_device;
 pub use quality::{FileFormat, Quality, Way};
 pub use renderer::{Experience, Renderer, Started};
 pub use simple::geometry::{with_moment_ticks, with_simulation_reference};

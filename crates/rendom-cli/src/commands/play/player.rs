@@ -1672,13 +1672,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
         .as_deref()
         .and_then(read_size)
         .unwrap_or_else(|| initial_window_size([width, height]));
-    let gpu = Arc::new(
-        Device::new(DeviceOptions {
-            present: software.is_none(),
-            ..Default::default()
-        })
-        .map_err(rendom_render::error::of_card)?,
-    );
+    let gpu = Arc::new(rendom_render::open_device(DeviceOptions {
+        present: software.is_none(),
+        ..Default::default()
+    })?);
     let card_info = gpu.info().clone();
     log(
         "gpu",

@@ -31,6 +31,20 @@ pub struct Abilities {
     pub rays: Rays,
 }
 
+impl Abilities {
+    /// Every current drawing way uses inline ray queries.
+    pub fn require_inline_rays(self) -> Result<()> {
+        if self.rays == Rays::None {
+            return Err(crate::Error::new(
+                "gpu.cannot",
+                "This renderer requires inline ray queries for every drawing way",
+                "Use a graphics device and backend that support inline ray queries, then draw again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Records commands in order and gives each submission a ticket and its own answers.
 ///
 /// The backend may be shared across threads. Begin, record, and submit may run on any

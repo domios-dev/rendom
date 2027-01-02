@@ -55,6 +55,9 @@ impl Format {
     pub fn is_depth(self) -> bool {
         self == Format::Depth32Float
     }
+    pub(crate) fn is_uint(self) -> bool {
+        matches!(self, Self::R32Uint | Self::Rg32Uint)
+    }
     pub(crate) fn aspect(self) -> vk::ImageAspectFlags {
         if self.is_depth() {
             vk::ImageAspectFlags::DEPTH
@@ -147,15 +150,22 @@ impl ImageDesc {
         }
     }
     pub fn usage(self) -> ImageUsage {
-        self.usage.unwrap_or_else(|| {
-            use ImageUsage as U;
-            if self.format.is_depth() || self.samples > 1 {
-                U::ATTACHMENT | U::SAMPLED
-            } else {
-                let uses = U::STORAGE | U::SAMPLED | U::COPY_FROM | U::COPY_TO;
-                if self.is_3d() { uses } else { uses | U::ATTACHMENT }
-            }
-        })
+        self.usage.unwrap_or_else(|| self.supported_usage())
+    }
+
+    fn supported_usage(self) -> ImageUsage {
+        use ImageUsage as U;
+        if self.format.is_depth() || self.samples > 1 {
+            U::ATTACHMENT | U::SAMPLED
+        } else {
+            let uses = U::STORAGE | U::SAMPLED | U::COPY_FROM | U::COPY_TO;
+            if self.is_3d() { uses } else { uses | U::ATTACHMENT }
+        }
+    }
+
+    /// A transfer clear of a single-sampled color image.
+    pub fn can_clear_color(self) -> bool {
+        !self.format.is_depth() && self.samples <= 1 && self.usage().contains(ImageUsage::COPY_TO)
     }
 
     pub fn is_3d(&self) -> bool {
@@ -579,6 +589,13 @@ impl Core {
             }
         };
         let intent = desc.usage();
+        if !desc.supported_usage().contains(intent) || (is_3d && (desc.format.is_depth() || desc.samples > 1)) {
+            return Err(Error::new(
+                "gpu.image_usage",
+                format!("The format, dimensions and samples of '{name}' do not support the requested uses"),
+                "Choose uses that fit the format and sample count. Use two-dimensional depth and multisampled images.",
+            ));
+        }
         let attachment = if desc.format.is_depth() { U::DEPTH_STENCIL_ATTACHMENT } else { U::COLOR_ATTACHMENT };
         let usage = [
             (ImageUsage::SAMPLED, U::SAMPLED),
@@ -765,7 +782,7 @@ impl Buffer {
 
 impl Image {
     pub(crate) fn require_usage(&self, usage: ImageUsage) -> Result<()> {
-        if self.desc().usage.is_some_and(|intent| !intent.contains(usage)) {
+        if !self.desc().usage().contains(usage) {
             return Err(Error::new(
                 "gpu.image_usage",
                 format!("The image '{}' was not allocated for this use", self.name()),

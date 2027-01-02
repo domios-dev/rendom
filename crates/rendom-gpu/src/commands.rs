@@ -696,7 +696,7 @@ impl Commands {
     pub(crate) fn encode_clear(&mut self, i: &Image, colour: [f32; 4]) {
         self.touch_image(i, S::ALL_TRANSFER, A::TRANSFER_WRITE, true);
         self.flush();
-        let value = if i.desc().format == crate::Format::R32Uint {
+        let value = if i.desc().format.is_uint() {
             vk::ClearColorValue {
                 uint32: colour.map(|c| c as u32),
             }
@@ -848,7 +848,11 @@ impl Commands {
         }
         let src = from.desc();
         let dst = to.desc();
-        if src.format.is_depth() || dst.format.is_depth() || src.samples > 1 || dst.samples > 1 {
+        if src.format.is_depth() || dst.format.is_depth()
+            || src.format.is_uint() != dst.format.is_uint()
+            || src.samples > 1 || dst.samples > 1
+            || src.is_3d() || dst.is_3d()
+        {
             return Err(Error::new(
                 "gpu.blit",
                 format!(
@@ -860,7 +864,7 @@ impl Commands {
                     dst.format,
                     dst.samples,
                 ),
-                "Blit single-sampled colour images only.",
+                "Blit single-sampled two-dimensional colour images. Use integer formats on both ends when blitting integer values.",
             ));
         }
         self.touch_image(from, S::BLIT, A::TRANSFER_READ, false);
@@ -892,7 +896,7 @@ impl Commands {
                 },
             ],
         }];
-        let filter = if src.width == dst.width && src.height == dst.height {
+        let filter = if src.format.is_uint() || (src.width == dst.width && src.height == dst.height) {
             vk::Filter::NEAREST
         } else {
             vk::Filter::LINEAR
@@ -1426,6 +1430,41 @@ impl Drop for Commands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_clear_checks_default_and_explicit_image_intent() -> Result<()> {
+        let _device = lock(&crate::device::TEST_DEVICE);
+        let gpu = Device::new(crate::DeviceOptions {
+            validation: true,
+            ..crate::DeviceOptions::default()
+        })?;
+        use crate::{Format, ImageDesc, ImageUsage};
+        let depth = ImageDesc::new(1, 1, Format::Depth32Float);
+        let error = gpu.image("transfer depth", ImageDesc {
+            usage: Some(ImageUsage::COPY_TO),
+            ..depth
+        }).err().unwrap();
+        assert_eq!(error.code, "gpu.image_usage");
+
+        let mut commands = gpu.commands()?;
+        let color = ImageDesc::new(1, 1, Format::Rgba8);
+        for desc in [depth, ImageDesc::msaa(1, 1, Format::Rgba8, 4), ImageDesc {
+            usage: Some(ImageUsage::STORAGE),
+            ..color
+        }] {
+            let image = gpu.image("no transfer clear", desc)?;
+            let error = commands.record(Command::Clear {
+                to: &Raw::from(&image),
+                color: [0.0; 4],
+            }).unwrap_err();
+            assert_eq!(error.code, "gpu.image_usage");
+        }
+        let image = gpu.image("transfer color", color)?;
+        commands.record(Command::Clear { to: &Raw::from(&image), color: [0.0; 4] })?;
+        let submitted = gpu.submit(commands)?;
+        gpu.wait_ticket(submitted.ticket(), std::time::Duration::from_secs(5))?;
+        gpu.check()
+    }
 
     #[test]
     fn a_rejected_interleaved_list_publishes_neither_images_nor_a_ticket() -> Result<()> {

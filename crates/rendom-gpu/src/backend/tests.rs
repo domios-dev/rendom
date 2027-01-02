@@ -560,7 +560,7 @@ impl Backend for Fake {
                 recorded.push(Action::Write(*to, Use::CopyTo, None));
             }
             Command::Clear { to, .. } => {
-                if !matches!(get(*to)?.kind, Kind::Image(desc) if !desc.format.is_depth() && desc.samples <= 1)
+                if !matches!(get(*to)?.kind, Kind::Image(desc) if desc.can_clear_color())
                 {
                     return Err(fault("fake.wrong_use"));
                 }
