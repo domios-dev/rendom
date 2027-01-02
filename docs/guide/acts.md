@@ -24,6 +24,8 @@ rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
 - `rendom act keep` pins rows. An edit or engine update can make them stale. Run it again to replace them.
 
+`rendom scene act add afloat boat float_on pool from=0 --by anna` holds the boat's heading and fits its middle to the water under four corners. Put the whole hull over wet water. The act lasts until the next authored move or the end of the film.
+
 ## Picture
 
 Run `rendom guide acts --picture` to write `acts.png`. The two views show the box before and after the glide.

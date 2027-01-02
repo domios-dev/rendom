@@ -1582,6 +1582,7 @@ dependencies = [
  "rendom-motion",
  "rendom-scene",
  "rendom-solid",
+ "rendom-water",
  "serde",
  "serde_json",
  "tempfile",

@@ -519,7 +519,7 @@ fn clean_legacy_bundles(folder: &Path) {
     }
 }
 
-fn serial(value: &impl Serialize) -> Result<Vec<u8>, Error> {
+pub(crate) fn serial(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|why| {
         refused(
             "perform.bad_rows",
