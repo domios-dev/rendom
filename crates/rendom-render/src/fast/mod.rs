@@ -293,7 +293,8 @@ impl<'a> Fast<'a> {
         let has_overpaint = mesh_skins.has_overpaint;
         let look = Look::new_fast(look_film, &mut |sources| shaders.kernels_of(sources))?
             .with_copies(geometry.copies())
-            .with_meshes(mesh_skins);
+            .with_meshes(mesh_skins)
+            .with_prepared_materials(gpu)?;
         let foliage = FastFoliage::new(gpu, &mut shaders, film, &world, geometry.loaded_meshes())?;
         let foliage_rows = foliage.as_ref().map_or(&[][..], FastFoliage::owned_rows);
         let built_instances =
@@ -848,6 +849,7 @@ impl<'a> Fast<'a> {
         self.cached_state = state_slot;
         let frame = self.runner.start(passes).map_err(of_card)?;
         self.geometry.raster_submitted();
+        self.look.material_rows_submitted();
         Ok(Started {
             frame,
             metadata,
