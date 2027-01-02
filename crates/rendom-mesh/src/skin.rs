@@ -94,6 +94,24 @@ pub struct Clip {
     pub channels: Vec<Channel>,
 }
 
+/// One sample of a base pose. Positive weights are normalized across the active clips.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClipSample {
+    pub clip: usize,
+    pub time: f32,
+    pub weight: f32,
+}
+
+impl ClipSample {
+    pub fn single(clip: Option<usize>, time: f32) -> [Self; 4] {
+        let mut samples = [Self::default(); 4];
+        if let Some(clip) = clip {
+            samples[0] = Self { clip, time, weight: 1.0 };
+        }
+        samples
+    }
+}
+
 /// Skinning blend formula stored on a skeleton.
 ///
 /// Files that do not declare a skin mode default to [`SkinMode::Linear`] so existing scenes
@@ -456,60 +474,126 @@ impl Channel {
     }
 }
 
-impl Skeleton {
-    /// Evaluates per-node local transforms in engine axes for `clip_index` (or rest pose when `None`).
-    pub(crate) fn eval_locals(&self, clip_index: Option<usize>, time_seconds: f32, looping: bool) -> Vec<Mat4d> {
-        let Some(clip) = clip_index.and_then(|idx| self.clips.get(idx)) else {
-            return self
-                .nodes
-                .iter()
-                .map(|node| match node.matrix {
-                    Some(m) => m.map(|col| col.map(f64::from)),
-                    None => trs_to_mat4d(node.translation, node.rotation, node.scale),
-                })
-                .collect();
+#[derive(Clone, Copy)]
+struct LocalPose {
+    translation: Vec3,
+    rotation: Turn,
+    scale: Vec3,
+    animated: bool,
+}
+
+impl From<&BoneNode> for LocalPose {
+    fn from(node: &BoneNode) -> Self {
+        Self {
+            translation: node.translation,
+            rotation: node.rotation,
+            scale: node.scale,
+            animated: false,
+        }
+    }
+}
+
+impl LocalPose {
+    fn matrix(self, node: &BoneNode) -> Mat4d {
+        if !self.animated && let Some(matrix) = node.matrix {
+            return matrix.map(|col| col.map(f64::from));
+        }
+        trs_to_mat4d(self.translation, self.rotation, self.scale)
+    }
+
+    fn blend(&mut self, next: Self, weight: f32) {
+        let mix = |from: Vec3, to: Vec3| {
+            std::array::from_fn(|i| from[i] + (to[i] - from[i]) * weight)
         };
+        self.translation = mix(self.translation, next.translation);
+        self.rotation = slerp(self.rotation, next.rotation, weight);
+        self.scale = mix(self.scale, next.scale);
+        self.animated |= next.animated;
+    }
+}
+
+impl Skeleton {
+    /// Resolves the authored clip selector and clock. The returned time is unwrapped.
+    pub fn clip_clock(
+        &self,
+        seconds: f32,
+        value: impl Fn(&str) -> Option<f32>,
+    ) -> (Option<usize>, f32, f32) {
+        if self.clips.is_empty() {
+            return (None, 0.0, 0.0);
+        }
+        let clip = value("clip").map_or(0, |v| v.max(0.0).round() as usize).min(self.clips.len() - 1);
+        let duration = self.clips[clip].duration;
+        (Some(clip), clip_time(seconds, duration, value), duration)
+    }
+
+    fn sample_locals(&self, clip: &Clip, time_seconds: f32, looping: bool) -> Vec<LocalPose> {
         let t = if looping && clip.duration > 0.0 {
             time_seconds.rem_euclid(clip.duration)
         } else {
             time_seconds.clamp(0.0, clip.duration.max(0.0))
         };
-        let mut trs: Vec<(Vec3, Turn, Vec3, bool)> = self
-            .nodes
-            .iter()
-            .map(|node| (node.translation, node.rotation, node.scale, false))
-            .collect();
+        let mut locals: Vec<_> = self.nodes.iter().map(LocalPose::from).collect();
         for channel in &clip.channels {
-            let idx = channel.node as usize;
-            if idx >= trs.len() || channel.times.is_empty() {
+            if channel.times.is_empty() {
                 continue;
             }
-            trs[idx].3 = true;
+            let Some(local) = locals.get_mut(channel.node as usize) else {
+                continue;
+            };
+            local.animated = true;
             match &channel.values {
                 Track::Translation(vals) => {
-                    trs[idx].0 = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                    local.translation = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
                 }
                 Track::Rotation(vals) => {
-                    trs[idx].1 = Channel::sample_quat(vals, &channel.times, channel.interpolation, t);
+                    local.rotation = Channel::sample_quat(vals, &channel.times, channel.interpolation, t);
                 }
                 Track::Scale(vals) => {
-                    trs[idx].2 = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
+                    local.scale = Channel::sample_vec3(vals, &channel.times, channel.interpolation, t);
                 }
             }
         }
-        self.nodes
-            .iter()
-            .zip(trs)
-            .map(|(node, (tr, rot, sc, animated))| {
-                if !animated
-                    && let Some(m) = node.matrix
-                {
-                    m.map(|col| col.map(f64::from))
-                } else {
-                    trs_to_mat4d(tr, rot, sc)
-                }
-            })
-            .collect()
+        locals
+    }
+
+    fn mixed_locals(&self, samples: &[ClipSample; 4], looping: bool) -> Vec<Mat4d> {
+        let mut active = samples.iter().filter_map(|s| {
+            if !s.weight.is_finite() || s.weight <= 0.0 {
+                return None;
+            }
+            Some((self.clips.get(s.clip)?, s.time, f64::from(s.weight)))
+        });
+        let Some((clip, time, mut total)) = active.next() else {
+            return self.nodes.iter().map(|node| LocalPose::from(node).matrix(node)).collect();
+        };
+        let mut locals = self.sample_locals(clip, time, looping);
+        for (clip, time, weight) in active {
+            total += weight;
+            let share = (weight / total) as f32;
+            for (local, next) in locals.iter_mut().zip(self.sample_locals(clip, time, looping)) {
+                local.blend(next, share);
+            }
+        }
+        self.nodes.iter().zip(locals).map(|(node, local)| local.matrix(node)).collect()
+    }
+
+    /// Mixes up to four clips into local and world transforms before IK. Each clip wraps
+    /// independently when looping. With no valid share this returns the rest pose.
+    pub fn mix(&self, samples: &[ClipSample; 4], looping: bool) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        let locals = self.mixed_locals(samples, looping);
+        let mut worlds = vec![ONE_D; self.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            worlds[i] = match node.parent {
+                Some(parent) => mul_d(&worlds[parent as usize], &locals[i]),
+                None => locals[i],
+            };
+        }
+        (locals, worlds)
+    }
+
+    pub(crate) fn eval_locals(&self, clip_index: Option<usize>, time_seconds: f32, looping: bool) -> Vec<Mat4d> {
+        self.mixed_locals(&ClipSample::single(clip_index, time_seconds), looping)
     }
 
     /// Applies an extra clip layer (for example, baked wrist and finger rotations) over already
@@ -614,8 +698,8 @@ impl Skeleton {
 
     /// Skinning matrices (`world[joint] * inverse_bind[joint]`) for the file's default rest pose.
     pub fn rest_bones(&self) -> Vec<BoneMatrix> {
-        let locals = self.eval_locals(None, 0.0, true);
-        self.bones_from_locals(&locals)
+        let (_, worlds) = self.mix(&[ClipSample::default(); 4], true);
+        self.worlds_to_skin_bones(&worlds)
     }
 
     /// Evaluates clip `clip_index` at `time_seconds` into per-joint skinning matrices.
@@ -623,8 +707,8 @@ impl Skeleton {
     /// When `looping` is true and the clip has positive duration, `time_seconds` wraps modulo `duration`.
     /// If `clip_index` is out of range, returns [`Skeleton::rest_bones`].
     pub fn bones_at(&self, clip_index: usize, time_seconds: f32, looping: bool) -> Vec<BoneMatrix> {
-        let locals = self.eval_locals(Some(clip_index), time_seconds, looping);
-        self.bones_from_locals(&locals)
+        let (_, worlds) = self.mix(&ClipSample::single(Some(clip_index), time_seconds), looping);
+        self.worlds_to_skin_bones(&worlds)
     }
 
     /// Computes skinning matrices from explicit world-space transforms for each joint in engine axes.
@@ -635,23 +719,6 @@ impl Skeleton {
             .map(|(j, joint)| {
                 let world = joint_worlds.get(j).copied().unwrap_or(IDENTITY_BONE);
                 mul_bone(&world, &joint.inverse_bind)
-            })
-            .collect()
-    }
-
-    fn bones_from_locals(&self, locals: &[Mat4d]) -> Vec<BoneMatrix> {
-        let mut worlds = vec![ONE_D; self.nodes.len()];
-        for (i, node) in self.nodes.iter().enumerate() {
-            worlds[i] = match node.parent {
-                Some(parent) => mul_d(&worlds[parent as usize], &locals[i]),
-                None => locals[i],
-            };
-        }
-        self.joints
-            .iter()
-            .map(|joint| {
-                let inv = bone_to_mat4d(&joint.inverse_bind);
-                mat4d_to_bone(&mul_d(&worlds[joint.node as usize], &inv))
             })
             .collect()
     }
@@ -811,6 +878,15 @@ impl Skeleton {
             .position(|clip| clip.name == name)
             .or_else(|| self.clips.iter().position(|clip| clip.name.eq_ignore_ascii_case(name)))
     }
+}
+
+/// Resolves an explicit time or the pace and phase of an authored clip clock.
+pub fn clip_time(seconds: f32, duration: f32, value: impl Fn(&str) -> Option<f32>) -> f32 {
+    value("time").unwrap_or_else(|| {
+        let pace = value("pace").unwrap_or(1.0);
+        let phase = value("phase").unwrap_or(0.0);
+        seconds * pace + phase * duration
+    })
 }
 
 #[inline]
