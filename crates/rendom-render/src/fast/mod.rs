@@ -668,7 +668,7 @@ impl<'a> Fast<'a> {
             rest,
         };
         record_hidden(&mut passes, &data, self.view);
-        let rasterized = self.surfaces.record_raster(&mut passes, &data);
+        let rasterized = self.surfaces.record_raster(&mut passes, &data, self.finish.gpu())?;
         let view = self.finish.render_view(self.view, self.quality.file);
         let surfaces = self.surfaces.resolve_surfaces(
             &mut passes,
