@@ -77,6 +77,7 @@ pub(super) struct ShadeInputs<'a> {
     pub(super) froxels: &'a air::FroxelOutputs,
     pub(super) foliage: Option<&'a FoliageDraw>,
     pub(super) reflections: ReflectionFrame,
+    pub(super) mirror_air: Option<[BufferId; 2]>,
 }
 
 pub(super) struct Lighting {
@@ -92,6 +93,7 @@ pub(super) struct Lighting {
 pub(super) struct ShadeFeatures {
     pub(super) meshes: bool,
     pub(super) skins: bool,
+    pub(super) patterns: bool,
     pub(super) cuts: bool,
     pub(super) reflections: ReflectionFeatures,
     pub(super) points: bool,
@@ -150,6 +152,7 @@ impl Light {
         let ShadeFeatures {
             meshes,
             skins,
+            patterns: _,
             cuts,
             reflections,
             points,
@@ -169,6 +172,12 @@ impl Light {
             .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
             .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
             .define("USE_LIGHT_GRID", u32::from(light_grid));
+        if reflections.sharp {
+            base = base.define("SHARP_MIRRORS", 1);
+        }
+        if reflections.rules2 {
+            base = base.define("RULES_TWO", 1);
+        }
         if foliage {
             base = base.define("FOLIAGE_COVERAGE", 1);
         }
@@ -467,6 +476,7 @@ impl Light {
             froxels,
             foliage,
             reflections,
+            mirror_air,
         } = inputs;
         let FrameData {
             moment,
@@ -593,6 +603,9 @@ impl Light {
                     .reflection_geometry(raster, stage, reflections.has_unlit)
                     .read("refl_view_hits", reflection_view.0)
                     .read("refl_view_surfaces", reflection_view.1);
+            }
+            if let Some(camera_air) = mirror_air {
+                shade = shade.write("mirror_camera_air", camera_air[i]);
             }
             if let Some(faces) = mesh_faces {
                 shade = shade.read("face_normals", faces[i]);
