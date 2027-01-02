@@ -514,3 +514,29 @@ fn two_rig_hand_link_keeps_hands_together_and_pulls_shoulders() {
     let move_b = ((sh_b[0] - raw_sh_b[0]).powi(2) + (sh_b[1] - raw_sh_b[1]).powi(2) + (sh_b[2] - raw_sh_b[2]).powi(2)).sqrt();
     assert!(move_a > 0.005 && move_b > 0.005, "pull must move both shoulders: a={move_a}, b={move_b}");
 }
+
+#[test]
+fn traveller_clips_describe_standing_and_alternating_contacts() {
+    use rendom_mesh::{GaitRig, Mesh};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/desert/traveller_far.glb");
+    let mesh = Mesh::read(&path).unwrap();
+    let skeleton = mesh.skeleton.unwrap();
+    let rig = GaitRig::from_skeleton(&skeleton).unwrap();
+    assert!(rig.forward[1] < -0.9);
+    let measure = |name| rig.measure(&skeleton, skeleton.clip_index(name).unwrap()).unwrap();
+    let stand = measure("stand");
+    assert_eq!(stand.speed, 0.0);
+    assert!(stand.contacts.iter().all(Vec::is_empty));
+    let walk = measure("walk");
+    assert_eq!(walk.duration, 4.0);
+    assert!(walk.contacts.iter().all(|foot| foot.len() == 2), "{walk:?}");
+    assert!(walk.speed > 0.4 && walk.speed < 1.3, "{walk:?}");
+    assert!(walk.step_length > 0.4 && walk.step_length < 1.3, "{walk:?}");
+    assert!(walk.max_joint_speed.is_finite() && walk.max_joint_speed > stand.max_joint_speed);
+    let mut landings: Vec<_> = walk.contacts.iter().enumerate()
+        .flat_map(|(foot, contacts)| contacts.iter().map(move |contact| (contact.lands, foot)))
+        .collect();
+    landings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(landings.windows(2).all(|pair| pair[0].1 != pair[1].1));
+}
