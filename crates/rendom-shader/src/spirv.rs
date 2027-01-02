@@ -13,10 +13,10 @@ const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const SIGNED_ZERO_INF_NAN_PRESERVE: (u32, u32) = (4466, 4461); // capability, execution mode
 
 /// `(set, binding)` pairs statically referenced by an entry point in a SPIR-V 1.4+ module.
-pub(crate) fn used_bindings(words: &[u32]) -> HashSet<(u32, u32)> {
-    let mut used = HashSet::new();
-    if words.len() < 5 || words[0] != 0x0723_0203 {
-        return used;
+/// Returns `None` if the SPIR-V header or instruction stream cannot be read.
+pub(crate) fn used_bindings(words: &[u32]) -> Option<HashSet<(u32, u32)>> {
+    if words.len() < 5 || words[0] != 0x0723_0203 || words[1] < VERSION_1_4 {
+        return None;
     }
     let mut interface = HashSet::new();
     let mut sets = HashMap::new();
@@ -24,9 +24,7 @@ pub(crate) fn used_bindings(words: &[u32]) -> HashSet<(u32, u32)> {
     let mut at = 5;
     while at < words.len() {
         let length = (words[at] >> 16) as usize;
-        let Some(op) = words.get(at..at + length).filter(|op| !op.is_empty()) else {
-            break;
-        };
+        let op = words.get(at..at + length).filter(|op| !op.is_empty())?;
         at += length;
         match op[0] & 0xffff {
             OP_ENTRY_POINT if op.len() > 3 => {
@@ -57,12 +55,13 @@ pub(crate) fn used_bindings(words: &[u32]) -> HashSet<(u32, u32)> {
             _ => {}
         }
     }
+    let mut used = HashSet::new();
     for id in interface {
         if let (Some(&set), Some(&binding)) = (sets.get(&id), bindings.get(&id)) {
             used.insert((set, binding));
         }
     }
-    used
+    Some(used)
 }
 
 /// Tells the driver that infinities and NaN count, for every width of float in the module. Without it the driver may

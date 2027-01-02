@@ -292,6 +292,19 @@ fn collect_shader_bindings(folder: &Path, declared: &mut BTreeSet<String>) {
             let source = fs::read_to_string(&path).unwrap();
             let tokens = tokens(&source);
             for (i, ty) in tokens.iter().enumerate() {
+                if *ty == "ONE"
+                    && tokens.get(i + 1) == Some(&"(")
+                    && let Some(close) = tokens[i + 2..].iter().position(|&t| t == ")")
+                {
+                    let inner = &tokens[i + 2..i + 2 + close];
+                    if let Some(comma) = inner.iter().rposition(|&t| t == ",")
+                        && let Some(&name) = inner.get(comma + 1)
+                        && name.bytes().all(identifier_byte)
+                    {
+                        declared.insert(name.to_owned());
+                    }
+                    continue;
+                }
                 if !(ty.ends_with("Buffer")
                     || ty.starts_with("Texture")
                     || ty.starts_with("RWTexture")

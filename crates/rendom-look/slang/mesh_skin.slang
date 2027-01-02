@@ -1,41 +1,8 @@
 // What a file of triangles says of its own surface: colours, roughness, glow, and pictures by uv. `skins` tells for each
 // pixel which triangle its ray has met; the geometry writes it beside the hits.
-#ifndef RENDOM_MESH_SKIN_TYPES
-#define RENDOM_MESH_SKIN_TYPES
-// `src/simple/skins.rs` of rendom-render writes these.
-struct MeshSkin
-{
-    uint first_triangle;    // of this mesh among those of all
-    uint first_uv;          // of its corners; NO_UV: it has none
-    uint first_part;
-    uint parts;
-};
-struct MeshPart { uint first; uint material; };     // its first triangle, counted in its mesh
-struct MeshPaint
-{
-    uint first;             // its first dot
-    uint levels;            // how many versions, each half as large; 0: there is no picture
-    uint2 size;
-    uint beyond;            // past its sides, two bits for u and two for v: 0 again, 1 mirrored, 2 its last row
-    uint light;             // 1: its numbers are those of a screen, 0: plain ones
-};
-struct MeshMaterial
-{
-    float3 colour;
-    float roughness;
-    float3 glow;
-    float metal;
-    MeshPaint colours;      // multiplies the colour
-    MeshPaint roughs;       // green: roughness, blue: metal
-    MeshPaint glows;
-    MeshPaint normals;
-    float normal_scale;
-};
-#endif
-
-#if !RENDOM_TYPES_ONLY
 #ifndef RENDOM_MESH_SKIN
 #define RENDOM_MESH_SKIN
+#include "mesh_skin_types.slang"
 #include "rest.slang"
 #include "mesh.slang"
 #ifndef RENDOM_FAST_ARGS
@@ -236,6 +203,5 @@ float3 overpaint_srgb_to_linear(float3 s)
 {
     return select(s <= 0.04045, s / 12.92, pow((s + 0.055) / 1.055, 2.4));
 }
-#endif
 #endif
 #endif

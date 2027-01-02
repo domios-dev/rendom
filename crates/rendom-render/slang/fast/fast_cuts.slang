@@ -3,35 +3,9 @@
 // Uses the precomputed coverage-preserving mip pyramid in `cut_dots` (built by `rendom-geometry`),
 // with a coarse-level resolution floor so distant leaf/grass cards keep their silhouette instead
 // of collapsing to a uniform semi-opaque box.
-#ifndef RENDOM_FAST_CUTS_TYPES
-#define RENDOM_FAST_CUTS_TYPES
-struct CutMesh
-{
-    uint first_triangle;     // of this mesh among those of all
-    uint first_uv;           // of its corners
-    uint first_part;
-    uint parts;
-    uint voxel_dot;          // byte offset into cut_dots of prefiltered 3D voxel density grid (0xffffffff if none)
-    uint3 voxel_dims;
-    float3 voxel_min;        // voxel grid bounds in normalized [-1, 1]^3 mesh_corners space
-    uint _pad0;
-    float3 voxel_max;
-    uint _pad1;
-};
-
-struct CutPart
-{
-    uint first;              // its first triangle, counted in its mesh
-    uint first_dot;          // four dots packed per uint
-    uint levels;
-    uint2 size;
-    uint beyond;             // two bits for u and two for v: 0 repeat, 1 mirror, 2 clamp
-};
-#endif
-
-#if !RENDOM_TYPES_ONLY
 #ifndef RENDOM_FAST_CUTS
 #define RENDOM_FAST_CUTS
+#include "fast_cut_types.slang"
 
 #if CUT_SET1
 #include "rendom/bindings.slang"
@@ -198,6 +172,5 @@ bool cutThereRay(uint inst_id, uint prim_idx, uint geom_idx, float2 shares,
     if (share >= 0.96) return true;
     return share > cutHash(ray_from, ray_way, row, tri);
 }
-#endif
 #endif
 #endif

@@ -1,16 +1,5 @@
-#ifndef RENDOM_PLANE_REST
-#define RENDOM_PLANE_REST
-struct PlaneRest
-{
-    float3 middle;
-    uint object;
-    float4 turn;
-    float3 size;
-    uint seen;
-};
-#endif
+#include "fast_shadow_types.slang"
 
-#if !RENDOM_TYPES_ONLY
 static const uint SHADOW_MASK = 4u | (4u << 4u); // SHADOW bit for both boxes/shapes and meshes
 
 struct FastShadeParams
@@ -137,6 +126,5 @@ float closestBlocker(float3 origin, float3 dir, float limit)
         t = planeHitDistance(planes[i], origin, dir, t);
     return t;
 }
-#endif
 #endif
 

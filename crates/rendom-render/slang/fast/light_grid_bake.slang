@@ -4,6 +4,7 @@
 //   Reads previous-bounce `lg_sh` via `sampleLightGridSurface` when `bake.bounce_idx > 0`.
 //   Strictly deterministic: zero cross-frame history; identical on every machine and render order.
 #define LIGHT_GRID_BAKE 1
+#include "fast_args.slang"
 #include "fog.slang"
 #include "fast_gbuf.slang"
 #include "fast_shadows.slang"
@@ -11,10 +12,6 @@
 #if LG_PASS != 0
 #include "light_grid.slang"
 #endif
-
-StructuredBuffer<LookStage> stage;
-StructuredBuffer<Lamp> lamps;
-StructuredBuffer<Spot> spots;
 
 struct LightGridBakeParams
 {

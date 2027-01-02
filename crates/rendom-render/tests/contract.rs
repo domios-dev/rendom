@@ -325,7 +325,10 @@ fn check_metal_buffer_limit(
 #[test]
 fn fast_shaders_stay_within_metals_30_buffer_limit() {
     use rendom_look::with_library;
-    use rendom_shader::{Compiler, ParamKind, ShaderSource, Target};
+    use rendom_shader::{Compiler, ShaderSource, Stage, Target};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
 
     let compiler = Compiler::new()
         .include_dir(rendom_core::SLANG_FOLDER)
@@ -351,145 +354,525 @@ fn fast_shaders_stay_within_metals_30_buffer_limit() {
     .expect_err("32 direct buffers must be rejected");
     assert!(err.contains("31"), "{err}");
 
-    let fast = |file: &str| with_library(ShaderSource::file(format!("<rendom>/render/fast/{file}")));
+    let fast = |file: &str| {
+        with_library(ShaderSource::file(format!("<rendom>/render/fast/{file}")))
+            .include_dir(rendom_core::SLANG_FOLDER)
+            .include_dir(rendom_dust::SLANG_FOLDER)
+    };
 
-    // Worst-case Fast shader combinations (heavy feature flags enabled together).
-    let shade_all = fast("shade.slang")
-        .include_dir(rendom_dust::SLANG_FOLDER)
-        .define("MESHES", 1)
-        .define("SKINS", 1)
-        .define("CUTS", 1)
-        .define("KEY_SHAFT_GRID", 1)
-        .define("COLD_COLUMNS", 1)
-        .define("WATER_REFLECTION", 1)
-        .define("CLEAR_SCREEN_TRACE", 1)
-        .define("SOFT_SHADOWS", 1)
-        .define("FROXEL_SPOT_BEAMS", 1)
-        .define("USE_LIGHT_GRID", 1)
-        .define("FOLIAGE_COVERAGE", 1)
-        .define("COPY_BITS", 1)
-        .define("SHAPES", 1)
-        .define("SHAFTS", 0)
-        .define("REFLECTED_LAYER_FOG", 0)
-        .define("FILM_LIGHT", 0)
-        .define("FILM_AIR", 0)
-        .define("SEPARATE_AREA", 0);
+    let mut covered: BTreeSet<String> = BTreeSet::from(["receiver_area_pass.slang".into()]);
+    let mut cases: Vec<(String, ShaderSource)> = Vec::new();
+    let mut push = |file: &str, label: String, src: ShaderSource| {
+        covered.insert(file.to_owned());
+        cases.push((label, src));
+    };
 
-    let cases: Vec<(&str, ShaderSource)> = vec![
-        ("shade primary (all features + points)", shade_all.clone().define("POINTS", 1).define("EDGE_PASS", 0)),
-        ("shade edge (all features)", shade_all.define("EDGE_PASS", 1)),
-        (
-            "shade primary (sharp mirrors + rules 2)",
-            fast("shade.slang")
-                .define("MESHES", 1)
-                .define("SKINS", 1)
-                .define("CUTS", 1)
-                .define("SOFT_SHADOWS", 1)
-                .define("FROXEL_SPOT_BEAMS", 1)
-                .define("USE_LIGHT_GRID", 1)
-                .define("FOLIAGE_COVERAGE", 1)
-                .define("SHARP_MIRRORS", 1)
-                .define("RULES_TWO", 1)
-                .define("COPY_BITS", 1)
-                .define("SHAPES", 1)
-                .define("SHAFTS", 0)
-                .define("REFLECTED_LAYER_FOG", 0)
+    // 1. resolve_hits.slang: all 32 mixes of real switches from `resolve_source`, plus EDGE_REPLAY / POOL_MESHES.
+    for bits in 0..32u32 {
+        let b = |i: u32| (bits >> i) & 1;
+        let mut s = fast("resolve_hits.slang")
+            .define("MESHES", 1)
+            .define("SKINS", b(0))
+            .define("PATTERNS", b(1))
+            .define("LOD_MESHLETS", b(2))
+            .define("LOD_PARTS", b(3));
+        if b(4) == 1 {
+            s = s.define("COPY_BITS", 1);
+        }
+        push(
+            "resolve_hits.slang",
+            format!("resolve_hits s{} p{} l{} lp{} c{}", b(0), b(1), b(2), b(3), b(4)),
+            s,
+        );
+    }
+    push(
+        "resolve_hits.slang",
+        "resolve_hits edge_replay pool worst".into(),
+        fast("resolve_hits.slang")
+            .define("MESHES", 1)
+            .define("SKINS", 1)
+            .define("PATTERNS", 1)
+            .define("LOD_MESHLETS", 1)
+            .define("LOD_PARTS", 1)
+            .define("COPY_BITS", 1)
+            .define("POOL_MESHES", 1)
+            .define("EDGE_REPLAY", 1),
+    );
+
+    // 2. light_grid_bake.slang: all 3 passes x all 8 mixes of MESHES, CUTS, COPY_BITS.
+    for pass in 0..3u32 {
+        for bits in 0..8u32 {
+            let b = |i: u32| (bits >> i) & 1;
+            let mut s = fast("light_grid_bake.slang")
+                .define("LG_PASS", pass)
+                .define("MESHES", b(0))
+                .define("CUTS", b(1))
                 .define("FILM_LIGHT", 0)
-                .define("FILM_AIR", 0)
-                .define("SEPARATE_AREA", 0)
-                .define("EDGE_PASS", 0),
-        ),
-        (
-            "mirror (all reflection features)",
+                .define("SHAPES", 1)
+                .define("SHAFTS", 0);
+            if b(2) == 1 {
+                s = s.define("COPY_BITS", 1);
+            }
+            push(
+                "light_grid_bake.slang",
+                format!("light_grid_bake pass{pass} m{} cut{} c{}", b(0), b(1), b(2)),
+                s,
+            );
+        }
+    }
+
+    // 3. shade.slang (and receiver_area_pass.slang included when AREA_SAMPLE_PASS=1).
+    let shade_base = || {
+        fast("shade.slang")
+            .define("FILM_LIGHT", 0)
+            .define("FILM_AIR", 0)
+            .define("SHAFTS", 0)
+            .define("REFLECTED_LAYER_FOG", 0)
+            .define("SHAPES", 1)
+            .define("MESHES", 1)
+            .define("SKINS", 1)
+            .define("SOFT_SHADOWS", 1)
+            .define("FOLIAGE_COVERAGE", 1)
+            .define("CUTS", 1)
+            .define("COPY_BITS", 1)
+            .define("USE_LIGHT_GRID", 1)
+            .define("KEY_SHAFT_GRID", 1)
+            .define("COLD_COLUMNS", 1)
+            .define("FROXEL_SPOT_BEAMS", 1)
+            .define("RULES_TWO", 1)
+    };
+    push(
+        "shade.slang",
+        "shade primary all+points".into(),
+        shade_base()
+            .define("WATER_REFLECTION", 1)
+            .define("CLEAR_SCREEN_TRACE", 1)
+            .define("POINTS", 1)
+            .define("SEPARATE_AREA", 0)
+            .define("EDGE_PASS", 0),
+    );
+    push(
+        "shade.slang",
+        "shade edge all".into(),
+        shade_base()
+            .define("WATER_REFLECTION", 1)
+            .define("CLEAR_SCREEN_TRACE", 1)
+            .define("SEPARATE_AREA", 0)
+            .define("EDGE_PASS", 1),
+    );
+    for (flag, edge) in [
+        ("SHARP_MIRRORS", 0),
+        ("SHARP_MIRRORS", 1),
+        ("AREA_SAMPLE_PASS", 0),
+        ("AREA_SAMPLE_PASS", 1),
+        ("SEPARATE_AREA", 0),
+        ("SEPARATE_AREA", 1),
+        ("LIGHT_VIEW", 0),
+    ] {
+        push(
+            "shade.slang",
+            format!("shade {flag} edge{edge}"),
+            shade_base()
+                .define("WATER_REFLECTION", 1)
+                .define("EDGE_PASS", edge)
+                .define(flag, 1),
+        );
+    }
+
+    // 4. mirror.slang: overpaint, cloud shadow, water hit, surface bounce, plus edge pass.
+    for (overpaint, cloud, edge) in [(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)] {
+        push(
+            "mirror.slang",
+            format!("mirror op{overpaint} cloud{cloud} edge{edge}"),
             fast("mirror.slang")
-                .define("SHAFTS", 0)
-                .define("SHAPES", 1)
-                .define("REFLECTED_LAYER_FOG", 0)
                 .define("FILM_LIGHT", 0)
                 .define("FILM_AIR", 0)
-                .define("EDGE_PASS", 0)
-                .define("HAS_OVERPAINT", 0)
-                .define("STYLE_OVERPAINT", 0)
-                .define("REFLECTED_FILM_SURFACES", 0)
-                .define("REFLECTED_CLOUD_SHADOW", 0)
+                .define("SHAFTS", 0)
+                .define("REFLECTED_LAYER_FOG", 0)
+                .define("SHAPES", 1)
                 .define("MESHES", 1)
                 .define("SKINS", 1)
                 .define("PATTERNS", 1)
-                .define("FOLIAGE_COVERAGE", 1)
                 .define("SOFT_SHADOWS", 1)
+                .define("FOLIAGE_COVERAGE", 1)
+                .define("CUTS", 1)
+                .define("COPY_BITS", 1)
+                .define("USE_LIGHT_GRID", 1)
                 .define("MIRROR_WATER_HIT", 1)
                 .define("TRACE_SURFACE_BOUNCE", 1)
-                .define("CUTS", 1)
-                .define("COPY_BITS", 1)
-                .define("USE_LIGHT_GRID", 1),
-        ),
-        (
-            "bounce_columns trace (all features)",
-            fast("bounce_columns.slang")
-                .define("TRACE_SURFACE_BOUNCE", 1)
-                .define("USE_LIGHT_GRID", 1)
-                .define("MESHES", 1)
-                .define("CUTS", 1)
-                .define("COPY_BITS", 1)
-                .define("BOUNCE_FILTER", 0),
-        ),
-        (
-            "bounce_columns filter",
-            fast("bounce_columns.slang").define("BOUNCE_FILTER", 1),
-        ),
-        (
-            "bounce_tints",
-            fast("bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
-        ),
-        (
-            "resolve_hits (meshes + skins + lod + copies)",
-            fast("resolve_hits.slang")
-                .define("MESHES", 1)
-                .define("SKINS", 1)
-                .define("PATTERNS", 0)
-                .define("LOD_MESHLETS", 1)
-                .define("LOD_PARTS", 0)
-                .define("COPY_BITS", 1),
-        ),
-        (
-            "surface_fast (meshes + patterns + lod + copies)",
+                .define("HAS_OVERPAINT", overpaint)
+                .define("STYLE_OVERPAINT", 0)
+                .define("REFLECTED_FILM_SURFACES", 0)
+                .define("REFLECTED_CLOUD_SHADOW", cloud)
+                .define("EDGE_PASS", edge),
+        );
+    }
+
+    // 5. bounce_columns.slang and bounce_tints.slang.
+    push(
+        "bounce_columns.slang",
+        "bounce_columns filter".into(),
+        fast("bounce_columns.slang").define("BOUNCE_FILTER", 1),
+    );
+    for bits in 0..8u32 {
+        let b = |i: u32| (bits >> i) & 1;
+        let mut s = fast("bounce_columns.slang")
+            .define("BOUNCE_FILTER", 0)
+            .define("MESHES", 1)
+            .define("CUTS", 1)
+            .define("TRACE_SURFACE_BOUNCE", b(0))
+            .define("USE_LIGHT_GRID", b(1));
+        if b(2) == 1 {
+            s = s.define("COPY_BITS", 1);
+        }
+        push(
+            "bounce_columns.slang",
+            format!("bounce_columns trace sb{} lg{} c{}", b(0), b(1), b(2)),
+            s,
+        );
+    }
+    push(
+        "bounce_tints.slang",
+        "bounce_tints".into(),
+        fast("bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
+    );
+
+    // 6. soft_shadow_grid.slang and area_coverage.slang.
+    push(
+        "soft_shadow_grid.slang",
+        "soft_shadow_grid filter".into(),
+        fast("soft_shadow_grid.slang").define("FILTER_GRID", 1),
+    );
+    for bits in 0..8u32 {
+        let b = |i: u32| (bits >> i) & 1;
+        let mut s = fast("soft_shadow_grid.slang")
+            .define("FILTER_GRID", 0)
+            .define("MESHES", 1)
+            .define("CUTS", b(0))
+            .define("COPY_BITS", b(1));
+        if b(2) == 1 {
+            s = s.define("AREA_COVERAGE", 1);
+        }
+        push(
+            "soft_shadow_grid.slang",
+            format!("soft_shadow_grid cut{} c{} cov{}", b(0), b(1), b(2)),
+            s,
+        );
+    }
+    for rows in [0, 1] {
+        push(
+            "area_coverage.slang",
+            format!("area_coverage rows{rows}"),
+            fast("area_coverage.slang").define("COVERAGE_ROWS", rows),
+        );
+    }
+
+    // 7. surface_fast.slang: all mixes of PATTERNS, LOD_MESHLETS, LOD_PARTS, plus EDGE_PASS=1 worst-case.
+    for bits in 0..8u32 {
+        let b = |i: u32| (bits >> i) & 1;
+        push(
+            "surface_fast.slang",
+            format!("surface_fast p{} l{} lp{} edge0", b(0), b(1), b(2)),
             fast("surface_fast.slang")
                 .define("MESHES", 1)
-                .define("PATTERNS", 1)
-                .define("LOD_MESHLETS", 1)
-                .define("LOD_PARTS", 1)
+                .define("PATTERNS", b(0))
+                .define("LOD_MESHLETS", b(1))
+                .define("LOD_PARTS", b(2))
                 .define("COPY_BITS", 1)
                 .define("FAMILY", 7)
                 .define("SHAPES", 1)
                 .define("FAMILY_NUMBER", "1001u")
                 .define("EDGE_PASS", 0),
-        ),
-        (
-            "soft_shadow_grid (meshes + cuts + copies + coverage)",
-            fast("soft_shadow_grid.slang")
-                .define("MESHES", 1)
-                .define("CUTS", 1)
-                .define("COPY_BITS", 1)
-                .define("FILTER_GRID", 0)
-                .define("AREA_COVERAGE", 1),
-        ),
-        (
-            "light_grid_bake",
-            fast("light_grid_bake.slang")
-                .define("MESHES", 1)
-                .define("CUTS", 1)
-                .define("COPY_BITS", 1),
-        ),
-    ];
-
-    let mut fast_args_layout = None;
-    for (label, source) in &cases {
-        let (shader, highest) =
-            check_metal_buffer_limit(&compiler, label, source).unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            highest.is_some(),
-            "{label}: expected at least one Metal buffer parameter"
         );
+    }
+    push(
+        "surface_fast.slang",
+        "surface_fast p1 l1 lp1 edge1".into(),
+        fast("surface_fast.slang")
+            .define("MESHES", 1)
+            .define("PATTERNS", 1)
+            .define("LOD_MESHLETS", 1)
+            .define("LOD_PARTS", 1)
+            .define("COPY_BITS", 1)
+            .define("FAMILY", 7)
+            .define("SHAPES", 1)
+            .define("FAMILY_NUMBER", "1001u")
+            .define("EDGE_PASS", 1),
+    );
+
+    // 8. raster.slang, edge_overflow.slang, fast_indirect.slang, cull_copies.slang, hidden.slang.
+    for (mode, entry, stage) in [
+        (0, "vs_mesh", Stage::Vertex),
+        (1, "vs_boxes", Stage::Vertex),
+        (2, "vs_planes", Stage::Vertex),
+        (3, "fs_vis", Stage::Fragment),
+        (4, "vs_mesh_lod", Stage::Vertex),
+        (5, "vs_mesh_instanced", Stage::Vertex),
+        (6, "vs_mesh_cutout", Stage::Vertex),
+        (7, "vs_mesh_instanced_cutout", Stage::Vertex),
+        (8, "fs_vis_cutout", Stage::Fragment),
+    ] {
+        push(
+            "raster.slang",
+            format!("raster mode{mode} {entry}"),
+            fast("raster.slang").define("MODE", mode).entry(entry).stage(stage),
+        );
+    }
+    for mode in 0..3u32 {
+        push(
+            "edge_overflow.slang",
+            format!("edge_overflow mode{mode}"),
+            fast("edge_overflow.slang").define("MODE", mode),
+        );
+    }
+    push("fast_indirect.slang", "fast_indirect".into(), fast("fast_indirect.slang"));
+    for (mode, entry) in [
+        (0, "cull_reset"),
+        (1, "cull_cells"),
+        (2, "cull_instances"),
+        (3, "cull_finalize"),
+        (4, "cull_compact"),
+    ] {
+        let s = fast("cull_copies.slang").define("MODE", mode).entry(entry);
+        push("cull_copies.slang", format!("cull_copies {entry}"), s.clone());
+        if mode == 1 || mode == 2 {
+            push(
+                "cull_copies.slang",
+                format!("cull_copies {entry} hidden+diag"),
+                s.define("HIDDEN_QUERY", 1).define("HIDDEN_DIAGNOSTICS", 1),
+            );
+        }
+    }
+    push(
+        "hidden.slang",
+        "hidden depth_only".into(),
+        fast("hidden.slang").entry("depth_only").stage(Stage::Fragment),
+    );
+    push(
+        "hidden.slang",
+        "hidden reduce_base".into(),
+        fast("hidden.slang").define("HIDDEN_REDUCE_BASE", 1).entry("reduce_base"),
+    );
+    push(
+        "hidden.slang",
+        "hidden reduce_level".into(),
+        fast("hidden.slang").define("HIDDEN_REDUCE_LEVEL", 1).entry("reduce_level"),
+    );
+    push(
+        "hidden.slang",
+        "hidden cull_meshes".into(),
+        fast("hidden.slang")
+            .define("HIDDEN_QUERY", 1)
+            .define("HIDDEN_MESHES", 1)
+            .define("HIDDEN_DIAGNOSTICS", 1)
+            .entry("cull_meshes"),
+    );
+    push(
+        "hidden.slang",
+        "hidden show_hidden".into(),
+        fast("hidden.slang").define("HIDDEN_VIEW", 1).entry("show_hidden"),
+    );
+
+    // 9. foliage shaders.
+    push("foliage_cull.slang", "foliage_cull main".into(), fast("foliage_cull.slang"));
+    push(
+        "foliage_cull.slang",
+        "foliage_cull compact".into(),
+        fast("foliage_cull.slang").define("FOLIAGE_COMPACT", 1).entry("compact"),
+    );
+    push("foliage_indirect.slang", "foliage_indirect".into(), fast("foliage_indirect.slang"));
+    for ws in [0, 1] {
+        push(
+            "foliage_composite.slang",
+            format!("foliage_composite ws{ws}"),
+            fast("foliage_composite.slang").define("WRITE_STYLE", ws),
+        );
+    }
+    for (shadow, ws) in [(0, 1), (1, 0)] {
+        for (entry, stage) in [
+            ("vs_foliage_mesh", Stage::Vertex),
+            ("fs_foliage_mesh", Stage::Fragment),
+        ] {
+            push(
+                "foliage_mesh.slang",
+                format!("foliage_mesh {entry} s{shadow} ws{ws}"),
+                fast("foliage_mesh.slang")
+                    .define("SHADOW_PASS", shadow)
+                    .define("WRITE_STYLE", ws)
+                    .entry(entry)
+                    .stage(stage),
+            );
+        }
+    }
+    for (file, vs, fs_name) in [
+        ("foliage_voxel.slang", "vs_foliage_voxel", "fs_foliage_voxel"),
+        ("foliage_impostor.slang", "vs_foliage_impostor", "fs_foliage_impostor"),
+    ] {
+        for (entry, stage) in [(vs, Stage::Vertex), (fs_name, Stage::Fragment)] {
+            push(
+                file,
+                format!("{file} {entry}"),
+                fast(file)
+                    .define("SHADOW_PASS", 0)
+                    .define("WRITE_STYLE", 1)
+                    .entry(entry)
+                    .stage(stage),
+            );
+        }
+    }
+
+    // 10. air, froxel, cloud, terrain, shafts, cold_fog, composite.
+    push(
+        "air_ribbons.slang",
+        "air_ribbons vs".into(),
+        fast("air_ribbons.slang").define("RIBBON_STAGE", 0).entry("vs_ribbon").stage(Stage::Vertex),
+    );
+    push(
+        "air_ribbons.slang",
+        "air_ribbons fs".into(),
+        fast("air_ribbons.slang").define("RIBBON_STAGE", 1).entry("fs_ribbon").stage(Stage::Fragment),
+    );
+    push(
+        "froxel_inject.slang",
+        "froxel_inject".into(),
+        fast("froxel_inject.slang").define("FOG_WIND", 1),
+    );
+    for lg in [0, 1] {
+        for spot in [0, 1] {
+            push(
+                "froxel_light.slang",
+                format!("froxel_light lg{lg} spot{spot}"),
+                fast("froxel_light.slang")
+                    .define("FOG_WIND", 1)
+                    .define("USE_LIGHT_GRID", lg)
+                    .define("FROXEL_SPOT_BEAMS", spot),
+            );
+        }
+    }
+    push("froxel_filter.slang", "froxel_filter".into(), fast("froxel_filter.slang"));
+    push("froxel_march.slang", "froxel_march".into(), fast("froxel_march.slang"));
+    for pass in [0, 1] {
+        push(
+            "cloud_noise.slang",
+            format!("cloud_noise pass{pass}"),
+            fast("cloud_noise.slang").define("NOISE_PASS", pass),
+        );
+    }
+    push("cloud_shadow.slang", "cloud_shadow".into(), fast("cloud_shadow.slang").define("FOG_WIND", 1));
+    push("cloud_march.slang", "cloud_march".into(), fast("cloud_march.slang").define("FOG_WIND", 1));
+    push("cloud_filter.slang", "cloud_filter".into(), fast("cloud_filter.slang"));
+    push(
+        "terrain_height.slang",
+        "terrain_height trace".into(),
+        fast("terrain_height.slang").define("TERRAIN_HOLLOW", 0).define("FOG_WIND", 1),
+    );
+    push(
+        "terrain_height.slang",
+        "terrain_height hollow".into(),
+        fast("terrain_height.slang").define("TERRAIN_HOLLOW", 1),
+    );
+    push(
+        "shafts.slang",
+        "shafts march".into(),
+        fast("shafts.slang")
+            .define("SHAFT_FILTER", 0)
+            .define("CUTS", 0)
+            .define("COPY_BITS", 1)
+            .define("FOG_WIND", 1),
+    );
+    push(
+        "shafts.slang",
+        "shafts filter".into(),
+        fast("shafts.slang").define("SHAFT_FILTER", 1),
+    );
+    for bounds in [0, 1] {
+        push(
+            "cold_fog.slang",
+            format!("cold_fog bounds{bounds}"),
+            fast("cold_fog.slang").define("COLD_BOUNDS", bounds).define("FOG_WIND", 1),
+        );
+    }
+    push(
+        "composite.slang",
+        "composite".into(),
+        fast("composite.slang").define("COMPOSITE", 1),
+    );
+    push(
+        "composite.slang",
+        "composite finish_u8".into(),
+        fast("composite.slang").define("COMPOSITE", 0).define("FINISH_U8", 1),
+    );
+
+    // Every entry-point file in `slang/fast/` must appear in the table above.
+    let fast_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("slang/fast");
+    let mut uncovered = Vec::new();
+    for entry in fs::read_dir(&fast_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "slang") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        if text.contains("[shader(") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !covered.contains(&name) {
+                uncovered.push(name);
+            }
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "Fast entry-point shaders missing from Metal 30-buffer contract table: {uncovered:?}"
+    );
+
+    let mut failures = Vec::new();
+    let mut compiled = Vec::with_capacity(cases.len());
+    for (label, source) in &cases {
+        match check_metal_buffer_limit(&compiler, label, source) {
+            Ok((shader, _highest)) => compiled.push((label.as_str(), shader)),
+            Err(err) => failures.push(err),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Fast Metal buffer-limit violations ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+
+    let mut fast_args_layout: Option<(&str, Vec<(String, u64, u64)>)> = None;
+    let mut resolve_args_layout: Option<(&str, Vec<(String, u64, u64)>)> = None;
+    let read_pb = |label: &str, shader: &rendom_shader::Shader, block_name: &str| {
+        let refl: serde_json::Value =
+            serde_json::from_str(shader.metal_reflection().unwrap()).unwrap();
+        let pb = refl["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == block_name)
+            .unwrap_or_else(|| panic!("{label}: missing shared {block_name} ParameterBlock"));
+        let byte_size = pb["type"]["elementType"]["sizes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "uniform")
+            .unwrap()["value"]
+            .as_u64()
+            .unwrap();
+        let fields: Vec<(String, u64, u64)> = pb["type"]["elementType"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().to_owned(),
+                    f["binding"]["offset"].as_u64().unwrap(),
+                    f["binding"]["size"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        (byte_size, fields)
+    };
+    for (label, shader) in &compiled {
         if *label == "bounce_tints" {
             let msl = shader.metal_source().unwrap();
             assert!(
@@ -501,21 +884,86 @@ fn fast_shaders_stay_within_metals_30_buffer_limit() {
         if label.starts_with("shade ")
             || label.starts_with("mirror ")
             || label.starts_with("bounce_columns ")
+            || label.starts_with("light_grid_bake pass1")
+            || label.starts_with("light_grid_bake pass2")
         {
-            let pb = shader
-                .layout
-                .param("fast_args")
-                .unwrap_or_else(|| panic!("{label}: missing shared fast_args ParameterBlock"));
-            assert_eq!(pb.kind, ParamKind::Constants { size: 376 }, "{label}");
-            assert_eq!(pb.fields.len(), 47, "{label}");
+            let (byte_size, fields) = read_pb(label, shader, "fast_args");
+            assert_eq!(byte_size, 376, "{label}");
+            assert_eq!(fields.len(), 47, "{label}");
             if let Some((prev_label, prev_fields)) = &fast_args_layout {
                 assert_eq!(
-                    &pb.fields, prev_fields,
+                    &fields, prev_fields,
                     "{label} fast_args layout differs from {prev_label}"
                 );
             } else {
-                fast_args_layout = Some((*label, pb.fields.clone()));
+                fast_args_layout = Some((*label, fields));
             }
         }
+        if label.starts_with("resolve_hits ") {
+            let (byte_size, fields) = read_pb(label, shader, "resolve_args");
+            assert_eq!(byte_size, 120, "{label}");
+            assert_eq!(fields.len(), 15, "{label}");
+            if let Some((prev_label, prev_fields)) = &resolve_args_layout {
+                assert_eq!(
+                    &fields, prev_fields,
+                    "{label} resolve_args layout differs from {prev_label}"
+                );
+            } else {
+                resolve_args_layout = Some((*label, fields));
+            }
+        }
+    }
+    assert!(fast_args_layout.is_some());
+    assert!(resolve_args_layout.is_some());
+
+    // Prove Metal `Layout::params` exposes the exact same live parameter names and kinds as Vulkan
+    // (ignoring target-specific `ConstantBuffer` byte padding such as Metal's 16-byte `float3`).
+    let kind_shape = |k: rendom_shader::ParamKind| match k {
+        rendom_shader::ParamKind::Push { .. } => "push",
+        rendom_shader::ParamKind::Constants { .. } => "constants",
+        rendom_shader::ParamKind::Buffer { writable: true, .. } => "rw_buffer",
+        rendom_shader::ParamKind::Buffer { writable: false, .. } => "ro_buffer",
+        rendom_shader::ParamKind::Image => "image",
+        rendom_shader::ParamKind::Texture => "texture",
+        rendom_shader::ParamKind::Sampler => "sampler",
+        rendom_shader::ParamKind::Accel => "accel",
+    };
+    let vk_compiler = Compiler::new()
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .include_dir(rendom_motion::SLANG_FOLDER)
+        .target(Target::Vulkan);
+    for (label, source) in cases.iter().filter(|(l, _)| {
+        matches!(
+            l.as_str(),
+            "shade primary all+points"
+                | "mirror op1 cloud1 edge0"
+                | "bounce_columns trace sb1 lg1 c1"
+                | "light_grid_bake pass1 m1 cut1 c1"
+                | "resolve_hits s1 p1 l1 lp1 c1"
+        )
+    }) {
+        let vk = vk_compiler.compile(source).unwrap();
+        let mtl = compiled
+            .iter()
+            .find(|(l, _)| *l == label.as_str())
+            .unwrap()
+            .1
+            .layout
+            .clone();
+        let vk_map: std::collections::BTreeMap<&str, &str> = vk
+            .layout
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), kind_shape(p.kind)))
+            .collect();
+        let mtl_map: std::collections::BTreeMap<&str, &str> = mtl
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), kind_shape(p.kind)))
+            .collect();
+        assert_eq!(
+            mtl_map, vk_map,
+            "{label}: Metal Layout::params must match Vulkan live params identically"
+        );
     }
 }

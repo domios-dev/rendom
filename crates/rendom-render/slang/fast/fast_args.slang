@@ -1,5 +1,6 @@
 // Shared read-only scene, lighting, reflection, cutout, skin, and light-grid
-// buffers for Fast shading passes (`shade`, `mirror`, `bounce_columns`).
+// buffers for Fast shading and light-grid bake passes (`shade`, `mirror`,
+// `bounce_columns`, `light_grid_bake`).
 //
 // One fixed `ParameterBlock` layout keeps every Fast shader within Metal's
 // 31 direct buffer slots (0..30) while mapping to descriptor set 1 on Vulkan
@@ -10,125 +11,79 @@
 #include "look.slang"
 #include "fast_gbuf.slang"
 #include "bounce_samples.slang"
+#include "fast_shadow_types.slang"
+#include "fast_cut_types.slang"
+#include "mesh_skin_types.slang"
 
-#define RENDOM_TYPES_ONLY 1
-#include "fast_shadows.slang"
-#include "fast_cuts.slang"
-#include "mesh_skin.slang"
-#undef RENDOM_TYPES_ONLY
+// Single source of truth generating both `struct FastArgs` fields and their
+// module-level aliases in exact order (47 fields, 376 bytes on Metal).
+#define FAST_ARGS_BUFFERS(ONE) \
+    /* Core G-buffer, stage, lighting, and piece/shape tables */ \
+    ONE(FastHit, hits) \
+    ONE(FastShown, shown) \
+    ONE(LookStage, stage) \
+    ONE(Lamp, lamps) \
+    ONE(Spot, spots) \
+    ONE(Brief, briefs) \
+    ONE(Cluster, clusters) \
+    ONE(BounceSample, bounce_columns) \
+    ONE(Named, named) \
+    ONE(PieceNow, now) \
+    ONE(PlaneRest, planes) \
+    ONE(uint, face_normals) \
+    ONE(uint2, shape_rows) \
+    ONE(float4, shape_faces) \
+    ONE(uint, msaa_meta) \
+    ONE(uint, edge_pixels) \
+    /* Alpha-cutout ray queries (`fast_cuts.slang`) */ \
+    ONE(CutMesh, cut_meshes) \
+    ONE(CutPart, cut_parts) \
+    ONE(float2, cut_uv) \
+    ONE(uint, cut_dots) \
+    ONE(uint3, cut_triangles) \
+    ONE(float3, cut_corners) \
+    /* Reflection & surface-bounce scene tables (`water_reflection.slang`) */ \
+    ONE(uint3, refl_triangles) \
+    ONE(float3, refl_corners) \
+    ONE(uint, refl_colours) \
+    ONE(PieceNow, refl_now) \
+    ONE(Named, refl_named) \
+    ONE(FastHit, refl_view_hits) \
+    ONE(FastShown, refl_view_surfaces) \
+    ONE(Plain, refl_plain) \
+    ONE(Stone, refl_stone) \
+    ONE(Pane, refl_pane) \
+    ONE(Metal, refl_metal) \
+    ONE(Mesh, refl_mesh_look) \
+    ONE(uint, bounce_tints) \
+    /* Mesh skin & material tables (`mesh_skin.slang`) */ \
+    ONE(uint2, skins) \
+    ONE(uint3, mesh_triangles) \
+    ONE(float3, mesh_corners) \
+    ONE(MeshSkin, mesh_skins) \
+    ONE(MeshPart, mesh_parts) \
+    ONE(MeshMaterial, mesh_materials) \
+    ONE(float2, mesh_uv) \
+    ONE(uint, mesh_texels) \
+    ONE(MeshPaint, mesh_overpaints) \
+    /* Light grid (`light_grid.slang`) */ \
+    ONE(uint4, lg_sh) \
+    ONE(float4, lg_offsets) \
+    ONE(uint, lg_vis)
+
+#define FAST_ARGS_FIELD(T, N) StructuredBuffer<T> N;
+#define FAST_ARGS_ALIAS(T, N) static const StructuredBuffer<T> N = fast_args.N;
 
 struct FastArgs
 {
-    // Core G-buffer, stage, lighting, and piece/shape tables
-    StructuredBuffer<FastHit> hits;
-    StructuredBuffer<FastShown> shown;
-    StructuredBuffer<LookStage> stage;
-    StructuredBuffer<Lamp> lamps;
-    StructuredBuffer<Spot> spots;
-    StructuredBuffer<Brief> briefs;
-    StructuredBuffer<Cluster> clusters;
-    StructuredBuffer<BounceSample> bounce_columns;
-    StructuredBuffer<Named> named;
-    StructuredBuffer<PieceNow> now;
-    StructuredBuffer<PlaneRest> planes;
-    StructuredBuffer<uint> face_normals;
-    StructuredBuffer<uint2> shape_rows;
-    StructuredBuffer<float4> shape_faces;
-    StructuredBuffer<uint> msaa_meta;
-    StructuredBuffer<uint> edge_pixels;
-
-    // Alpha-cutout ray queries (`fast_cuts.slang`)
-    StructuredBuffer<CutMesh> cut_meshes;
-    StructuredBuffer<CutPart> cut_parts;
-    StructuredBuffer<float2> cut_uv;
-    StructuredBuffer<uint> cut_dots;
-    StructuredBuffer<uint3> cut_triangles;
-    StructuredBuffer<float3> cut_corners;
-
-    // Reflection & surface-bounce scene tables (`water_reflection.slang`)
-    StructuredBuffer<uint3> refl_triangles;
-    StructuredBuffer<float3> refl_corners;
-    StructuredBuffer<uint> refl_colours;
-    StructuredBuffer<PieceNow> refl_now;
-    StructuredBuffer<Named> refl_named;
-    StructuredBuffer<FastHit> refl_view_hits;
-    StructuredBuffer<FastShown> refl_view_surfaces;
-    StructuredBuffer<Plain> refl_plain;
-    StructuredBuffer<Stone> refl_stone;
-    StructuredBuffer<Pane> refl_pane;
-    StructuredBuffer<Metal> refl_metal;
-    StructuredBuffer<Mesh> refl_mesh_look;
-    StructuredBuffer<uint> bounce_tints;
-
-    // Mesh skin & material tables (`mesh_skin.slang`)
-    StructuredBuffer<uint2> skins;
-    StructuredBuffer<uint3> mesh_triangles;
-    StructuredBuffer<float3> mesh_corners;
-    StructuredBuffer<MeshSkin> mesh_skins;
-    StructuredBuffer<MeshPart> mesh_parts;
-    StructuredBuffer<MeshMaterial> mesh_materials;
-    StructuredBuffer<float2> mesh_uv;
-    StructuredBuffer<uint> mesh_texels;
-    StructuredBuffer<MeshPaint> mesh_overpaints;
-
-    // Light grid (`light_grid.slang`)
-    StructuredBuffer<uint4> lg_sh;
-    StructuredBuffer<float4> lg_offsets;
-    StructuredBuffer<uint> lg_vis;
+    FAST_ARGS_BUFFERS(FAST_ARGS_FIELD)
 };
 
 ParameterBlock<FastArgs> fast_args;
+FAST_ARGS_BUFFERS(FAST_ARGS_ALIAS)
 
-static const StructuredBuffer<FastHit> hits = fast_args.hits;
-static const StructuredBuffer<FastShown> shown = fast_args.shown;
-static const StructuredBuffer<LookStage> stage = fast_args.stage;
-static const StructuredBuffer<Lamp> lamps = fast_args.lamps;
-static const StructuredBuffer<Spot> spots = fast_args.spots;
-static const StructuredBuffer<Brief> briefs = fast_args.briefs;
-static const StructuredBuffer<Cluster> clusters = fast_args.clusters;
-static const StructuredBuffer<BounceSample> bounce_columns = fast_args.bounce_columns;
-static const StructuredBuffer<Named> named = fast_args.named;
-static const StructuredBuffer<PieceNow> now = fast_args.now;
-static const StructuredBuffer<PlaneRest> planes = fast_args.planes;
-static const StructuredBuffer<uint> face_normals = fast_args.face_normals;
-static const StructuredBuffer<uint2> shape_rows = fast_args.shape_rows;
-static const StructuredBuffer<float4> shape_faces = fast_args.shape_faces;
-static const StructuredBuffer<uint> msaa_meta = fast_args.msaa_meta;
-static const StructuredBuffer<uint> edge_pixels = fast_args.edge_pixels;
-
-static const StructuredBuffer<CutMesh> cut_meshes = fast_args.cut_meshes;
-static const StructuredBuffer<CutPart> cut_parts = fast_args.cut_parts;
-static const StructuredBuffer<float2> cut_uv = fast_args.cut_uv;
-static const StructuredBuffer<uint> cut_dots = fast_args.cut_dots;
-static const StructuredBuffer<uint3> cut_triangles = fast_args.cut_triangles;
-static const StructuredBuffer<float3> cut_corners = fast_args.cut_corners;
-
-static const StructuredBuffer<uint3> refl_triangles = fast_args.refl_triangles;
-static const StructuredBuffer<float3> refl_corners = fast_args.refl_corners;
-static const StructuredBuffer<uint> refl_colours = fast_args.refl_colours;
-static const StructuredBuffer<PieceNow> refl_now = fast_args.refl_now;
-static const StructuredBuffer<Named> refl_named = fast_args.refl_named;
-static const StructuredBuffer<FastHit> refl_view_hits = fast_args.refl_view_hits;
-static const StructuredBuffer<FastShown> refl_view_surfaces = fast_args.refl_view_surfaces;
-static const StructuredBuffer<Plain> refl_plain = fast_args.refl_plain;
-static const StructuredBuffer<Stone> refl_stone = fast_args.refl_stone;
-static const StructuredBuffer<Pane> refl_pane = fast_args.refl_pane;
-static const StructuredBuffer<Metal> refl_metal = fast_args.refl_metal;
-static const StructuredBuffer<Mesh> refl_mesh_look = fast_args.refl_mesh_look;
-static const StructuredBuffer<uint> bounce_tints = fast_args.bounce_tints;
-
-static const StructuredBuffer<uint2> skins = fast_args.skins;
-static const StructuredBuffer<uint3> mesh_triangles = fast_args.mesh_triangles;
-static const StructuredBuffer<float3> mesh_corners = fast_args.mesh_corners;
-static const StructuredBuffer<MeshSkin> mesh_skins = fast_args.mesh_skins;
-static const StructuredBuffer<MeshPart> mesh_parts = fast_args.mesh_parts;
-static const StructuredBuffer<MeshMaterial> mesh_materials = fast_args.mesh_materials;
-static const StructuredBuffer<float2> mesh_uv = fast_args.mesh_uv;
-static const StructuredBuffer<uint> mesh_texels = fast_args.mesh_texels;
-static const StructuredBuffer<MeshPaint> mesh_overpaints = fast_args.mesh_overpaints;
-
-static const StructuredBuffer<uint4> lg_sh = fast_args.lg_sh;
-static const StructuredBuffer<float4> lg_offsets = fast_args.lg_offsets;
-static const StructuredBuffer<uint> lg_vis = fast_args.lg_vis;
+#undef FAST_ARGS_FIELD
+#undef FAST_ARGS_ALIAS
+#undef FAST_ARGS_BUFFERS
 
 #endif
