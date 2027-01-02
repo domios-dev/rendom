@@ -173,6 +173,9 @@ pub enum SceneOp {
         path: String,
         value: Value,
     },
+    Unset {
+        path: String,
+    },
     Add {
         collection: String,
         item: Value,
@@ -282,6 +285,7 @@ impl SceneOp {
             Self::Add { .. } => Vec::new(),
             Self::Swap { a, b } => vec![a, b],
             Self::Set { path: name, .. }
+            | Self::Unset { path: name }
             | Self::Lock { target: name, .. }
             | Self::Hold { target: name, .. }
             | Self::Unlock { target: name }
@@ -335,6 +339,515 @@ struct Present {
     base: Option<Base>,
 }
 
+/// A running batch in the scene store. The translator can see the staged scene,
+/// and the store keeps the locks, variants and conflict history with it.
+pub struct SceneBatch<'a> {
+    store: &'a SceneStore,
+    present: Present,
+    after: Value,
+    initial_locks: Vec<SceneLock>,
+    staged_locks: Vec<SceneLock>,
+    staged_variants: Vec<(Variant, bool)>,
+    origins: Origins,
+    renamed: Vec<Renamed>,
+    conflicts: Vec<FieldConflict>,
+    superseded: Vec<Superseded>,
+    kept_removed: Vec<KeptRemoved>,
+    key_merged_paths: std::collections::BTreeSet<String>,
+    conflict_line: Option<usize>,
+    syntax_error: Option<StoreError>,
+    operation_error: Option<StoreError>,
+}
+
+impl<'a> SceneBatch<'a> {
+    fn new(store: &'a SceneStore, present: Present) -> Result<Self, StoreError> {
+        let initial_locks = store.read_locks_unlocked()?;
+        let staged_locks = initial_locks.clone();
+        let staged_variants = store.variant_list_unlocked()?.into_iter()
+            .map(|name| store.variant_get_unlocked(&name).map(|variant| (variant, false)))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            store, after: present.scene.clone(), present, initial_locks, staged_locks,
+            staged_variants, origins: Origins::default(), renamed: Vec::new(),
+            conflicts: Vec::new(), superseded: Vec::new(), kept_removed: Vec::new(),
+            key_merged_paths: Default::default(), conflict_line: None, syntax_error: None,
+            operation_error: None,
+        })
+    }
+
+    pub fn scene(&self) -> Result<&Value, StoreError> {
+        if let Some(error) = self.syntax_error.as_ref().or(self.operation_error.as_ref()) {
+            return Err(error.clone());
+        }
+        self.check_conflicts()?;
+        Ok(&self.after)
+    }
+
+    pub fn before(&self) -> &Value {
+        &self.present.scene
+    }
+
+    /// Accept one translated line, retaining syntax errors ahead of operation
+    /// errors as in parsing a complete batch before applying it.
+    pub fn push(&mut self, line: usize, parsed: Result<Vec<SceneOp>, StoreError>) {
+        match parsed {
+            Err(error) => { self.syntax_error.get_or_insert(error); }
+            Ok(ops) if self.syntax_error.is_none() && self.operation_error.is_none() => {
+                for op in &ops {
+                    if let Err(error) = self.stage(Some(line), op) {
+                        self.operation_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    fn check_conflicts(&self) -> Result<(), StoreError> {
+        if self.conflicts.is_empty() {
+            return Ok(());
+        }
+        let error = StoreError::conflict(&self.conflicts);
+        Err(match self.conflict_line {
+            Some(line) => error.at_line(line),
+            None => error,
+        })
+    }
+
+    fn stage(&mut self, line_opt: Option<usize>, op: &SceneOp) -> Result<(), StoreError> {
+        let Self {
+            store, present, after, staged_locks, staged_variants, origins, renamed,
+            conflicts, superseded, kept_removed, key_merged_paths, conflict_line, ..
+        } = self;
+        let tag = |e: StoreError| match line_opt {
+            Some(l) => e.at_line(l),
+            None => e,
+        };
+        let mut effective_op = op.clone();
+        let mut routed_to_removed: Option<(String, String, String, u64, Value)> = None;
+        if let Some(base) = &present.base {
+            if store.later_wins {
+                for name in op.names() {
+                    match base.entity_status(origins.of(name)) {
+                        EntityStatus::Present => {}
+                        EntityStatus::Renamed { to, .. } => {
+                            effective_op = retarget_op(&effective_op, name, &to);
+                        }
+                        EntityStatus::Removed {
+                            by,
+                            rev,
+                            collection,
+                            snapshot,
+                        } => {
+                            if matches!(effective_op, SceneOp::Rm { .. }) {
+                                // Already deleted; nothing more to do.
+                                routed_to_removed = Some((
+                                    name.to_string(),
+                                    collection,
+                                    by,
+                                    rev,
+                                    snapshot,
+                                ));
+                            } else if matches!(
+                                effective_op,
+                                SceneOp::Set { .. }
+                                    | SceneOp::Unset { .. }
+                                    | SceneOp::Move { .. }
+                                    | SceneOp::Scale { .. }
+                            ) {
+                                routed_to_removed = Some((
+                                    name.to_string(),
+                                    collection,
+                                    by,
+                                    rev,
+                                    snapshot,
+                                ));
+                            } else {
+                                return Err(tag(StoreError::gone(name, None, &by, rev)));
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for name in op.names() {
+                    base.still_there(origins.of(name)).map_err(tag)?;
+                }
+            }
+        }
+        if let Some((entity, collection, removed_by, removed_rev, initial_snap)) =
+            routed_to_removed
+        {
+            if !matches!(effective_op, SceneOp::Rm { .. }) {
+                // Delete wins in the live scene; keep the move/edit with the deleted
+                // snapshot so undoing the delete restores it at its updated pose.
+                let existing_snap = kept_removed
+                    .iter()
+                    .rev()
+                    .find(|k| k.name == entity)
+                    .map(|k| k.snapshot.clone())
+                    .unwrap_or(initial_snap);
+                let mut scratch = serde_json::json!({ &collection: [existing_snap] });
+                let scratch_before = scratch.clone();
+                transform_in_scene(&mut scratch, &effective_op).map_err(tag)?;
+                let delta = diff_scenes(&scratch_before, &scratch);
+                if !delta.is_empty()
+                    && let Some(updated_snap) = scratch
+                        .get(&collection)
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .cloned()
+                {
+                    let fields: Vec<String> =
+                        delta.iter().map(|c| c.what.clone()).collect();
+                    if let Some(slot) = kept_removed.iter_mut().find(|k| k.name == entity) {
+                        slot.snapshot = updated_snap;
+                        for f in fields {
+                            if !slot.fields.contains(&f) {
+                                slot.fields.push(f);
+                            }
+                        }
+                    } else {
+                        kept_removed.push(KeptRemoved {
+                            name: entity,
+                            collection,
+                            removed_by,
+                            removed_rev,
+                            snapshot: updated_snap,
+                            fields,
+                        });
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match &effective_op {
+            SceneOp::Lock { target, why } => {
+                put_lock(staged_locks, after, target, why, false, &store.by)
+                    .map_err(tag)?;
+            }
+            SceneOp::Hold { target, why } => {
+                put_lock(staged_locks, after, target, why, true, &store.by)
+                    .map_err(tag)?;
+            }
+            SceneOp::Unlock { target } => {
+                take_lock(staged_locks, target, &store.by).map_err(tag)?;
+            }
+            other => {
+                // Only locks and base-revision conflicts need intermediate changes.
+                // The final diff below still drives the hook, log and undo.
+                let step_before = (!staged_locks.is_empty() || present.base.is_some())
+                    .then(|| after.clone());
+                let mut rename_pair: Option<(&str, &str)> = None;
+                let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
+                match other {
+                    SceneOp::Set { path, value }
+                        if is_object_keys_path(path) && present.base.is_some() =>
+                    {
+                        let base = present.base.as_ref().expect("base");
+                        let base_path = origins.path(path);
+                        let base_keys = get_path(&base.scene, &base_path)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let current_keys = get_path(after, path)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let ours_keys = value.as_array().cloned().unwrap_or_default();
+                        let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
+                        if km.merged.is_empty() && value.is_null() {
+                            unset_path(after, path).map_err(tag)?;
+                        } else {
+                            set_path(after, path, Value::Array(km.merged))
+                                .map_err(tag)?;
+                        }
+                        key_merge_conflicts = Some((path.clone(), km.conflicts));
+                    }
+                    SceneOp::Set { .. }
+                    | SceneOp::Unset { .. }
+                    | SceneOp::Move { .. }
+                    | SceneOp::Scale { .. } => {
+                        transform_in_scene(after, other).map_err(tag)?;
+                    }
+                    SceneOp::Add { collection, item } => {
+                        let _ = add_item(after, collection, item.clone())
+                            .map_err(|e| {
+                                let name = item["name"].as_str().unwrap_or_default();
+                                tag(present.explain_duplicate(e, name, Some(item)))
+                            })?;
+                    }
+                    SceneOp::Rm { name } => {
+                        remove_item(after, name).map_err(tag)?;
+                    }
+                    SceneOp::Copy {
+                        source,
+                        new_name,
+                        overrides,
+                    } => {
+                        copy_in_scene(after, source, new_name, overrides).map_err(
+                            |e| tag(present.explain_duplicate(e, new_name, None)),
+                        )?;
+                    }
+                    SceneOp::Swap { a, b } => {
+                        swap_in_scene(after, a, b).map_err(tag)?;
+                    }
+                    SceneOp::Rename {
+                        old_name,
+                        new_name,
+                        confirm_shaders,
+                    } => {
+                        if old_name != new_name && !confirm_shaders {
+                            let shader_files =
+                                scan_shader_references(&store.path, after, old_name)
+                                    .map_err(tag)?;
+                            if !shader_files.is_empty() {
+                                let files_json: Vec<Value> = shader_files
+                                    .iter()
+                                    .map(|r| {
+                                        serde_json::to_value(r).unwrap_or(Value::Null)
+                                    })
+                                    .collect();
+                                let ident = shader_files[0].identifier.clone();
+                                return Err(tag(StoreError::shader_uses_name(
+                                    old_name,
+                                    new_name,
+                                    &ident,
+                                    &files_json,
+                                )));
+                            }
+                        }
+                        let _ = rename_in_scene(after, old_name, new_name).map_err(
+                            |e| tag(present.explain_duplicate(e, new_name, None)),
+                        )?;
+                        rename_pair = Some((old_name.as_str(), new_name.as_str()));
+                    }
+                    SceneOp::Lock { .. } | SceneOp::Unlock { .. } | SceneOp::Hold { .. } => {
+                        unreachable!()
+                    }
+                }
+
+                let step_changed = step_before
+                    .as_ref()
+                    .map_or_else(Vec::new, |before| diff_scenes(before, after));
+                if let Some(step_before) = &step_before
+                    && !step_changed.is_empty()
+                {
+                    check_locks(
+                        staged_locks,
+                        step_before,
+                        after,
+                        &step_changed,
+                        &[],
+                        rename_pair,
+                        false,
+                        &store.by,
+                    )
+                    .map_err(tag)?;
+                }
+                // A rename takes the present state along, so it meets no field.
+                if let Some(base) = &present.base
+                    && rename_pair.is_none()
+                {
+                    if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
+                        key_merged_paths.insert(keys_path.clone());
+                        let base_path = origins.path(&keys_path);
+                        let (their_name, their_rev) = base.latest_writer_for(&base_path);
+                        for kc in km_conflicts {
+                            let field = kc.field_path(&keys_path);
+                            if store.later_wins {
+                                if their_name != store.by {
+                                    superseded.retain(|s| s.field != field);
+                                    superseded.push(Superseded {
+                                        field,
+                                        previous_by: their_name.clone(),
+                                        previous_rev: their_rev,
+                                        previous_value: kc.their_value.unwrap_or(Value::Null),
+                                        new_value: kc.our_value.unwrap_or(Value::Null),
+                                    });
+                                }
+                            } else {
+                                *conflict_line = conflict_line.or(line_opt);
+                                conflicts.retain(|c| c.field != field);
+                                conflicts.push(FieldConflict {
+                                    field,
+                                    base_value: kc.base_value.unwrap_or(Value::Null),
+                                    their_value: kc.their_value.unwrap_or(Value::Null),
+                                    their_name: their_name.clone(),
+                                    their_rev,
+                                    your_value: kc.our_value.unwrap_or(Value::Null),
+                                });
+                            }
+                        }
+                    } else if store.later_wins {
+                        for sup in base.superseded_against(&step_changed, origins, &store.by)
+                        {
+                            superseded.retain(|s| s.field != sup.field);
+                            superseded.push(sup);
+                        }
+                    } else {
+                        for new in base.conflicts(&step_changed, origins) {
+                            *conflict_line = conflict_line.or(line_opt);
+                            conflicts.retain(|c| c.field != new.field);
+                            conflicts.push(new);
+                        }
+                    }
+                }
+                if let Some((old_n, new_n)) = rename_pair
+                    && old_n != new_n
+                {
+                    origins.rename(old_n, new_n);
+                    renamed.push(Renamed {
+                        from: old_n.to_string(),
+                        to: new_n.to_string(),
+                    });
+                    let _ = rename_locks(staged_locks, old_n, new_n);
+                    for (variant, dirty) in staged_variants {
+                        if rename_in_variant(variant, old_n, new_n) {
+                            *dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        op_name: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+        observer: Option<&dyn AtomicWriteObserver>,
+    ) -> Result<MutationResult, StoreError> {
+        self.check_conflicts()?;
+        let Self {
+            store, present, after, initial_locks, staged_locks, staged_variants, renamed,
+            mut superseded, kept_removed, key_merged_paths, ..
+        } = self;
+        let (current_rev, before) = (present.rev, &present.scene);
+        let scene_changed = diff_scenes(before, &after);
+        let lock_changed = diff_locks(&initial_locks, &staged_locks);
+        let any_variant_dirty = staged_variants.iter().any(|(_, d)| *d);
+
+        if scene_changed.is_empty()
+            && lock_changed.is_empty()
+            && !any_variant_dirty
+            && kept_removed.is_empty()
+        {
+            return Ok(MutationResult {
+                dry_run: options.dry_run,
+                noop: true,
+                rev: current_rev,
+                previous_rev: current_rev,
+                changed: Vec::new(),
+                moved: Vec::new(),
+                check: CheckSummary::ok(),
+                broken_kept: None,
+                superseded: Vec::new(),
+                kept_removed: Vec::new(),
+            });
+        }
+
+        if !scene_changed.is_empty() {
+            store.collect_history_superseded(
+                &scene_changed,
+                &key_merged_paths,
+                &mut superseded,
+            )?;
+        }
+
+        let outcome = if !scene_changed.is_empty() {
+            let out = hook.inspect(before, &after, &scene_changed);
+            if out.check.failed > 0 {
+                return Err(check_failed_error(&out.check));
+            }
+            check_locks(
+                &staged_locks,
+                before,
+                &after,
+                &[],
+                &out.moved,
+                None,
+                false,
+                &store.by,
+            )?;
+            out
+        } else {
+            HookOutcome::default()
+        };
+
+        let mut all_changed = scene_changed.clone();
+        all_changed.extend(lock_changed.clone());
+
+        if options.dry_run {
+            return Ok(MutationResult {
+                dry_run: true,
+                noop: false,
+                rev: current_rev,
+                previous_rev: current_rev,
+                changed: all_changed,
+                moved: outcome.moved,
+                check: outcome.check,
+                broken_kept: None,
+                superseded,
+                kept_removed,
+            });
+        }
+
+        let new_locks = (staged_locks != initial_locks).then_some(staged_locks);
+        let next_rev = if !scene_changed.is_empty() || !kept_removed.is_empty() {
+            let summary = if scene_changed.is_empty() && !kept_removed.is_empty() {
+                let names: Vec<&str> = kept_removed.iter().map(|k| k.name.as_str()).collect();
+                format!("kept edits for removed {}", names.join(", "))
+            } else {
+                String::new()
+            };
+            store.commit(
+                &present,
+                &after,
+                Draft {
+                    op: op_name,
+                    summary,
+                    changed: &scene_changed,
+                    renamed,
+                    superseded: superseded.clone(),
+                    kept_removed: kept_removed.clone(),
+                    locks: new_locks,
+                    variants: staged_variants
+                        .into_iter()
+                        .filter_map(|(variant, dirty)| dirty.then_some(variant))
+                        .collect(),
+                    ..Draft::default()
+                },
+                observer,
+            )?
+        } else {
+            // Only locks: a variant follows a rename, and a rename changes the scene.
+            if let Some(locks) = new_locks {
+                store.write_locks_unlocked(&locks)?;
+            }
+            current_rev
+        };
+
+        Ok(MutationResult {
+            dry_run: false,
+            noop: false,
+            rev: next_rev,
+            previous_rev: current_rev,
+            changed: all_changed,
+            moved: outcome.moved,
+            check: outcome.check,
+            broken_kept: None,
+            superseded,
+            kept_removed,
+        })
+    }
+}
+
 /// What a commit writes besides the scene.
 #[derive(Default)]
 struct Draft<'a> {
@@ -367,6 +880,7 @@ struct Pending {
 fn transform_in_scene(scene: &mut Value, operation: &SceneOp) -> Result<(), StoreError> {
     match operation {
         SceneOp::Set { path, value } => set_path(scene, path, value.clone()),
+        SceneOp::Unset { path } => unset_path(scene, path).map(|_| ()),
         SceneOp::Move { name, by } => move_in_scene(scene, name, *by),
         SceneOp::Scale { name, factor, axis } => crate::scale::scale_in_scene(scene, name, *factor, *axis),
         SceneOp::Copy {
@@ -1012,6 +1526,18 @@ impl SceneStore {
         self.apply_observed(ops, "apply", options, hook, None)
     }
 
+    /// Apply operations as one revision, preserving the caller's source line on a refusal.
+    pub fn apply_numbered(
+        &self,
+        entries: &[(usize, &SceneOp)],
+        op_name: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+    ) -> Result<MutationResult, StoreError> {
+        let entries: Vec<_> = entries.iter().map(|&(line, op)| (Some(line), op)).collect();
+        self.apply_entries_observed(&entries, op_name, options, hook, None)
+    }
+
     /// Same as [`SceneStore::apply`], exposing an [`AtomicWriteObserver`] for crash tests.
     pub fn apply_observed(
         &self,
@@ -1033,441 +1559,46 @@ impl SceneStore {
         hook: &dyn SceneHook,
         observer: Option<&dyn AtomicWriteObserver>,
     ) -> Result<MutationResult, StoreError> {
-        let work = || {
+        self.with_lock(options.dry_run, || {
             let present = self.begin(options)?;
-            let (current_rev, before) = (present.rev, &present.scene);
-
-            let initial_locks = self.read_locks_unlocked()?;
-            let mut staged_locks = initial_locks.clone();
-
-            let variant_names = self.variant_list_unlocked()?;
-            let mut staged_variants: Vec<(Variant, bool)> = Vec::new();
-            for vname in variant_names {
-                staged_variants.push((self.variant_get_unlocked(&vname)?, false));
+            let mut batch = SceneBatch::new(self, present)?;
+            for &(line, op) in entries {
+                batch.stage(line, op)?;
             }
+            batch.finish(op_name, options, hook, observer)
+        })
+    }
 
-            let mut after = before.clone();
-            let mut origins = Origins::default();
-            let mut renamed: Vec<Renamed> = Vec::new();
-            let mut conflicts: Vec<FieldConflict> = Vec::new();
-            let mut superseded: Vec<Superseded> = Vec::new();
-            let mut kept_removed: Vec<KeptRemoved> = Vec::new();
-            let mut key_merged_paths: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            let mut conflict_line = None;
-
-            for &(line_opt, op) in entries {
-                let tag = |e: StoreError| match line_opt {
-                    Some(l) => e.at_line(l),
-                    None => e,
-                };
-                let mut effective_op = op.clone();
-                let mut routed_to_removed: Option<(String, String, String, u64, Value)> = None;
-                if let Some(base) = &present.base {
-                    if self.later_wins {
-                        for name in op.names() {
-                            match base.entity_status(origins.of(name)) {
-                                EntityStatus::Present => {}
-                                EntityStatus::Renamed { to, .. } => {
-                                    effective_op = retarget_op(&effective_op, name, &to);
-                                }
-                                EntityStatus::Removed {
-                                    by,
-                                    rev,
-                                    collection,
-                                    snapshot,
-                                } => {
-                                    if matches!(effective_op, SceneOp::Rm { .. }) {
-                                        // Already deleted; nothing more to do.
-                                        routed_to_removed = Some((
-                                            name.to_string(),
-                                            collection,
-                                            by,
-                                            rev,
-                                            snapshot,
-                                        ));
-                                    } else if matches!(
-                                        effective_op,
-                                        SceneOp::Set { .. }
-                                            | SceneOp::Move { .. }
-                                            | SceneOp::Scale { .. }
-                                    ) {
-                                        routed_to_removed = Some((
-                                            name.to_string(),
-                                            collection,
-                                            by,
-                                            rev,
-                                            snapshot,
-                                        ));
-                                    } else {
-                                        return Err(tag(StoreError::gone(name, None, &by, rev)));
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        for name in op.names() {
-                            base.still_there(origins.of(name)).map_err(tag)?;
-                        }
-                    }
-                }
-                if let Some((entity, collection, removed_by, removed_rev, initial_snap)) =
-                    routed_to_removed
-                {
-                    if !matches!(effective_op, SceneOp::Rm { .. }) {
-                        // Delete wins in the live scene; keep the move/edit with the deleted
-                        // snapshot so undoing the delete restores it at its updated pose.
-                        let existing_snap = kept_removed
-                            .iter()
-                            .rev()
-                            .find(|k| k.name == entity)
-                            .map(|k| k.snapshot.clone())
-                            .unwrap_or(initial_snap);
-                        let mut scratch = serde_json::json!({ &collection: [existing_snap] });
-                        let scratch_before = scratch.clone();
-                        transform_in_scene(&mut scratch, &effective_op).map_err(tag)?;
-                        let delta = diff_scenes(&scratch_before, &scratch);
-                        if !delta.is_empty()
-                            && let Some(updated_snap) = scratch
-                                .get(&collection)
-                                .and_then(Value::as_array)
-                                .and_then(|arr| arr.first())
-                                .cloned()
-                        {
-                            let fields: Vec<String> =
-                                delta.iter().map(|c| c.what.clone()).collect();
-                            if let Some(slot) = kept_removed.iter_mut().find(|k| k.name == entity) {
-                                slot.snapshot = updated_snap;
-                                for f in fields {
-                                    if !slot.fields.contains(&f) {
-                                        slot.fields.push(f);
-                                    }
-                                }
-                            } else {
-                                kept_removed.push(KeptRemoved {
-                                    name: entity,
-                                    collection,
-                                    removed_by,
-                                    removed_rev,
-                                    snapshot: updated_snap,
-                                    fields,
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-                match &effective_op {
-                    SceneOp::Lock { target, why } => {
-                        put_lock(&mut staged_locks, &after, target, why, false, &self.by)
-                            .map_err(tag)?;
-                    }
-                    SceneOp::Hold { target, why } => {
-                        put_lock(&mut staged_locks, &after, target, why, true, &self.by)
-                            .map_err(tag)?;
-                    }
-                    SceneOp::Unlock { target } => {
-                        take_lock(&mut staged_locks, target, &self.by).map_err(tag)?;
-                    }
-                    other => {
-                        let step_before = after.clone();
-                        let mut rename_pair: Option<(&str, &str)> = None;
-                        let mut key_merge_conflicts: Option<(String, Vec<KeyConflict>)> = None;
-                        match other {
-                            SceneOp::Set { path, value }
-                                if is_object_keys_path(path) && present.base.is_some() =>
-                            {
-                                let base = present.base.as_ref().expect("base");
-                                let base_path = origins.path(path);
-                                let base_keys = get_path(&base.scene, &base_path)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|v| v.as_array().cloned())
-                                    .unwrap_or_default();
-                                let current_keys = get_path(&after, path)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|v| v.as_array().cloned())
-                                    .unwrap_or_default();
-                                let ours_keys = value.as_array().cloned().unwrap_or_default();
-                                let km = merge_key_arrays(&base_keys, &current_keys, &ours_keys, true);
-                                if km.merged.is_empty() && value.is_null() {
-                                    unset_path(&mut after, path).map_err(tag)?;
-                                } else {
-                                    set_path(&mut after, path, Value::Array(km.merged))
-                                        .map_err(tag)?;
-                                }
-                                key_merge_conflicts = Some((path.clone(), km.conflicts));
-                            }
-                            SceneOp::Set { .. } | SceneOp::Move { .. } | SceneOp::Scale { .. } => {
-                                transform_in_scene(&mut after, other).map_err(tag)?;
-                            }
-                            SceneOp::Add { collection, item } => {
-                                let _ = add_item(&mut after, collection, item.clone())
-                                    .map_err(|e| {
-                                        let name = item["name"].as_str().unwrap_or_default();
-                                        tag(present.explain_duplicate(e, name, Some(item)))
-                                    })?;
-                            }
-                            SceneOp::Rm { name } => {
-                                remove_item(&mut after, name).map_err(tag)?;
-                            }
-                            SceneOp::Copy {
-                                source,
-                                new_name,
-                                overrides,
-                            } => {
-                                copy_in_scene(&mut after, source, new_name, overrides).map_err(
-                                    |e| tag(present.explain_duplicate(e, new_name, None)),
-                                )?;
-                            }
-                            SceneOp::Swap { a, b } => {
-                                swap_in_scene(&mut after, a, b).map_err(tag)?;
-                            }
-                            SceneOp::Rename {
-                                old_name,
-                                new_name,
-                                confirm_shaders,
-                            } => {
-                                if old_name != new_name && !confirm_shaders {
-                                    let shader_files =
-                                        scan_shader_references(&self.path, &after, old_name)
-                                            .map_err(tag)?;
-                                    if !shader_files.is_empty() {
-                                        let files_json: Vec<Value> = shader_files
-                                            .iter()
-                                            .map(|r| {
-                                                serde_json::to_value(r).unwrap_or(Value::Null)
-                                            })
-                                            .collect();
-                                        let ident = shader_files[0].identifier.clone();
-                                        return Err(tag(StoreError::shader_uses_name(
-                                            old_name,
-                                            new_name,
-                                            &ident,
-                                            &files_json,
-                                        )));
-                                    }
-                                }
-                                let _ = rename_in_scene(&mut after, old_name, new_name).map_err(
-                                    |e| tag(present.explain_duplicate(e, new_name, None)),
-                                )?;
-                                rename_pair = Some((old_name.as_str(), new_name.as_str()));
-                            }
-                            SceneOp::Lock { .. } | SceneOp::Unlock { .. } | SceneOp::Hold { .. } => {
-                                unreachable!()
-                            }
-                        }
-
-                        let step_changed = diff_scenes(&step_before, &after);
-                        if !step_changed.is_empty() {
-                            check_locks(
-                                &staged_locks,
-                                &step_before,
-                                &after,
-                                &step_changed,
-                                &[],
-                                rename_pair,
-                                false,
-                                &self.by,
-                            )
-                            .map_err(tag)?;
-                        }
-                        // A rename takes the present state along, so it meets no field.
-                        if let Some(base) = &present.base
-                            && rename_pair.is_none()
-                        {
-                            if let Some((keys_path, km_conflicts)) = key_merge_conflicts {
-                                key_merged_paths.insert(keys_path.clone());
-                                let base_path = origins.path(&keys_path);
-                                let (their_name, their_rev) = base.latest_writer_for(&base_path);
-                                for kc in km_conflicts {
-                                    let field = kc.field_path(&keys_path);
-                                    if self.later_wins {
-                                        if their_name != self.by {
-                                            superseded.retain(|s| s.field != field);
-                                            superseded.push(Superseded {
-                                                field,
-                                                previous_by: their_name.clone(),
-                                                previous_rev: their_rev,
-                                                previous_value: kc.their_value.unwrap_or(Value::Null),
-                                                new_value: kc.our_value.unwrap_or(Value::Null),
-                                            });
-                                        }
-                                    } else {
-                                        conflict_line = conflict_line.or(line_opt);
-                                        conflicts.retain(|c| c.field != field);
-                                        conflicts.push(FieldConflict {
-                                            field,
-                                            base_value: kc.base_value.unwrap_or(Value::Null),
-                                            their_value: kc.their_value.unwrap_or(Value::Null),
-                                            their_name: their_name.clone(),
-                                            their_rev,
-                                            your_value: kc.our_value.unwrap_or(Value::Null),
-                                        });
-                                    }
-                                }
-                            } else if self.later_wins {
-                                for sup in base.superseded_against(&step_changed, &origins, &self.by)
-                                {
-                                    superseded.retain(|s| s.field != sup.field);
-                                    superseded.push(sup);
-                                }
-                            } else {
-                                for new in base.conflicts(&step_changed, &origins) {
-                                    conflict_line = conflict_line.or(line_opt);
-                                    conflicts.retain(|c| c.field != new.field);
-                                    conflicts.push(new);
-                                }
-                            }
-                        }
-                        if let Some((old_n, new_n)) = rename_pair
-                            && old_n != new_n
-                        {
-                            origins.rename(old_n, new_n);
-                            renamed.push(Renamed {
-                                from: old_n.to_string(),
-                                to: new_n.to_string(),
-                            });
-                            let _ = rename_locks(&mut staged_locks, old_n, new_n);
-                            for (variant, dirty) in &mut staged_variants {
-                                if rename_in_variant(variant, old_n, new_n) {
-                                    *dirty = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !conflicts.is_empty() {
-                let error = StoreError::conflict(&conflicts);
-                return Err(match conflict_line {
-                    Some(line) => error.at_line(line),
-                    None => error,
-                });
-            }
-
-            let scene_changed = diff_scenes(before, &after);
-            let lock_changed = diff_locks(&initial_locks, &staged_locks);
-            let any_variant_dirty = staged_variants.iter().any(|(_, d)| *d);
-
-            if scene_changed.is_empty()
-                && lock_changed.is_empty()
-                && !any_variant_dirty
-                && kept_removed.is_empty()
-            {
-                return Ok(MutationResult {
-                    dry_run: options.dry_run,
-                    noop: true,
-                    rev: current_rev,
-                    previous_rev: current_rev,
-                    changed: Vec::new(),
-                    moved: Vec::new(),
-                    check: CheckSummary::ok(),
-                    broken_kept: None,
-                    superseded: Vec::new(),
-                    kept_removed: Vec::new(),
-                });
-            }
-
-            if !scene_changed.is_empty() {
-                self.collect_history_superseded(
-                    &scene_changed,
-                    &key_merged_paths,
-                    &mut superseded,
-                )?;
-            }
-
-            let outcome = if !scene_changed.is_empty() {
-                let out = hook.inspect(before, &after, &scene_changed);
-                if out.check.failed > 0 {
-                    return Err(check_failed_error(&out.check));
-                }
-                check_locks(
-                    &staged_locks,
-                    before,
-                    &after,
-                    &[],
-                    &out.moved,
-                    None,
-                    false,
-                    &self.by,
-                )?;
-                out
-            } else {
-                HookOutcome::default()
+    /// Translate a batch against the scene formed by its previous lines and apply it once.
+    /// The translator can defer checking a line until it needs the scene or until the batch ends.
+    pub fn apply_translated<T, E>(
+        &self,
+        op_name: &str,
+        options: &MutateOptions,
+        hook: &dyn SceneHook,
+        translate: impl FnOnce(&mut SceneBatch<'_>) -> Result<T, E>,
+    ) -> Result<Result<(MutationResult, T), E>, StoreError> {
+        self.with_lock(options.dry_run, || {
+            let preview = MutateOptions { dry_run: true, expect_rev: None };
+            let mut batch = SceneBatch::new(self, self.begin(&preview)?)?;
+            let translated = match translate(&mut batch) {
+                Ok(translated) => translated,
+                Err(error) => return Ok(Err(error)),
             };
-
-            let mut all_changed = scene_changed.clone();
-            all_changed.extend(lock_changed.clone());
-
-            if options.dry_run {
-                return Ok(MutationResult {
-                    dry_run: true,
-                    noop: false,
-                    rev: current_rev,
-                    previous_rev: current_rev,
-                    changed: all_changed,
-                    moved: outcome.moved,
-                    check: outcome.check,
-                    broken_kept: None,
-                    superseded,
-                    kept_removed,
-                });
+            // Apply and preview see the same outside revision. Only a real write records it.
+            if let Some(error) = batch.syntax_error.take() {
+                return Err(error);
             }
-
-            let new_locks = (staged_locks != initial_locks).then_some(staged_locks);
-            let next_rev = if !scene_changed.is_empty() || !kept_removed.is_empty() {
-                let summary = if scene_changed.is_empty() && !kept_removed.is_empty() {
-                    let names: Vec<&str> = kept_removed.iter().map(|k| k.name.as_str()).collect();
-                    format!("kept edits for removed {}", names.join(", "))
-                } else {
-                    String::new()
-                };
-                self.commit(
-                    &present,
-                    &after,
-                    Draft {
-                        op: op_name,
-                        summary,
-                        changed: &scene_changed,
-                        renamed,
-                        superseded: superseded.clone(),
-                        kept_removed: kept_removed.clone(),
-                        locks: new_locks,
-                        variants: staged_variants
-                            .into_iter()
-                            .filter_map(|(variant, dirty)| dirty.then_some(variant))
-                            .collect(),
-                        ..Draft::default()
-                    },
-                    observer,
-                )?
-            } else {
-                // Only locks: a variant follows a rename, and a rename changes the scene.
-                if let Some(locks) = new_locks {
-                    self.write_locks_unlocked(&locks)?;
-                }
-                current_rev
-            };
-
-            Ok(MutationResult {
-                dry_run: false,
-                noop: false,
-                rev: next_rev,
-                previous_rev: current_rev,
-                changed: all_changed,
-                moved: outcome.moved,
-                check: outcome.check,
-                broken_kept: None,
-                superseded,
-                kept_removed,
-            })
-        };
-
-        self.with_lock(options.dry_run, work)
+            let present = self.begin(options)?;
+            if present.digest != batch.present.digest || present.rev != batch.present.rev {
+                return Err(StoreError::rev_conflict(batch.present.rev, present.rev));
+            }
+            batch.present = present;
+            if let Some(error) = batch.operation_error.take() {
+                return Err(error);
+            }
+            batch.finish(op_name, options, hook, None).map(|result| Ok((result, translated)))
+        })
     }
 
     /// Restore the exact content of `target_rev` (or `current_rev - 1` when `None`)
@@ -3126,6 +3257,9 @@ fn retarget_op(op: &SceneOp, from: &str, to: &str) -> SceneOp {
         SceneOp::Set { path, value } => SceneOp::Set {
             path: rewrite_path_root(path, from, to),
             value: value.clone(),
+        },
+        SceneOp::Unset { path } => SceneOp::Unset {
+            path: rewrite_path_root(path, from, to),
         },
         SceneOp::Move { name, by } if name == from => SceneOp::Move {
             name: to.to_string(),

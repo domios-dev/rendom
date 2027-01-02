@@ -185,6 +185,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/changing.png"),
     },
     Topic {
+        name: "script",
+        section: "scenes",
+        summary: "Edit a scene with Luau in one revision",
+        markdown: include_str!("../../../docs/guide/script.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/script.png"),
+    },
+    Topic {
         name: "together",
         section: "scenes",
         summary: "Several at once in one scene: names, conflicts, holds, log, undo",
@@ -306,6 +313,13 @@ pub const TOPICS: &[Topic] = &[
         picture: include_bytes!("../../../docs/guide/pictures/letters.png"),
     },
     // motion
+    Topic {
+        name: "acts",
+        section: "motion",
+        summary: "Send a thing somewhere and use its arrival in the rest of the film",
+        markdown: include_str!("../../../docs/guide/acts.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/acts.png"),
+    },
     Topic {
         name: "motions",
         section: "motion",
@@ -469,6 +483,13 @@ pub const TOPICS: &[Topic] = &[
         summary: "Checked stills, view modes, pass timings, watch, serve, film check",
         markdown: include_str!("../../../docs/guide/looking.md"),
         picture: include_bytes!("../../../docs/guide/pictures/looking.png"),
+    },
+    Topic {
+        name: "sound",
+        section: "watching",
+        summary: "Play a soundtrack with the film and monitor its level",
+        markdown: include_str!("../../../docs/guide/sound.md"),
+        picture: include_bytes!("../../../docs/guide/pictures/sound.png"),
     },
     Topic {
         name: "play",

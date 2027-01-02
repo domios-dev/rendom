@@ -8,6 +8,8 @@ Dependencies point strictly downwards. `rendom-core/tests/borders.rs` verifies e
 
 ```text dependencies
 rendom-core:
+rendom-sound:
+rendom-speaker: rendom-core
 rendom-image:
 rendom-files:
 rendom-jobs: rendom-files
@@ -25,11 +27,13 @@ rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-kit rendom-motion
 rendom-layout: rendom-core rendom-scene
+rendom-script: rendom-core rendom-layout rendom-store
 rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
 rendom-solid: rendom-core rendom-mesh rendom-scene
+rendom-act: rendom-cache rendom-core rendom-motion rendom-scene rendom-solid
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
@@ -38,7 +42,7 @@ rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
 rendom-paint: rendom-core rendom-files rendom-image rendom-mesh rendom-output rendom-scene rendom-shading
-rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendom-paint rendom-scene rendom-motion rendom-cache rendom-sim rendom-solid rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
+rendom-cli: rendom-core rendom-script rendom-act rendom-sound rendom-speaker rendom-files rendom-form rendom-model rendom-brush rendom-paint rendom-scene rendom-motion rendom-cache rendom-sim rendom-solid rendom-layout rendom-parts rendom-kit rendom-letters rendom-mesh rendom-clock rendom-store rendom-sheet rendom-render rendom-gpu rendom-shader rendom-shading rendom-look rendom-graph rendom-image rendom-output rendom-check rendom-jobs
 ```
 
 | Crate | Owns | Does not own | Error prefixes |
@@ -61,6 +65,7 @@ rendom-cli: rendom-core rendom-files rendom-form rendom-model rendom-brush rendo
 | `letters` | fonts/text -> distance layer, paths, points, framing & contrast checks | tracing | `letters.` |
 | `mesh` | glTF/glb loading into engine axes, alpha-cut classification, digest | tracing, look assignment | `mesh.` |
 | `solid` | rigid scene surfaces under a point, along a segment and in the path of a capsule | simulation, drawing | `solid.` |
+| `act` | ordered acts, step-by-step motion and immutable performance rows | drawing, script execution | `act.` `perform.` |
 | `model` | Static model simplification, UV charts, texture baking and projection | distance fields, scene rendering | `model.` |
 | `brush` | CPU brushes, stamps, watercolour washes, layers, semantic model painting, `tile/1` | GPU rendering, shot camera projection | `brush.` |
 | `paint` | paint over a shot: capture, edge alignment, taking light out, projection onto surfaces | brushes, tracing | `paint.` |
@@ -321,7 +326,7 @@ first-frame: crates/rendom-render/** crates/rendom-cli/Cargo.toml crates/rendom-
 motion: crates/rendom-motion/** tests/fixtures/motion/**
 geometry: crates/rendom-geometry/** crates/rendom-mesh/**
 look: crates/rendom-look/**
-film: crates/rendom-scene/** tests/fixtures/tower/**
+film: crates/rendom-scene/** crates/rendom-act/** tests/fixtures/tower/**
 operations: crates/rendom-cli/src/commands/** crates/rendom-cli/tests/commands/** crates/rendom-cli/tests/commands.rs
 layout: crates/rendom-layout/**
 clock-and-revisions: crates/rendom-clock/** crates/rendom-store/**

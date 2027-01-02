@@ -9,11 +9,10 @@ use crate::commands::words::{Words, file, of_store, quoted, tidy};
 use crate::commands::{read_scene_revision, read_text, usage_error};
 use rendom_core::{Digest, Error, Failure};
 use rendom_store::{
-    CreateOptions, FnHook, HookOutcome, MutateOptions, MutationResult, NoopHook, RenameOptions,
-    SceneHook, SceneOp, SceneStore, StoreError, parse_batch_text, validate_scene_names,
+    CreateOptions, MutateOptions, MutationResult, NoopHook, RenameOptions,
+    SceneBatch, SceneHook, SceneOp, SceneStore, StoreError, parse_batch_line, validate_scene_names,
 };
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -597,6 +596,7 @@ fn may_go(scene: &Value, name: &str) -> Result<(), Error> {
 fn targets(op: &SceneOp) -> Vec<&str> {
     match op {
         SceneOp::Set { path: name, .. }
+        | SceneOp::Unset { path: name }
         | SceneOp::Rm { name }
         | SceneOp::Copy { source: name, .. }
         | SceneOp::Move { name, .. }
@@ -1278,30 +1278,22 @@ pub fn apply(words: &Words) -> Answer {
         return told_already("scene apply", words, rev, true);
     }
     for attempt in 1.. {
-        let (rev, scene) = store.load().map_err(of_store)?;
-        let (lines, of_present, more) =
-            translate(&text, &path, &store, &scene).map_err(note_nothing_applied)?;
-        let ops: Vec<SceneOp> = parse_batch_text(&lines)
-            .map_err(|e| note_nothing_applied(of_store(e)))?
-            .into_iter()
-            .map(|line| line.op)
-            .collect();
-        let own = MutateOptions {
-            expect_rev: options.expect_rev.or(of_present.then_some(rev)),
-            ..options.clone()
-        };
         let check = Check::new(&path, &strikes);
-        match store.apply_observed(&ops, &op, &own, &check, None) {
-            Ok(result) => {
-                let mut more = more;
+        let done = store.apply_translated(&op, &options, &check, |batch| {
+            let before = words.has("--sheet").then(|| batch.before().clone());
+            let more = translate(&text, &path, batch)?;
+            Ok::<_, Error>((before, more))
+        });
+        match done {
+            Ok(Ok((result, (before, mut more)))) => {
                 let found = check.found.into_inner();
-                if words.has("--sheet") {
-                    let after_val = found.after.clone().unwrap_or_else(|| scene.clone());
+                if let Some(before) = before {
+                    let after_val = found.after.as_ref().unwrap_or(&before);
                     let sheet_info = render_apply_sheet(
                         words,
                         &path,
-                        &scene,
-                        &after_val,
+                        &before,
+                        after_val,
                         result.previous_rev,
                         result.rev,
                         result.dry_run,
@@ -1318,15 +1310,13 @@ pub fn apply(words: &Words) -> Answer {
                 }
                 return Ok(answer);
             }
+            Ok(Err(error)) => return Err(note_nothing_applied(error)),
             Err(error) => {
                 let quicker = error.code == "scene.rev_conflict" && options.expect_rev.is_none();
                 if quicker && attempt < TRIES {
                     let_others_pass(attempt);
                     continue;
                 }
-                // The same again line by line, only to learn the line.
-                let dry = MutateOptions { dry_run: true, ..own };
-                let error = store.apply_text(&lines, &dry, &NoopHook).err().unwrap_or(error);
                 return Err(note_nothing_applied(refused(
                     error,
                     &store,
@@ -1448,18 +1438,6 @@ fn commit_command_for_apply(words: &Words) -> String {
     parts.join(" ")
 }
 
-/// The scene as it is after these lines, without writing it.
-fn after(lines: &str, store: &SceneStore, scene: &Value) -> Result<Value, Error> {
-    let seen = RefCell::new(scene.clone());
-    let look = FnHook::new(|_: &Value, after: &Value, _: &[rendom_store::FieldChange]| {
-        seen.replace(after.clone());
-        HookOutcome::default()
-    });
-    let dry = MutateOptions { dry_run: true, expect_rev: None };
-    store.apply_text(lines, &dry, &look).map_err(of_store)?;
-    Ok(seen.into_inner())
-}
-
 /// The words of a line as a shell would give them: a value with spaces stands in quotes, `size_reason="falling snow"`.
 /// JSON in brackets keeps its own quotes and spaces. A word that begins with `#` ends the line.
 fn words_of_line(line: &str) -> Vec<String> {
@@ -1509,77 +1487,84 @@ fn words_of_line(line: &str) -> Vec<String> {
     words
 }
 
-type Translated = (String, bool, Map<String, Value>);
+fn batch_line(raw: &str) -> &str {
+    let line = raw.trim();
+    let line = line.strip_prefix("rendom ").unwrap_or(line).trim_start();
+    line.strip_prefix("scene ").unwrap_or(line).trim_start()
+}
+
+fn batch_add(rest: &str) -> Result<Option<Vec<SceneOp>>, Error> {
+    let inner = rest.trim().trim_matches('\'');
+    if inner.starts_with(['{', '['])
+        || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default())
+    {
+        Ok(to_add(inner).ok().filter(|ops| ops.len() == 1))
+    } else {
+        to_add_in_words(&words_of_line(rest)).map(Some)
+    }
+}
 
 fn translate(
     text: &str,
     path: &Path,
-    store: &SceneStore,
-    scene: &Value,
-) -> Result<Translated, Error> {
-    let mut lines = String::new();
-    let mut of_present = false;
+    batch: &mut SceneBatch<'_>,
+) -> Result<Map<String, Value>, Error> {
     let mut more = Map::new();
-    for (i, raw) in text.lines().enumerate() {
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
         let on_line = |mut error: Error| {
-            error.message = format!("line {}: {}", i + 1, error.message);
+            error.message = format!("line {number}: {}", error.message);
             error
         };
-        let line = raw.trim();
-        let line = line.strip_prefix("rendom ").unwrap_or(line).trim_start();
-        let line = line.strip_prefix("scene ").unwrap_or(line).trim_start();
+        let line = batch_line(raw);
         let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let split_words = || words_of_line(rest);
-        let present = || after(&lines, store, scene);
         let made = match verb {
             "repeat" => {
                 let words = Words::read(super::command("repeat"), &split_words());
                 let op = words.and_then(|words| repeat_of(&words)).map_err(on_line)?;
-                Some(refine(&present()?, vec![op]).map_err(on_line)?)
+                let scene = batch.scene().map_err(of_store)?;
+                Some(refine(scene, vec![op]).map_err(on_line)?)
             }
             "split" => {
                 let words = Words::read(super::command("split"), &split_words()).map_err(on_line)?;
                 let [name] = words.exactly("one name").map_err(on_line)?;
-                Some(split_of(path, &present()?, name, words.has("--all")).map_err(on_line)?)
+                let scene = batch.scene().map_err(of_store)?;
+                Some(split_of(path, scene, name, words.has("--all")).map_err(on_line)?)
             }
             "scale" => {
                 let words = Words::read(super::command("scale"), &split_words());
                 Some(Made::plain(vec![words.and_then(|words| scale_of(&words)).map_err(on_line)?]))
             }
-            "add" => {
-                // Without a list the thing itself says where it belongs.
-                let inner = rest.trim().trim_matches('\'');
-                match inner.starts_with(['{', '[']) || ["objects", "groups", "shots"].contains(&inner.split(' ').next().unwrap_or_default()) {
-                    true => to_add(inner).ok().filter(|ops| ops.len() == 1).map(Made::plain),
-                    false => {
-                        Some(Made::plain(to_add_in_words(&split_words()).map_err(on_line)?))
+            "add" => batch_add(rest).map_err(on_line)?.map(Made::plain),
+            _ => {
+                let parsed = parse_batch_line(line, number);
+                match parsed {
+                    Ok(ops) => {
+                        let scene = batch.scene().map_err(of_store)?;
+                        if ops.iter().all(|op| is_simple(scene, op)) {
+                            batch.push(number, Ok(ops));
+                            continue;
+                        }
+                        Some(refine(scene, ops).map_err(on_line)?)
+                    }
+                    Err(error) => {
+                        batch.push(number, Err(error));
+                        continue;
                     }
                 }
             }
-            _ => match parse_batch_text(line) {
-                Ok(parsed) => {
-                    let ops: Vec<SceneOp> = parsed.into_iter().map(|one| one.op).collect();
-                    let now = present()?;
-                    match ops.iter().all(|op| is_simple(&now, op)) {
-                        true => None,
-                        false => Some(refine(&now, ops).map_err(on_line)?),
-                    }
-                }
-                // The store says it again, with the line.
-                Err(_) => None,
-            },
         };
-        match made {
-            None => lines += line,
+        let parsed = match made {
             Some(made) => {
-                of_present |= made.of_present;
                 more.extend(made.more);
-                lines += &as_line(&made.ops);
+                parse_batch_line(&as_line(&made.ops), number)
             }
-        }
-        lines.push('\n');
+            None => parse_batch_line(line, number),
+        };
+        batch.push(number, parsed);
     }
-    Ok((lines, of_present, more))
+    Ok(more)
 }
 
 /// Operations of one kind as one line for the store.

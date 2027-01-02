@@ -30,6 +30,7 @@ mod costs;
 mod graph;
 mod kernels;
 mod runner;
+pub mod start_trace;
 
 pub use graph::{
     AccelId, BufferId, DrawBuilder, Graph, Id, ImageId, PassBuilder, Readback, RenderPassBuilder,

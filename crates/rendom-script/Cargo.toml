@@ -1,0 +1,17 @@
+[package]
+name = "rendom-script"
+description = "Luau execution for scene edits and film performance."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libm = "=0.2.16"
+mlua = { version = "=0.11.6", default-features = false, features = ["luau"] }
+rendom-core = { path = "../rendom-core" }
+rendom-layout = { path = "../rendom-layout" }
+rendom-store = { path = "../rendom-store" }
+serde_json = "1"

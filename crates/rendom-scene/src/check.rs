@@ -525,7 +525,22 @@ pub(crate) fn check_located(
         }
     }
     let static_writers = (!scene.acts.is_empty()).then(|| {
-        crate::writers::existing_writers(scene, None).expect("no timed writers asked")
+        let mut spans = crate::writers::existing_writers(scene, None).expect("no timed writers asked");
+        if let Some((file, lines)) = located {
+            for span in &mut spans {
+                let path = if scene.tracks.contains_key(&span.writer) {
+                    format!("/tracks/{}", span.writer)
+                } else {
+                    let index = scene.objects.iter().position(|object| object.name == span.who)
+                        .expect("writer has a subject");
+                    format!("/objects/{index}/keys")
+                };
+                span.place = Some(rendom_core::Place {
+                    file: file.into(), line: lines.get(&path).copied().unwrap_or(1),
+                });
+            }
+        }
+        spans
     });
     for (index, act) in scene.acts.iter().enumerate() {
         let path = format!("/acts/{index}");

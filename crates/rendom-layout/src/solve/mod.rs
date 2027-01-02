@@ -20,7 +20,8 @@ use crate::spec::{
     CameraSpec, LayoutGroup, LayoutObject, LayoutScene, ParsedCamera, ShotCamera, SizeValue,
 };
 use crate::surface::{
-    SurfaceSampler, entity_has_surface, entity_surface_height_at, resolve_entity_surface_z,
+    PlacementTop, SurfaceSampler, entity_has_surface, entity_surface_height_at, placement_tops,
+    resolve_entity_surface_z,
 };
 use rendom_core::math::{rotate, rotate_back};
 use rendom_core::{Column, Error, Failure, Name, Strikes, When};
@@ -208,6 +209,26 @@ pub fn solve_with_surfaces(
     strikes: &Strikes,
     surfaces: Option<&dyn SurfaceSampler>,
 ) -> Result<SolvedLayout, Error> {
+    solve_layout(layout, strikes, surfaces, None)
+}
+
+/// Solve with the box and sampled surface elevations used by placement.
+pub fn solve_with_placement_tops(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+) -> Result<(SolvedLayout, BTreeMap<Name, PlacementTop>), Error> {
+    let mut tops = BTreeMap::new();
+    let solved = solve_layout(layout, strikes, surfaces, Some(&mut tops))?;
+    Ok((solved, tops))
+}
+
+fn solve_layout(
+    layout: &LayoutScene,
+    strikes: &Strikes,
+    surfaces: Option<&dyn SurfaceSampler>,
+    tops: Option<&mut BTreeMap<Name, PlacementTop>>,
+) -> Result<SolvedLayout, Error> {
     let mut errors: Vec<Error> = Vec::new();
     if layout.schema != SCHEMA {
         errors.push(Error::new(
@@ -315,6 +336,8 @@ pub fn solve_with_surfaces(
 
     // Phase 2: Solve shot cameras.
     let aspect = layout.aspect();
+    let waiting: Vec<_> = layout.acts.iter().flat_map(|act| rendom_scene::act_strikes(&act.name))
+        .filter_map(|name| strikes.get(&name).err()).collect();
     let (solved_shots, camera_reports, wanted_subjects) = solve_all_shots(
         &layout.shots,
         &all_names,
@@ -325,6 +348,7 @@ pub fn solve_with_surfaces(
         &sizes,
         &screen_placed,
         strikes,
+        &waiting,
         aspect,
     )?;
 
@@ -344,7 +368,19 @@ pub fn solve_with_surfaces(
             surfaces,
             &mut stack,
             &mut centres,
-        )?;
+        ).map_err(|error| {
+            if waiting.contains(&error) {
+                Error::new(Failure::Refused, "perform.screen_time",
+                    format!("{oname} needs a camera or a time before its act is performed: {}", error.message),
+                    "place the object in world space or give its screen placement a clock time and camera without act strikes")
+            } else {
+                error
+            }
+        })?;
+    }
+
+    if let Some(tops) = tops {
+        *tops = placement_tops(&obj_map, &group_members, &sizes, &centres, surfaces);
     }
 
     // Assemble plain `rendom_scene::Scene`, synthesizing default looks where needed.
@@ -520,8 +556,14 @@ fn solve_all_shots(
     sizes: &BTreeMap<Name, [f64; 3]>,
     screen_placed: &BTreeSet<Name>,
     strikes: &Strikes,
+    waiting: &[Error],
     aspect: f64,
 ) -> Result<(Vec<Shot>, BTreeMap<Name, Vec<CameraSolveReport>>, Vec<Name>), Error> {
+    let check_time = |at: &When| match at.resolve(strikes) {
+        Ok(_) => Ok(()),
+        Err(error) if waiting.contains(&error) => Ok(()),
+        Err(error) => Err(error),
+    };
     let mut solved_shots = Vec::with_capacity(shots.len());
     let mut camera_reports = BTreeMap::new();
     let mut wanted_subjects = Vec::new();
@@ -551,7 +593,7 @@ fn solve_all_shots(
 
         let timed = matches!(shot.camera, ShotCamera::Keys(_));
         for (i, (at, ease, corner, spec)) in raw_keys.into_iter().enumerate() {
-            let _ = at.resolve(strikes)?;
+            check_time(&at)?;
             match spec.parse()? {
                 ParsedCamera::Plain(cam) => {
                     reports.push(CameraSolveReport {
@@ -625,8 +667,8 @@ fn solve_all_shots(
             }
         }
 
-        let _ = shot.from.resolve(strikes)?;
-        let _ = shot.to.resolve(strikes)?;
+        check_time(&shot.from)?;
+        check_time(&shot.to)?;
 
         camera_reports.insert(shot.name.clone(), reports);
         solved_shots.push(Shot {

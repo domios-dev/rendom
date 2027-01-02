@@ -26,9 +26,9 @@ fn bare_air_box(table: &Table, graph: &Graph) -> bool {
     graph.nodes.is_empty() && table.column("air_place").is_some()
 }
 
-fn fog_library(scene: &Scene, source: ShaderSource) -> ShaderSource {
+fn fog_library(film: Film, source: ShaderSource) -> ShaderSource {
     let source = rendom_look::with_library(source);
-    if rendom_look::uses_fog_grid(scene) {
+    if rendom_look::uses_fog_grid(film.scene, Some(film)) {
         source.define("FOG_WIND", 1)
     } else {
         source
@@ -456,7 +456,7 @@ impl FastPoints {
         let Some(clouds) = Clouds::new(shaders, film)? else {
             return Ok(None);
         };
-        let dust = RasterDust::new(|source| fog_library(film.scene, source), |source| shaders.kernel(source))?;
+        let dust = RasterDust::new(|source| fog_library(film, source), |source| shaders.kernel(source))?;
         Ok(Some(Self { dust, clouds }))
     }
 
@@ -545,7 +545,7 @@ impl Points {
                 middle: clouds.middle,
             });
         Ok(Some(Self {
-            dust: Dust::new(|source| fog_library(scene, source), |source| shaders.kernel(source))?,
+            dust: Dust::new(|source| fog_library(film, source), |source| shaders.kernel(source))?,
             clouds,
             water,
         }))

@@ -1,4 +1,10 @@
 {
+  "acts": {
+    "bytes": 17396,
+    "example_sha256": "772126b6973888fca3911b9386b99ad80dd523db1efbb90e30901aa333f9fcbd",
+    "height": 135,
+    "width": 480
+  },
   "air": {
     "bytes": 50959,
     "example_sha256": "c1ca9c219d4ed22d7b7fd035afc25faada2391a9661ed8d28a7e3fdf735f7a08",
@@ -251,6 +257,9 @@
     "height": 295,
     "width": 166
   },
+  "script": {
+    "example_sha256": "05a1d5de989d98e9bd80d6a2b6e3688f61c40f886a212575077887849416d332"
+  },
   "screens": {
     "bytes": 51077,
     "example_sha256": "3fa0fc9627affd143933ed17d186ab81d84e0f4841a4329bde5a851820b6fb3c",
@@ -296,6 +305,12 @@
   "sky": {
     "bytes": 50610,
     "example_sha256": "41d6572c05e203dfae42b851a3e0a8025f42220feaac79330033d273d6cf6fe9",
+    "height": 347,
+    "width": 195
+  },
+  "sound": {
+    "bytes": 44380,
+    "example_sha256": "75c6e677306741a6f318d2d7d34d5a7e874fd35b7943a131e197d7b497c44cec",
     "height": 347,
     "width": 195
   },

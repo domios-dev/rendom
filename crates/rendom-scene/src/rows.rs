@@ -184,7 +184,10 @@ impl Performed {
         if tick < self.events_since {
             return Err(outside(tick));
         }
-        if tick > self.known {
+        if tick > self.known
+            && !(Some(tick) == self.end && self.events.i32s("tick").and_then(|ticks| ticks.last())
+                .is_some_and(|last| i64::from(*last) == tick.0))
+        {
             self.at(tick)?;
         }
         if self.events.columns.is_empty() {
@@ -203,6 +206,40 @@ impl Performed {
             .map(|columns| limb(table, rows, columns))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Pose { base, goals })
+    }
+
+    pub(crate) fn pose_at_tick(&self, object: &Object, rows: Rows, tick: Tick) -> Result<Pose, Error> {
+        let mut pose = self.pose(object, rows)?;
+        let Some(steps) = self.steps.get(&object.name) else { return Ok(pose) };
+        let row_time = |index: usize| (self.first + Tick(index as i64 * ROW_STEP.0)).min(self.known);
+        let mut first = row_time(rows.a);
+        let mut last = row_time(rows.b);
+        let left = steps.range(first..=tick).next_back();
+        let right = steps.range((std::ops::Bound::Excluded(tick), std::ops::Bound::Included(last))).next();
+        if left.is_none() && right.is_none() {
+            return Ok(pose);
+        }
+        let table = &self.bodies[&object.name];
+        let from = if let Some((&at, step)) = left {
+            first = at;
+            Some(step.after)
+        } else {
+            body_base(table, Rows { a: rows.a, b: rows.a, mix: 0.0 })?
+        };
+        let to = if let Some((&at, step)) = right {
+            last = at;
+            Some(step.before)
+        } else {
+            body_base(table, Rows { a: rows.b, b: rows.b, mix: 0.0 })?
+        };
+        pose.base = from.map(|from| {
+            let Some(to) = to else { return from };
+            if last <= first || tick == first { return from; }
+            let mix = (tick - first).0 as f32 / (last - first).0 as f32;
+            Base { place: vector(from.place, to.place, mix), turn: turns(from.turn, to.turn, mix),
+                scale: vector(from.scale, to.scale, mix), clips: from.clips }
+        });
+        Ok(pose)
     }
 
     pub(crate) fn add_channels(
@@ -232,6 +269,24 @@ impl Performed {
 }
 
 impl Film<'_> {
+    /// Includes authored tracks and the channels delivered by a finished performance.
+    pub fn has_track_matching(&self, matches: impl Fn(&Name) -> bool) -> bool {
+        self.scene.tracks.keys().any(&matches)
+            || self.rows.is_some_and(|rows| rows.shots.values().any(|shot| shot.channels.keys().any(&matches)))
+    }
+
+    /// The authored limbs whose fallback can change during a cut history.
+    pub fn led_limbs(&self) -> impl Iterator<Item = (&Name, Name, &rendom_core::When)> {
+        self.scene.acts.iter().flat_map(|act| {
+            self.scene.object(act.who.as_str()).into_iter()
+                .flat_map(|object| act.deed.layers(object))
+                .filter_map(|layer| match layer {
+                    crate::Layer::Limb(limb) => Some((&act.who, limb, &act.from)),
+                    crate::Layer::Base => None,
+                })
+        })
+    }
+
     /// Whether this object's base can be changed by authored keys or performance rows.
     pub fn can_lead(&self, object: &Object) -> bool {
         self.scene.can_lead(object)
@@ -269,12 +324,15 @@ impl Film<'_> {
 impl Scene {
     /// Whether the scene assigns a base writer to this object.
     pub fn can_lead(&self, object: &Object) -> bool {
-        !object.keys.is_empty()
-            || (crate::writers::admits_rows(object)
-                && (!self.scripts.is_empty()
-                    || self.acts.iter().any(|act| {
-                        act.who == object.name && !matches!(act.deed, crate::Deed::LookAt { .. })
-                    })))
+        !object.keys.is_empty() || self.can_perform_base(object)
+    }
+
+    /// Whether a performance can take over the authored base of this object.
+    pub fn can_perform_base(&self, object: &Object) -> bool {
+        crate::writers::admits_rows(object)
+            && (!self.scripts.is_empty() || self.acts.iter().any(|act| {
+                act.who == object.name && !matches!(act.deed, crate::Deed::LookAt { .. })
+            }))
     }
 }
 
@@ -311,6 +369,18 @@ fn vector(a: Vec3, b: Vec3, mix: f32) -> Vec3 {
 
 fn turns(a: Turn, b: Turn, mix: f32) -> Turn {
     if mix == 0.0 { a } else { slerp(a, b, mix) }
+}
+
+impl serde::Serialize for BodyColumns {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.columns.iter().map(|(name, column)| (name, column)))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BodyColumns {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <Table as serde::Deserialize>::deserialize(deserializer).map(Self::new)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

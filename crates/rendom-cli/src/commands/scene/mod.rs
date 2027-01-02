@@ -1,5 +1,7 @@
 //! `rendom scene ...`: a scene is read and changed by commands, by one or by several at once.
 
+mod act;
+pub(super) use act::COMMANDS as ACT_COMMANDS;
 mod change;
 pub(crate) mod edges;
 pub(crate) mod faster;
@@ -17,6 +19,7 @@ mod retarget;
 mod together;
 
 pub use change::{TRIES, let_others_pass, checked, checked_or_idle, keys_and_values, logged, made_already, refused, told_already};
+pub(crate) use hook::Check;
 pub use read::short;
 
 use crate::commands::probe::{SCENE, TIME};

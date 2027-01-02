@@ -118,7 +118,8 @@ impl FrameInputs<'_> {
             .map(|object| (object, object.pieces().or_else(|| object.points())))
             .collect();
         let folder = self.pictures.film_folder.as_deref();
-        let parts = parts(self.scene, &tables, self.caches, &self.time.strikes, folder)?;
+        let film = Film { scene: self.scene, time: self.time, folder: folder.unwrap_or(Path::new(".")), rows };
+        let parts = parts(film, &tables, self.caches, folder)?;
         let common = Digest::of_parts([
             ("way", WAY),
             ("engine", self.engine.as_bytes()),
@@ -147,7 +148,6 @@ impl FrameInputs<'_> {
             groups: Vec::new(),
             ..self.scene.clone()
         };
-        let film = Film { scene: self.scene, time: self.time, folder: folder.unwrap_or(Path::new(".")), rows };
         let wakes = if rows.is_some() && self.quality.way == crate::Way::Fast
             && rendom_look::uses_volumetric_air(self.scene)
         {
@@ -243,7 +243,7 @@ impl FrameInputs<'_> {
             seen.push(u8::from(camera_rests(light, &time.strikes, state)));
             // They are found anew in each sample, because a track may turn them. Two cameras that give the same light
             // here need not do so there, for its height has a limit.
-            if *values != first.values {
+            if *values != first.values || (reads_poses && state.tick != first.tick) {
                 lights.extend(json(&aimed(self.scene, state)?));
             }
             Ok::<(), Error>(())
@@ -296,7 +296,7 @@ impl FrameInputs<'_> {
         }
         if let Some(wind) = wind
             && matches!(self.quality.way, crate::Way::Full | crate::Way::Fast)
-            && rendom_look::inherits_fog_wind(self.scene)
+            && rendom_look::inherits_fog_wind(self.scene, Some(film))
         {
             let sources: Vec<_> = rendom_motion::card_air::fog_sources(wind, open).collect();
             things.extend(Digest::of_parts([("fog wind sources", bytemuck::cast_slice(&sources))]).0);
@@ -362,12 +362,12 @@ type Tables<'a> = [(
 )];
 
 fn parts<'a>(
-    scene: &'a Scene,
+    resolved: Film<'a>,
     tables: &'a Tables<'a>,
     caches: &[Bake],
-    strikes: &Strikes,
     folder: Option<&Path>,
 ) -> Result<Parts<'a>, Error> {
+    let (scene, strikes) = (resolved.scene, &resolved.time.strikes);
     let (film, looks) = (&scene.film, &scene.looks);
     let FilmHooks {
         rules: _,
@@ -439,7 +439,7 @@ fn parts<'a>(
             .any(|node| operators.iter().any(|o| o.name == node.operator))
     };
     // Puff positions, swaying copies, and wind-mapped foliage meshes depend on the scene wind field.
-    let wind = scene.wind.as_ref().filter(|_| rendom_look::inherits_fog_wind(scene) || tables.iter().any(|(object, table)| {
+    let wind = scene.wind.as_ref().filter(|_| rendom_look::inherits_fog_wind(scene, Some(resolved)) || tables.iter().any(|(object, table)| {
         sways(scene, object, folder)
             || (matches!(&object.build, Build::Points { .. })
                 && table.as_ref().is_some_and(|(table, graph)| table.rows() > 0 && inherits_air(table, graph)))
@@ -822,7 +822,14 @@ mod performance_identity_tests {
         let mut raw: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
         raw["wind"] = json!({"sources":[{"kind":"wake","of":"still_box"}]});
-        raw["shots"].as_array_mut().unwrap().truncate(1);
+        if puffs {
+            raw["shots"][0]["to"] = json!(1.75);
+            raw["shots"][0]["camera"][1]["at"] = json!(1.75);
+            raw["shots"][1]["from"] = json!(1.75);
+            raw["shots"][1]["camera"][0]["at"] = json!(1.75);
+        } else {
+            raw["shots"].as_array_mut().unwrap().truncate(1);
+        }
         raw["shots"][0]["shutter"] = json!(0);
         if puffs {
             raw["objects"].as_array_mut().unwrap().push(json!({
@@ -880,6 +887,39 @@ mod performance_identity_tests {
             assert_ne!(before[48 - 20], after[48 - 20], "{preset} at 2 s");
             assert_eq!(before[72 - 20], after[72 - 20], "{preset} after the history has expired");
         }
+    }
+
+    #[test]
+    fn full_shutter_sees_a_performed_row_after_fast_has_sampled() {
+        let scene = Scene::read("scene.json", include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let time = FilmTime::read("time.json", include_str!("../../../tests/fixtures/first/time.json")).unwrap();
+        let shot = &scene.shots[0];
+        let end = shot.to.resolve(&time.strikes).unwrap();
+        let count = ((end.0 - 1 + 399) / 400 + 1) as usize;
+        let object = scene.object("still_box").unwrap();
+        let rows = |kick| {
+            let mut places = vec![object.at; count];
+            places[1][0] += kick;
+            let body = Table::default().with("place", Column::Vec3(places))
+                .with("turn", Column::Turn(vec![object.turn(); count]))
+                .with("scale", Column::Vec3(vec![[1.0; 3]; count]));
+            Performance {
+                of: SceneId::of(1, &scene, &time),
+                shots: BTreeMap::from([(shot.name.clone(), Arc::new(Performed::new(
+                    Tick(0), end - Tick(1), Some(end), BTreeMap::from([(object.name.clone(), body)]),
+                    BTreeMap::new(), Table::default(), Tick(0),
+                )))]),
+            }
+        };
+        let identity = |quality, rows| {
+            let inputs = FrameInputs { frame: 0, scene: &scene, time: &time, shaders: &[], quality,
+                caches: &[], pictures: Pictures::none(), engine: "test", tracing: "test" };
+            inputs.identities_with_rows(Some(&rows), 0..1).unwrap()
+        };
+        let fast = Quality { samples: 1, ..Quality::named(Quality::FAST).unwrap() };
+        let full = Quality { samples: 2, ..Quality::named(Quality::FILM).unwrap() };
+        assert_eq!(identity(&fast, rows(0.0)), identity(&fast, rows(1.0)));
+        assert_ne!(identity(&full, rows(0.0)), identity(&full, rows(1.0)));
     }
 
     #[test]

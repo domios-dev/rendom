@@ -258,6 +258,13 @@ impl Device {
         Ok(())
     }
 
+    /// Wait for all rendering and presentation without collecting resources on process exit.
+    pub fn wait_for_exit(&self) -> Result<()> {
+        let core = &self.0.core;
+        let queue = lock(&core.queue);
+        unsafe { core.dev.queue_wait_idle(*queue) }.map_err(|error| core.error("finish playback", error))
+    }
+
     /// Bytes to a new buffer on the card. Returns at once; passes that read the buffer wait on the card.
     pub fn upload<T: bytemuck::NoUninit>(&self, name: &str, data: &[T]) -> Result<Buffer> {
         let target = self.buffer(name, size_of_val(data) as u64, Memory::Device)?;

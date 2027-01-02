@@ -233,7 +233,7 @@ pub(super) struct TogetherWorker {
     preview_mailbox: Arc<Mutex<Option<PreviewSlot>>>,
     rx: mpsc::Receiver<TogetherEvent>,
     pub view: OwnerView,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<Result<(), Error>>>,
 }
 
 impl TogetherWorker {
@@ -255,9 +255,7 @@ impl TogetherWorker {
 
         let handle = thread::Builder::new()
             .name("play together worker".into())
-            .spawn(move || {
-                worker_loop(scene_path, time_path, session, cmd_rx, preview_box, ev_tx);
-            })
+            .spawn(move || worker_loop(scene_path, time_path, session, cmd_rx, preview_box, ev_tx))
             .map_err(|e| {
                 Error::new(
                     rendom_core::Failure::Engine,
@@ -389,10 +387,17 @@ impl TogetherWorker {
 
 impl Drop for TogetherWorker {
     fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl TogetherWorker {
+    pub fn finish(&mut self) -> Result<(), Error> {
         let _ = self.tx.send(WorkerCmd::Shutdown);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            handle.join().map_err(|_| super::player::shutdown_error("The scene writer panicked"))??;
         }
+        Ok(())
     }
 }
 
@@ -403,16 +408,23 @@ fn worker_loop(
     cmd_rx: mpsc::Receiver<WorkerCmd>,
     preview_mailbox: Arc<Mutex<Option<PreviewSlot>>>,
     ev_tx: mpsc::Sender<TogetherEvent>,
-) {
+) -> Result<(), Error> {
     let mut files = Files::for_film(&scene_path, time_path.as_deref(), &[]);
     let mut shaders: Vec<PathBuf> = Vec::new();
     let mut last_watch = Instant::now();
     let mut save_rx: Option<mpsc::Receiver<SaveOutcome>> = None;
+    let mut closing = false;
+    let mut write_error = None;
 
     loop {
         // 1. Check if a background Save thread has completed (never blocks drag/watch!).
         if let Some(rx) = &save_rx {
-            match rx.try_recv() {
+            let outcome = if closing {
+                rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                rx.try_recv()
+            };
+            match outcome {
                 Ok(SaveOutcome::Ok {
                     committed_edits,
                     rev,
@@ -428,7 +440,9 @@ fn worker_loop(
                     // while Save was running in the background, keep/refresh the draft on disk
                     // instead of deleting it!
                     if session.edits.dirty() {
-                        let _ = session.edits.save_draft_sidecar(&scene_path);
+                        if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                            write_error = Some(super::player::shutdown_error(error));
+                        }
                     } else if !noop || committed_edits.legacy_notice.is_none() {
                         session.edits.remove_draft_sidecar_if_safe(&scene_path);
                     }
@@ -446,6 +460,7 @@ fn worker_loop(
                 }
                 Ok(SaveOutcome::Err { error, control_id }) => {
                     save_rx = None;
+                    write_error = Some(error.clone());
                     let _ = ev_tx.send(TogetherEvent::Failed {
                         view: session.view(false),
                         is_save: true,
@@ -455,9 +470,13 @@ fn worker_loop(
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     save_rx = None;
+                    write_error = Some(super::player::shutdown_error("The scene save worker stopped unexpectedly"));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        if closing {
+            break;
         }
 
         // 2. Process coalesced drag preview immediately (keeps mouse dragging instant!).
@@ -465,7 +484,7 @@ fn worker_loop(
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        if let Some(req) = pending_preview {
+        if let Some(req) = pending_preview.filter(|_| !super::play_stop_requested()) {
             match session.preview_fast(&scene_path, req.chosen.as_deref(), &req.action) {
                 Ok((preview_edits, preview_scene)) => {
                     let _ = ev_tx.send(TogetherEvent::PreviewReady {
@@ -488,7 +507,10 @@ fn worker_loop(
 
         // 3. Receive next command with a short timeout so file-watching & previews stay lively.
         match cmd_rx.recv_timeout(Duration::from_millis(8)) {
-            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(WorkerCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                closing = true;
+                continue;
+            }
             Ok(WorkerCmd::FollowShaders(next_shaders)) => {
                 shaders = next_shaders;
                 files.follow_shaders(&shaders);
@@ -568,7 +590,9 @@ fn worker_loop(
             }) => match session.apply_action(&scene_path, chosen.as_deref(), &action) {
                 Ok(changed) => {
                     if changed {
-                        let _ = session.edits.save_draft_sidecar(&scene_path);
+                        if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                     }
                     let _ = ev_tx.send(TogetherEvent::Updated {
                         view: session.view(save_rx.is_some()),
@@ -592,7 +616,9 @@ fn worker_loop(
             Ok(WorkerCmd::Reclaim { field, control_id }) => {
                 let changed = session.reclaim(&scene_path, field.as_deref());
                 if changed {
-                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                    if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                 }
                 let _ = ev_tx.send(TogetherEvent::Updated {
                     view: session.view(save_rx.is_some()),
@@ -608,7 +634,9 @@ fn worker_loop(
                 let _ = session.edits.dismiss_superseded(field.as_deref());
                 session.superseded = session.edits.superseded.clone();
                 if session.edits.dirty() {
-                    let _ = session.edits.save_draft_sidecar(&scene_path);
+                    if let Err(error) = session.edits.save_draft_sidecar(&scene_path) {
+                        write_error = Some(super::player::shutdown_error(error));
+                    }
                 }
                 let _ = ev_tx.send(TogetherEvent::StateOnly {
                     view: session.view(save_rx.is_some()),
@@ -647,7 +675,7 @@ fn worker_loop(
         }
 
         // 4. Poll watched files every 35 ms OFF the window thread!
-        if last_watch.elapsed() >= WATCH_POLL {
+        if !super::play_stop_requested() && last_watch.elapsed() >= WATCH_POLL {
             last_watch = Instant::now();
             let changed = files.changed();
             if !changed.is_empty() {
@@ -667,6 +695,7 @@ fn worker_loop(
             }
         }
     }
+    write_error.map_or(Ok(()), Err)
 }
 
 /// Pure session state (lives inside [`TogetherWorker`], never touched on the window thread).
@@ -955,7 +984,7 @@ pub(super) fn overlay_live_edits(
 pub(super) struct GizmoHold {
     tx: mpsc::Sender<HoldCmd>,
     active_target: Option<String>,
-    _thread: thread::JoinHandle<()>,
+    thread: Option<thread::JoinHandle<Result<(), Error>>>,
 }
 
 enum HoldCmd {
@@ -981,7 +1010,7 @@ impl GizmoHold {
                                 continue;
                             }
                             if let Some(prev) = held.take() {
-                                let _ = store.release(&prev, &OPTS);
+                                store.release(&prev, &OPTS).map_err(of_store)?;
                             }
                             if store.hold(&target, "gizmo drag", &OPTS).is_ok() {
                                 held = Some(target);
@@ -989,31 +1018,27 @@ impl GizmoHold {
                         }
                         HoldCmd::Release(target) => {
                             if held.as_deref() == Some(target.as_str()) {
+                                store.release(&target, &OPTS).map_err(of_store)?;
                                 held = None;
-                                let _ = store.release(&target, &OPTS);
                             }
                         }
                         #[cfg(test)]
                         HoldCmd::Sync(done) => {
                             let _ = done.send(());
                         }
-                        HoldCmd::Shutdown => {
-                            if let Some(prev) = held.take() {
-                                let _ = store.release(&prev, &OPTS);
-                            }
-                            break;
-                        }
+                        HoldCmd::Shutdown => break,
                     }
                 }
                 if let Some(prev) = held.take() {
-                    let _ = store.release(&prev, &OPTS);
+                    store.release(&prev, &OPTS).map_err(of_store)?;
                 }
+                Ok(())
             })
             .expect("spawn play gizmo hold thread");
         Self {
             tx,
             active_target: None,
-            _thread: handle,
+            thread: Some(handle),
         }
     }
 
@@ -1032,6 +1057,15 @@ impl GizmoHold {
         }
     }
 
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.active_target = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = self.tx.send(HoldCmd::Shutdown);
+            handle.join().map_err(|_| super::player::shutdown_error("The drag hold worker panicked"))??;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn sync(&self) {
         let (tx, rx) = mpsc::channel();
@@ -1043,8 +1077,7 @@ impl GizmoHold {
 
 impl Drop for GizmoHold {
     fn drop(&mut self) {
-        self.end();
-        let _ = self.tx.send(HoldCmd::Shutdown);
+        let _ = self.finish();
     }
 }
 
@@ -1261,8 +1294,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "scene.held");
 
-        hold.end();
-        hold.sync();
+        hold.finish().unwrap();
         assert!(store.locks().unwrap().is_empty());
         store
             .by("anna")

@@ -3,7 +3,7 @@ use crate::commands::cache::disk::{Inventory, Kind as DiskKind};
 use crate::commands::cache::raster::{Form, Pixels, Raster, for_view, showing_size};
 use crate::commands::cache::settings::{Settings, disk_for_scene};
 use crate::commands::cache::writer::Writer;
-use rendom_core::{Digest, Error, Failure, FilmTime};
+use rendom_core::{Digest, Error, Failure};
 use rendom_gpu::{Buffer, Device, Format, Image, ImageDesc, Memory};
 use rendom_render::{Cache, Film, PictureOut, Quality, Renderer, View, Way};
 use std::collections::BTreeMap;
@@ -16,9 +16,7 @@ use std::time::Instant;
 
 #[derive(Clone)]
 pub(super) struct Setup {
-    pub source: Arc<rendom_scene::Scene>,
-    pub time: FilmTime,
-    pub folder: PathBuf,
+    pub snapshot: rendom_scene::Snapshot,
     pub scene_file: PathBuf,
     pub frames: Range<u32>,
     pub foreground: Option<Inputs>,
@@ -44,9 +42,8 @@ impl Inputs {
     }
 
     fn keys(&self, setup: &Setup) -> Result<BTreeMap<u32, Digest>, Error> {
-        let keys = crate::commands::drawn::identities(
-            &setup.source,
-            &setup.time,
+        let keys = crate::commands::drawn::film_identities(
+            setup.snapshot.film(),
             &self.shaders,
             &self.caches,
             &self.pictures,
@@ -99,7 +96,7 @@ impl Work {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Thumbnail,
     Keep,
@@ -178,12 +175,7 @@ impl Background {
         let thread = thread::Builder::new()
             .name("play frame cache".to_owned())
             .spawn(move || {
-                let film = Film {
-                    scene: &setup.source,
-                    time: &setup.time,
-                    folder: &setup.folder,
-                    rows: None,
-                };
+                let film = setup.snapshot.film();
                 let mut thumb = Quality::named(if setup.quality.way == Way::Fast {
                     Quality::FAST_HALF
                 } else {
@@ -199,12 +191,12 @@ impl Background {
                 let thumbnail_scene = (u64::from(w) * u64::from(thumb.size[1])
                     != u64::from(h) * u64::from(thumb.size[0]))
                 .then(|| {
-                    let mut scene = (*setup.source).clone();
+                    let mut scene = film.scene.clone();
                     scene.frame = thumb.size;
                     scene
                 });
                 let thumbnail_film = Film {
-                    scene: thumbnail_scene.as_ref().unwrap_or(&setup.source),
+                    scene: thumbnail_scene.as_ref().unwrap_or(film.scene),
                     ..film
                 };
                 let _ = update.send(Update::Card(card_limit(&gpu)));
@@ -256,7 +248,8 @@ impl Background {
                 } else {
                     Pixels::Rgba8
                 };
-                loop {
+                let close_plant = super::trace::close_plant();
+                while !stop_all.load(Ordering::Acquire) && !super::play_stop_requested() {
                     if let Some(latest) = writer.as_ref().and_then(Writer::inventory) {
                         inventory = latest;
                         if update.send(Update::Disk(inventory.clone())).is_err() {
@@ -271,6 +264,17 @@ impl Background {
                     };
                     let kind = request.work.kind();
                     let began = Instant::now();
+                    if !close_plant.is_zero() {
+                        super::trace::event("plant-start", format_args!("frame={} kind={kind:?}", request.frame));
+                        let end = Instant::now() + close_plant;
+                        while !cancelled(&request.stop) && !stop_all.load(Ordering::Acquire) {
+                            let remaining = end.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                        }
+                    }
                     let key = keys.get(&request.frame).copied();
                     let read = |key, kind| {
                         disk.as_ref()
@@ -555,7 +559,13 @@ impl Background {
                             }
                         }
                     })();
+                    super::trace::event("background-work", format_args!("frame={} kind={kind:?} ms={:.3}",
+                        request.frame, super::trace::millis(began.elapsed())));
                     let _ = update.send(Update::Card(card_limit(&gpu)));
+                    if super::play_exiting() {
+                        super::release_on_exit(result);
+                        break;
+                    }
                     let result = if cancelled(&request.stop) {
                         Err(interrupted())
                     } else {
@@ -573,21 +583,22 @@ impl Background {
                         break;
                     }
                 }
-                // Release GPU renderers and staging buffers before flushing disk writes.
-                drop((
+                super::release_on_exit((
                     thumb_renderer,
                     keep_renderer,
                     upload_staging,
                     readback_full,
                     readback_showing,
                 ));
-                gpu.collect_completed();
-                // On an edit the receiver can disappear. Keep completed writes unless the
-                // entire process is exiting, in which case shutdown waits off the window loop.
+                if !super::play_exiting() {
+                    gpu.collect_completed();
+                }
+                // Finish accepted cache writes even if the window or receiver has gone.
                 if let Some(writer) = writer {
                     writer.finish();
                 }
-                if let Some((disk, scene)) = disk
+                if !super::play_exiting()
+                    && let Some((disk, scene)) = disk
                     && let Ok(inventory) = disk.inventory(scene)
                 {
                     let _ = update.send(Update::Disk(inventory));
@@ -654,23 +665,33 @@ impl Background {
         Some(complete)
     }
 
-    pub fn shutdown(mut self) -> Option<Inventory> {
+    pub fn request_stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn shutdown(mut self) -> Result<Option<Inventory>, Error> {
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             // Release the sender before waiting for a worker that is between requests.
             let (closed, _) = mpsc::sync_channel(0);
             drop(std::mem::replace(&mut self.work, closed));
-            let _ = thread.join();
+            thread.join().map_err(|_| super::player::shutdown_error("The frame-cache worker panicked"))?;
         }
-        self.updates
+        let inventory = self.updates
             .try_iter()
             .filter_map(|update| match update {
                 Update::Disk(disk) => Some(disk),
                 Update::Initialized { disk, .. } => Some(disk),
                 Update::Card(_) => None,
             })
-            .last()
+            .last();
+        super::release_on_exit(self);
+        Ok(inventory)
     }
 }
 
@@ -709,7 +730,7 @@ fn open<'a, 'b>(
 }
 
 fn cancelled(stop: &AtomicBool) -> bool {
-    stop.load(Ordering::Acquire)
+    super::play_stop_requested() || stop.load(Ordering::Acquire)
 }
 
 fn interrupted() -> Error {
@@ -749,7 +770,7 @@ fn open_kept<'a, 'b>(
 ) -> Result<&'b mut Renderer<'a>, Error> {
     if slot.is_none() {
         let intervals =
-            crate::load::frame_tick_intervals(&setup.source, &setup.time, setup.frames.clone());
+            crate::load::frame_tick_intervals(film.scene, film.time, setup.frames.clone());
         rendom_render::with_moment_ticks(&intervals, || {
             open(slot, gpu, cache, shutdown, stop, film, &setup.quality, setup.view)
         })
