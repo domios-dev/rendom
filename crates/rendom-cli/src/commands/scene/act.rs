@@ -225,6 +225,52 @@ fn change(verb: &str, words: &Words) -> Answer {
 }
 
 fn checked(value: Value, words: &Words) -> Result<Value, Error> {
-    serde_json::from_value::<Act>(value.clone()).map_err(|why| words.wrong(why.to_string()))?;
+    let act: Act = serde_json::from_value(value.clone()).map_err(|why| words.wrong(why.to_string()))?;
+    if let Some(knobs) = act.deed.walk_knobs() {
+        knobs.check()?;
+    }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_act_parses_and_checks_all_walk_knobs() {
+        let words = Words::read(&COMMANDS[0], &[]).unwrap();
+        let pairs = [
+            "from=0".to_string(),
+            "stop=0.9".to_string(),
+            "pace=1.2".to_string(),
+            "stride=0.55".to_string(),
+            "cadence=2.0".to_string(),
+            "crouch=0.01".to_string(),
+            "turn_rate=25".to_string(),
+            "body_lead=20".to_string(),
+            "reaim_limit=0.55".to_string(),
+            "toe_clearance=0.012".to_string(),
+        ];
+        let mut map = keys_and_values("to_lamp", &pairs).unwrap();
+        map.insert("who".into(), json!("box"));
+        map.insert("do".into(), json!("walk_to"));
+        map.insert("to".into(), json!("lamp"));
+        let ok = checked(Value::Object(map), &words).unwrap();
+        let act: Act = serde_json::from_value(ok).unwrap();
+        let knobs = act.deed.walk_knobs().unwrap();
+        assert_eq!(knobs.stride, Some(0.55));
+        assert_eq!(knobs.cadence, Some(2.0));
+        assert_eq!(knobs.crouch, Some(0.01));
+        assert_eq!(knobs.turn_rate, 25.0);
+        assert_eq!(knobs.body_lead, 20.0);
+        assert_eq!(knobs.reaim_limit, 0.55);
+        assert_eq!(knobs.toe_clearance, 0.012);
+
+        let bad_pairs = ["from=0".to_string(), "turn_rate=120".to_string()];
+        let mut bad = keys_and_values("bad", &bad_pairs).unwrap();
+        bad.insert("who".into(), json!("box"));
+        bad.insert("do".into(), json!("walk_to"));
+        bad.insert("to".into(), json!("lamp"));
+        assert_eq!(checked(Value::Object(bad), &words).unwrap_err().code, "act.bad_walk");
+    }
 }

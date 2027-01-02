@@ -49,6 +49,108 @@ impl<'de> Deserialize<'de> for Act {
     }
 }
 
+pub const DEFAULT_TURN_RATE_DEG: f32 = 30.0;
+pub const DEFAULT_BODY_LEAD_DEG: f32 = 30.0;
+pub const DEFAULT_REAIM_LIMIT: f32 = 0.60;
+pub const DEFAULT_TOE_CLEARANCE_M: f32 = 0.008;
+
+/// Named walk shaping parameters with defaults, shared across scene acts, scripts, CLI, and steppers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WalkKnobs {
+    /// Target stride length in metres. Omit to derive from the clip and pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<f32>,
+    /// Target cadence in steps per second. Omit to derive from the clip and pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cadence: Option<f32>,
+    /// Steady flat-ground pelvis lowering in metres. Omit for automatic stride compensation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crouch: Option<f32>,
+    /// Maximum foot heading change per step, in degrees (default 30).
+    #[serde(default = "default_turn_rate", skip_serializing_if = "is_default_turn_rate")]
+    pub turn_rate: f32,
+    /// Maximum angle by which the body facing may lead the feet, in degrees (default 30).
+    #[serde(default = "default_body_lead", skip_serializing_if = "is_default_body_lead")]
+    pub body_lead: f32,
+    /// Share of a swing during which the landing target may still be re-aimed (default 0.60).
+    #[serde(default = "default_reaim_limit", skip_serializing_if = "is_default_reaim_limit")]
+    pub reaim_limit: f32,
+    /// Extra toe and sole clearance margin above floor and steps, in metres (default 0.008).
+    #[serde(default = "default_toe_clearance", skip_serializing_if = "is_default_toe_clearance")]
+    pub toe_clearance: f32,
+}
+
+impl Default for WalkKnobs {
+    fn default() -> Self {
+        Self {
+            stride: None,
+            cadence: None,
+            crouch: None,
+            turn_rate: DEFAULT_TURN_RATE_DEG,
+            body_lead: DEFAULT_BODY_LEAD_DEG,
+            reaim_limit: DEFAULT_REAIM_LIMIT,
+            toe_clearance: DEFAULT_TOE_CLEARANCE_M,
+        }
+    }
+}
+
+impl WalkKnobs {
+    pub fn check(&self) -> Result<(), Error> {
+        let bad = |message: String, next: &str| {
+            Error::new(rendom_core::Failure::Refused, "act.bad_walk", message, next)
+        };
+        if let Some(stride) = self.stride
+            && (!stride.is_finite() || stride <= 0.0)
+        {
+            return Err(bad(
+                format!("stride {stride} must be positive"),
+                "give a positive stride in metres or omit it",
+            ));
+        }
+        if let Some(cadence) = self.cadence
+            && (!cadence.is_finite() || cadence <= 0.0)
+        {
+            return Err(bad(
+                format!("cadence {cadence} must be positive"),
+                "give a positive cadence in steps per second or omit it",
+            ));
+        }
+        if let Some(crouch) = self.crouch
+            && (!crouch.is_finite() || !(0.0..=0.5).contains(&crouch))
+        {
+            return Err(bad(
+                format!("crouch {crouch} must be between 0 and 0.5 metres"),
+                "give crouch in [0, 0.5] metres or omit it",
+            ));
+        }
+        if !self.turn_rate.is_finite() || !(self.turn_rate > 0.0 && self.turn_rate <= 90.0) {
+            return Err(bad(
+                format!("turn_rate {} must be in (0, 90] degrees", self.turn_rate),
+                "give turn_rate in (0, 90] degrees per step",
+            ));
+        }
+        if !self.body_lead.is_finite() || !(0.0..=60.0).contains(&self.body_lead) {
+            return Err(bad(
+                format!("body_lead {} must be in [0, 60] degrees", self.body_lead),
+                "give body_lead in [0, 60] degrees",
+            ));
+        }
+        if !self.reaim_limit.is_finite() || !(0.0..=1.0).contains(&self.reaim_limit) {
+            return Err(bad(
+                format!("reaim_limit {} must be in [0, 1]", self.reaim_limit),
+                "give reaim_limit between 0 and 1",
+            ));
+        }
+        if !self.toe_clearance.is_finite() || !(0.0..=0.15).contains(&self.toe_clearance) {
+            return Err(bad(
+                format!("toe_clearance {} must be in [0, 0.15] metres", self.toe_clearance),
+                "give toe_clearance in [0, 0.15] metres",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Deed {
@@ -72,6 +174,27 @@ pub enum Deed {
         /// Speed in metres per second. Omit to use the walk clip's speed or 1.4.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pace: Option<f32>,
+        /// Target stride length in metres. Omit to derive from the clip and pace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stride: Option<f32>,
+        /// Target cadence in steps per second. Omit to derive from the clip and pace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cadence: Option<f32>,
+        /// Steady flat-ground pelvis lowering in metres. Omit for automatic stride compensation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crouch: Option<f32>,
+        /// Maximum foot heading change per step, in degrees (default 30).
+        #[serde(default = "default_turn_rate", skip_serializing_if = "is_default_turn_rate")]
+        turn_rate: f32,
+        /// Maximum angle by which the body facing may lead the feet, in degrees (default 30).
+        #[serde(default = "default_body_lead", skip_serializing_if = "is_default_body_lead")]
+        body_lead: f32,
+        /// Share of a swing during which the landing target may still be re-aimed (default 0.60).
+        #[serde(default = "default_reaim_limit", skip_serializing_if = "is_default_reaim_limit")]
+        reaim_limit: f32,
+        /// Extra toe and sole clearance margin above floor and steps, in metres (default 0.008).
+        #[serde(default = "default_toe_clearance", skip_serializing_if = "is_default_toe_clearance")]
+        toe_clearance: f32,
     },
     LookAt {
         /// Point toward which the character looks.
@@ -103,6 +226,32 @@ pub enum Deed {
     },
 }
 
+impl Deed {
+    pub fn walk_knobs(&self) -> Option<WalkKnobs> {
+        match *self {
+            Self::WalkTo {
+                stride,
+                cadence,
+                crouch,
+                turn_rate,
+                body_lead,
+                reaim_limit,
+                toe_clearance,
+                ..
+            } => Some(WalkKnobs {
+                stride,
+                cadence,
+                crouch,
+                turn_rate,
+                body_lead,
+                reaim_limit,
+                toe_clearance,
+            }),
+            _ => None,
+        }
+    }
+}
+
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
@@ -117,6 +266,30 @@ fn quarter() -> f32 {
 }
 fn is_quarter(value: &f32) -> bool {
     *value == quarter()
+}
+fn default_turn_rate() -> f32 {
+    DEFAULT_TURN_RATE_DEG
+}
+fn is_default_turn_rate(value: &f32) -> bool {
+    *value == DEFAULT_TURN_RATE_DEG
+}
+fn default_body_lead() -> f32 {
+    DEFAULT_BODY_LEAD_DEG
+}
+fn is_default_body_lead(value: &f32) -> bool {
+    *value == DEFAULT_BODY_LEAD_DEG
+}
+fn default_reaim_limit() -> f32 {
+    DEFAULT_REAIM_LIMIT
+}
+fn is_default_reaim_limit(value: &f32) -> bool {
+    *value == DEFAULT_REAIM_LIMIT
+}
+fn default_toe_clearance() -> f32 {
+    DEFAULT_TOE_CLEARANCE_M
+}
+fn is_default_toe_clearance(value: &f32) -> bool {
+    *value == DEFAULT_TOE_CLEARANCE_M
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

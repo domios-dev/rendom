@@ -1,9 +1,9 @@
 //! Pelvis height, forward shift, and leg-reach envelope solver.
 
-use crate::feet::{FootGoal, Footwork};
+use crate::feet::{FootGoal, Footwork, StepSegment};
 use crate::steps::StepPose;
 use crate::swing::{ease, surface, swing};
-use crate::walk::{Walk, length};
+use crate::walk::length;
 use rendom_core::Tick;
 use rendom_core::math::{Vec3, add, dot, mix, rotate, sub};
 use rendom_mesh::{ClipSample, GaitRig, Skeleton};
@@ -71,6 +71,19 @@ impl Pelvis {
             )
         })
     }
+
+    pub(crate) fn mid_stance_drop(&self, leg_length: f32, size_ratio: Vec3) -> f32 {
+        let max_span = self
+            .cycle
+            .iter()
+            .flat_map(|pair| pair.iter())
+            .map(|leg| {
+                let d = sub(leg.hip, leg.ankle);
+                length(std::array::from_fn(|i| d[i] * size_ratio[i]))
+            })
+            .fold(0.0_f32, f32::max);
+        (leg_length - max_span).max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +91,10 @@ pub(crate) struct HeightState {
     pub(crate) tick: Tick,
     pub(crate) forward: f32,
     pub(crate) forward_rate: f32,
+    #[serde(default)]
+    pub(crate) lateral_carry: [f32; 2],
+    #[serde(default)]
+    pub(crate) last_tangent: Option<Vec3>,
     pub(crate) vertical: Option<(f32, f32, f32)>,
     pub(crate) last_place: Option<Vec3>,
 }
@@ -88,6 +105,8 @@ impl HeightState {
             tick,
             forward: 0.0,
             forward_rate: 0.0,
+            lateral_carry: [0.0; 2],
+            last_tangent: None,
             vertical: None,
             last_place: None,
         }
@@ -97,7 +116,7 @@ impl HeightState {
 impl Footwork {
     pub(crate) fn height_through(
         &mut self,
-        walk: &Walk,
+        segment: &StepSegment,
         entry: Base,
         state: &mut HeightState,
         horizon: Tick,
@@ -116,11 +135,11 @@ impl Footwork {
         }
         at = at.min(horizon);
         let body_scale = self.body_scale();
-        let initial_z = walk.motion(self.starts).place[2];
+        let initial_z = self.initial_place_z;
         let rows_in_step = ((horizon - at + ROW_STEP - Tick(1)).0 / ROW_STEP.0 + 1) as usize;
         let mut targets = Vec::with_capacity(rows_in_step);
         self.height.reserve(rows_in_step);
-        let distance = walk.motion(walk.ends()).distance;
+        let end_distance = segment.start_distance + segment.distance;
         let mut previous = state.tick;
         let reach_share = if uneven { 0.998 } else { 0.997 };
         let rise = self
@@ -136,37 +155,70 @@ impl Footwork {
         let ascent = (rise - 0.08 * body_scale).max(0.0);
         let stepping_up = rise > 0.02 * body_scale;
         let bound_ramp = 0.20 * body_scale;
-        // Carry the pelvis slightly lower during wide strides instead of rising
-        // to full standing height at mid-stance and plunging back down at contact.
-        let half_stride = 0.5 * self.distance_step;
+        // Keep wide flat strides within the 50 mm vertical bob band without
+        // stacking extra crouch on top of a clip that already bends at mid-stance.
+        let half_stride = 0.5 * segment.stride;
         let stride_drop = self.leg_length
             - (self.leg_length * self.leg_length - half_stride * half_stride)
                 .max(0.0)
                 .sqrt();
-        let steady_crouch = if uneven {
+        let natural_drop = self.pelvis.mid_stance_drop(self.leg_length, self.size_ratio);
+        let needed_crouch = (stride_drop - 0.018 * body_scale).max(0.0) * 0.72;
+        let steady_crouch = if uneven || segment.turning {
             0.0
+        } else if let Some(crouch) = self.crouch {
+            crouch.clamp(0.0, 0.25 * body_scale)
         } else {
-            (stride_drop - 0.018 * body_scale).max(0.0) * 0.72
+            (needed_crouch - natural_drop).max(0.0)
         };
+        let tangent = segment.travel_tangent();
+        if let Some(prev_tangent) = state.last_tangent
+            && (state.forward != 0.0 || state.lateral_carry != [0.0, 0.0])
+        {
+            let old_shift = [
+                prev_tangent[0] * state.forward + state.lateral_carry[0],
+                prev_tangent[1] * state.forward + state.lateral_carry[1],
+            ];
+            let along = old_shift[0] * tangent[0] + old_shift[1] * tangent[1];
+            state.lateral_carry = [
+                old_shift[0] - tangent[0] * along,
+                old_shift[1] - tangent[1] * along,
+            ];
+            state.forward = along;
+        }
+        state.last_tangent = Some(tangent);
+
         let sample = |at| {
-            let motion = walk.motion(at);
-            let mut base = self.compose_base(walk, entry, at, motion, None);
+            let motion = segment.motion(at);
+            let mut base = self.compose_base(segment, entry, at, motion, None);
             let heights = self.legs.each_ref().map(|(_, steps)| surface(steps, at));
             let terrain = (heights[0] + heights[1]) * 0.5 - self.initial_ground;
             let walk_clip = base.clips[1];
             let crouch = steady_crouch * walk_clip.weight;
             base.place[2] =
                 initial_z + terrain + self.idle_lift + self.stance_lift * walk_clip.weight;
-            let bound = 0.18
-                * body_scale
-                * ease(motion.distance / bound_ramp)
-                * ease((distance - motion.distance) / bound_ramp);
+            let start_bound = if segment.moving_entry {
+                1.0
+            } else {
+                ease(motion.distance / bound_ramp)
+            };
+            let end_bound = if segment.end_speed <= 0.01 {
+                ease((end_distance - motion.distance) / bound_ramp)
+            } else {
+                1.0
+            };
+            let bound = if segment.turning || segment.distance <= 1e-4 {
+                0.0
+            } else {
+                0.18 * body_scale * start_bound * end_bound
+            };
             let goals = self.foot_goals(at);
             let legs = self.pelvis.at(walk_clip.time, walk_clip.weight);
             let shift = self.start_shift(at);
             let evaluate = self.height_probe(base, at, &legs, &goals, reach_share);
-            let candidate = move |d: f32| {
-                let place = walk.point_at_distance(motion.distance + d);
+            let seg = *segment;
+            let candidate = move |xy_shift: [f32; 2]| {
+                let place = seg.place_with_shift(motion, xy_shift);
                 let place = add(place, shift);
                 let (desired, ceiling) = evaluate(place);
                 (desired - crouch, ceiling)
@@ -174,7 +226,7 @@ impl Footwork {
             // With split support heights, favour the upper end of the reachable
             // band. The lower leg's extension is still a hard ceiling.
             let turn_lift = if motion.turning {
-                0.016 * body_scale * ease(motion.speed / walk.peak_speed().max(0.01))
+                0.016 * body_scale * walk_clip.weight
             } else {
                 0.0
             };
@@ -194,7 +246,7 @@ impl Footwork {
         // forward and back along the path, and smoothly cap the horizontal shift
         // rate to a small share of the walking speed in steady flat cruise.
         let vertical_crouch_allowance = 0.032 * body_scale;
-        let ramp = self.distance_step.max(0.25 * body_scale);
+        let ramp = segment.stride.max(0.25 * body_scale);
         for (i, (at, (z, bound, candidate, height_bias, motion, _))) in probes.iter().enumerate() {
             let at = *at;
             let travel = motion.distance;
@@ -202,13 +254,17 @@ impl Footwork {
             let turning = motion.turning;
             let (_, preview_bound, predicted, preview_bias, ..) =
                 &probes[(i + FORWARD_LEAD_ROWS).min(probes.len() - 1)].1;
-            let start_share = 1.0 - ease((travel - 1.8 * ramp) / (0.6 * ramp));
-            let end_share = 1.0 - ease((distance - travel - 1.8 * ramp) / (0.6 * ramp));
-            let turn_share = if turning || walk.near_turn(travel, 1.5 * self.distance_step) {
-                1.0
+            let start_share = if segment.moving_entry {
+                0.0
+            } else {
+                1.0 - ease((travel - 1.8 * ramp) / (0.6 * ramp))
+            };
+            let end_share = if segment.stop {
+                1.0 - ease((end_distance - travel - 1.8 * ramp) / (0.6 * ramp))
             } else {
                 0.0
             };
+            let turn_share = if turning || segment.near_turn { 1.0 } else { 0.0 };
             let transition = if uneven {
                 1.0
             } else {
@@ -218,7 +274,7 @@ impl Footwork {
             let requested = if *preview_bound == 0.0 {
                 0.0
             } else {
-                let (wish0, ceil0) = predicted(0.0);
+                let (wish0, ceil0) = predicted([0.0, 0.0]);
                 if wish0 + preview_bias - ceil0 <= allowance {
                     0.0
                 } else {
@@ -231,7 +287,7 @@ impl Footwork {
                         .into_iter()
                         .map(|share| {
                             let d = share * preview_bound;
-                            let (wish, ceiling) = predicted(d);
+                            let (wish, ceiling) = predicted([tangent[0] * d, tangent[1] * d]);
                             (
                                 d,
                                 (wish + preview_bias - ceiling - allowance).max(0.0)
@@ -252,7 +308,9 @@ impl Footwork {
             let drift = state.forward - requested;
             let response = (state.forward_rate + freq * drift) * dt;
             let decay = (-freq * dt).exp();
-            let candidate_forward = (requested + (drift + response) * decay).clamp(-bound, *bound);
+            let limit = bound.max(state.forward.abs());
+            let candidate_forward =
+                (requested + (drift + response) * decay).clamp(-limit, limit);
             let candidate_rate = (state.forward_rate - freq * response) * decay;
             if transition >= 0.999 {
                 state.forward = candidate_forward;
@@ -262,7 +320,7 @@ impl Footwork {
                 let next_forward = if dt > 0.0 {
                     let delta = (candidate_forward - state.forward)
                         .clamp(-max_shift_rate * dt, max_shift_rate * dt);
-                    (state.forward + delta).clamp(-bound, *bound)
+                    (state.forward + delta).clamp(-limit, limit)
                 } else {
                     candidate_forward
                 };
@@ -275,8 +333,17 @@ impl Footwork {
                 };
                 state.forward = next_forward;
             }
-            let (desired, ceiling) = candidate(state.forward);
-            targets.push((at, z + desired + height_bias, z + ceiling, state.forward));
+            let carry_decay = (-14.0 * dt).exp();
+            state.lateral_carry = [
+                state.lateral_carry[0] * carry_decay,
+                state.lateral_carry[1] * carry_decay,
+            ];
+            let xy_shift = [
+                tangent[0] * state.forward + state.lateral_carry[0],
+                tangent[1] * state.forward + state.lateral_carry[1],
+            ];
+            let (desired, ceiling) = candidate(xy_shift);
+            targets.push((at, z + desired + height_bias, z + ceiling, xy_shift));
             previous = at;
         }
 
@@ -320,10 +387,10 @@ impl Footwork {
             state
                 .vertical
                 .unwrap_or((initial_z.min(targets[0].2), 0.0, targets[0].2));
-        let body_limit = (walk.peak_speed() * 1.4 + 1.1 * body_scale).max(2.5 * body_scale);
+        let body_limit = (segment.peak_speed * 1.4 + 1.1 * body_scale).max(2.5 * body_scale);
         let mut body_speed_ratio = 0.0_f32;
         let mut rows = Vec::with_capacity(if poses { targets.len() } else { 0 });
-        for (i, &(at, _, ceiling, advance)) in targets.iter().enumerate() {
+        for (i, &(at, _, ceiling, xy_shift)) in targets.iter().enumerate() {
             let dt = (at - state.tick).seconds() as f32;
             let (_, desired, predicted_limit, _) = targets[(i + lead_rows).min(targets.len() - 1)];
             let target = desired.min(predicted_limit);
@@ -338,9 +405,9 @@ impl Footwork {
             } else {
                 next_velocity.min(0.0)
             };
-            self.height.push((at, height, advance));
+            self.height.push((at, height, xy_shift));
             let (_, _, _, _, motion, goals) = &probes[i].1;
-            let base = self.compose_base(walk, entry, at, *motion, Some((height, advance)));
+            let base = self.compose_base(segment, entry, at, *motion, Some((height, xy_shift)));
             if let Some(previous) = state.last_place
                 && dt > 0.0
             {

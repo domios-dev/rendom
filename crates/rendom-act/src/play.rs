@@ -54,7 +54,7 @@ impl Action {
         Ok(match &self.movement {
             Movement::Stand(base) => Some(*base),
             Movement::Walk { base, walk, feet } => Some(match feet {
-                Some(feet) => feet.base(walk, *base, tick),
+                Some(feet) => feet.base(*base, tick),
                 None => Base { place: walk.place(tick), ..*base },
             }),
             Movement::Clip { base, index, slot, duration, blend } => {
@@ -430,12 +430,40 @@ impl<'s> Play<'s> {
                 }
                 (Layer::Base, Movement::Stand(base))
             }
-            Deed::WalkTo { to, by, stop, pace } => {
+            Deed::WalkTo {
+                to,
+                by,
+                stop,
+                pace,
+                stride,
+                cadence,
+                crouch,
+                turn_rate,
+                body_lead,
+                reaim_limit,
+                toe_clearance,
+            } => {
+                let knobs = rendom_scene::WalkKnobs {
+                    stride: *stride,
+                    cadence: *cadence,
+                    crouch: *crouch,
+                    turn_rate: *turn_rate,
+                    body_lead: *body_lead,
+                    reaim_limit: *reaim_limit,
+                    toe_clearance: *toe_clearance,
+                };
+                knobs.check()?;
                 let asked_pace = *pace;
                 let base = require_base(subject, base)?;
                 let space = Self::body_with_base(subject, base);
                 let walker = self.walker(subject, space)?;
-                let pace = pace.unwrap_or_else(|| walker.as_ref().map_or(1.4, |walker| walker.speed()));
+                let pace = pace.unwrap_or_else(|| {
+                    if let (Some(s), Some(c)) = (knobs.stride, knobs.cadence) {
+                        s * c
+                    } else {
+                        walker.as_ref().map_or(1.4, |walker| walker.speed())
+                    }
+                });
                 let tread_margin = if walker.is_some() { (space.size[2] * 0.10).min(0.18) } else { 0.0 };
                 if !pace.is_finite() || pace <= 0.0 || !stop.is_finite() || *stop < 0.0 {
                     return Err(refused(
@@ -525,7 +553,7 @@ impl<'s> Play<'s> {
                             "lower pace or omit it to use the clip's pace",
                         ));
                     }
-                    if asked_pace.is_none() {
+                    if asked_pace.is_none() && knobs.stride.is_none() && knobs.cadence.is_none() {
                         pace = pace.min(walker.captured_pace_limit(distance));
                     }
                 }
@@ -534,11 +562,7 @@ impl<'s> Play<'s> {
                 } else {
                     starts
                 };
-                let walk = if let Some(walker) = turning {
-                    walker.turning_path(departure, &route, pace, base.turn)?
-                } else {
-                    Walk::along(departure, &route, pace)?
-                };
+                let walk = Walk::along(departure, &route, pace)?;
                 let feet = if let Some(walker) = walker {
                     let mut world = |tick| {
                         let nearby = self.draft.scene().objects.iter().map(|object| {
@@ -558,7 +582,7 @@ impl<'s> Play<'s> {
                         origins.get(n).map_or(row, |&next| row.min(next))
                     };
                     let feet = walker.plan(&walk, starts, base, space.size, subject.id(),
-                        snap, &mut world)?;
+                        knobs, snap, &mut world)?;
                     Some(Box::new(feet))
                 } else {
                     None
@@ -1549,18 +1573,29 @@ impl<'s> Play<'s> {
         self.foot_ends = self.check_plants()?;
         for action in self.actions.values().flatten() {
             if let Movement::Walk { feet: Some(feet), .. } = &action.movement {
+                let has_pace = matches!(action.act.deed, Deed::WalkTo { pace: Some(_), .. });
                 if feet.speed_ratio() > 1.0 {
+                    let next = if has_pace {
+                        "lower the pace or choose closer support"
+                    } else {
+                        "choose closer support or adjust stride and cadence"
+                    };
                     return Err(located(refused(
                         "act.swing_speed",
                         format!("{} cannot reach a planned footfall at the clip's swing speed", action.act.who),
-                        "lower the pace or choose closer support",
+                        next,
                     ), action.place.clone()));
                 }
                 if feet.body_speed_ratio() > 1.0 {
+                    let next = if has_pace {
+                        "lower the pace or smooth the terrain transition"
+                    } else {
+                        "smooth the terrain transition or adjust stride and cadence"
+                    };
                     return Err(located(refused(
                         "act.body_speed",
                         format!("{} would move faster than its pelvis speed limit", action.act.who),
-                        "lower the pace or smooth the terrain transition",
+                        next,
                     ), action.place.clone()));
                 }
             }

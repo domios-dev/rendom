@@ -40,6 +40,8 @@ A rig takes its pace from the clip by default. Set `pace=1.2` for 1.2 metres per
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
 - `rendom act keep` pins rows. An edit or engine update can make them stale. Run it again to replace them.
 
+Walk knobs (scene JSON, `actor:walk_to` script, `scene act add` or `set`): `stride` (m, from clip and `pace`), `cadence` (steps/s, from clip and `pace`), `crouch` (m, auto or `0` off), `turn_rate` (deg/step, `30`), `body_lead` (deg, `30`), `reaim_limit` (swing share, `0.60`), `toe_clearance` (m, `0.008`). At brisk paces (0.8–1.6 m/s), a robed body needs cloth (`rendom guide walk`).
+
 `rendom scene act add afloat boat float_on pool from=0 --by anna` holds the boat's heading and fits its middle to the water under four corners. Put the whole hull over wet water. The act lasts until the next authored move or the end of the film.
 
 ## Picture

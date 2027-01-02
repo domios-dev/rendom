@@ -76,7 +76,24 @@ impl Vm {
                 scope.create_function(
                     move |lua, (actor, to, opts): (LightUserData, Value, Option<Table>)| {
                         let opts = opts.unwrap_or(lua.create_table()?);
-                        options(&opts, "walk_to", &["name", "from", "stop", "pace", "by"])?;
+                        options(
+                            &opts,
+                            "walk_to",
+                            &[
+                                "name",
+                                "from",
+                                "stop",
+                                "pace",
+                                "by",
+                                "stride",
+                                "cadence",
+                                "crouch",
+                                "turn_rate",
+                                "body_lead",
+                                "reaim_limit",
+                                "toe_clearance",
+                            ],
+                        )?;
                         let to = goal(lua, &walkers, to)?;
                         let mut by = Vec::new();
                         if let Some(path) = opts.raw_get::<Option<Table>>("by")? {
@@ -89,9 +106,36 @@ impl Vm {
                         }
                         let stop = optional_number(&opts, "stop")?.unwrap_or(0.0);
                         let pace = optional_number(&opts, "pace")?;
+                        let defaults = rendom_scene::WalkKnobs::default();
+                        let knobs = rendom_scene::WalkKnobs {
+                            stride: optional_number(&opts, "stride")?,
+                            cadence: optional_number(&opts, "cadence")?,
+                            crouch: optional_number(&opts, "crouch")?,
+                            turn_rate: optional_number(&opts, "turn_rate")?
+                                .unwrap_or(defaults.turn_rate),
+                            body_lead: optional_number(&opts, "body_lead")?
+                                .unwrap_or(defaults.body_lead),
+                            reaim_limit: optional_number(&opts, "reaim_limit")?
+                                .unwrap_or(defaults.reaim_limit),
+                            toe_clearance: optional_number(&opts, "toe_clearance")?
+                                .unwrap_or(defaults.toe_clearance),
+                        };
+                        knobs.check().map_err(mlua::Error::external)?;
                         let play = &mut *play.try_borrow_mut().map_err(|_| in_track())?;
                         charge(lua, play.act_work().saturating_mul(1 + by.len()))?;
-                        let deed = Deed::WalkTo { to, by, stop, pace };
+                        let deed = Deed::WalkTo {
+                            to,
+                            by,
+                            stop,
+                            pace,
+                            stride: knobs.stride,
+                            cadence: knobs.cadence,
+                            crouch: knobs.crouch,
+                            turn_rate: knobs.turn_rate,
+                            body_lead: knobs.body_lead,
+                            reaim_limit: knobs.reaim_limit,
+                            toe_clearance: knobs.toe_clearance,
+                        };
                         let act = act(&opts, name_of(&walkers, actor)?, deed, declarations, act_prefix)?;
                         let span = play.act(act, &location(lua, file))
                             .map_err(mlua::Error::external)?;

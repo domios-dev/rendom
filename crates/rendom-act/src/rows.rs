@@ -94,7 +94,7 @@ pub(crate) fn body_rows(
                         };
                         let place = walk.step(state, delta);
                         feet.as_ref().map_or(rendom_scene::Base { place, ..*base }, |feet| {
-                            feet.base(walk, *base, tick)
+                            feet.base(*base, tick)
                         })
                     }
                     Movement::FloatOn(_) | Movement::Clip { .. } => action.base(tick)?.expect("the act has a base pose"),

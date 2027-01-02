@@ -3,7 +3,9 @@
 use crate::feet::{FootStep, Plant};
 use crate::shoe::{Roll, Shoe};
 use rendom_core::Tick;
-use rendom_core::math::{Turn, Vec3, add, dot, mix, rotate, slerp, sub, turn_after, turn_around};
+use rendom_core::math::{
+    Turn, UPRIGHT, Vec3, add, dot, mix, rotate, slerp, sub, turn_after, turn_around,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -69,6 +71,41 @@ impl TurnBlend {
     }
 }
 
+/// Smooth C1 retargeting of an in-flight swing from `from_u` (<= 0.60) to touchdown.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct ReaimShift {
+    pub(crate) from_u: f32,
+    pub(crate) ankle_delta: Vec3,
+    pub(crate) turn_delta: Turn,
+    pub(crate) basis_to: Turn,
+}
+
+impl ReaimShift {
+    pub(crate) fn new(
+        from_u: f32,
+        old_to: (Vec3, Turn),
+        new_to: (Vec3, Turn),
+        basis_to: Turn,
+    ) -> Self {
+        let [x, y, z, w] = old_to.1;
+        let turn_delta = turn_after(new_to.1, [-x, -y, -z, w]);
+        Self {
+            from_u: from_u.clamp(0.0, 0.99),
+            ankle_delta: sub(new_to.0, old_to.0),
+            turn_delta,
+            basis_to,
+        }
+    }
+
+    fn share(self, u: f32) -> f32 {
+        if u <= self.from_u {
+            0.0
+        } else {
+            ease((u - self.from_u) / (1.0 - self.from_u).max(1e-4))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct SwingCurve {
     from: Vec3,
@@ -79,6 +116,8 @@ pub(crate) struct SwingCurve {
     contact_turn: TurnBlend,
     pub(crate) direction: TurnBlend,
     forward_fit: Option<(Vec3, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reaim: Option<ReaimShift>,
 }
 
 impl SwingCurve {
@@ -102,6 +141,7 @@ impl SwingCurve {
             contact_turn: TurnBlend::new(from.1, to.1),
             direction,
             forward_fit: None,
+            reaim: None,
         }
     }
 
@@ -110,13 +150,42 @@ impl SwingCurve {
         self.forward_fit = Some((forward, dot(sub(to, self.from), forward)));
     }
 
+    pub(crate) fn with_reaim(
+        mut self,
+        from_u: f32,
+        old_to: (Vec3, Turn),
+        new_to: (Vec3, Turn),
+        basis_to: Turn,
+    ) -> Self {
+        self.reaim = Some(ReaimShift::new(from_u, old_to, new_to, basis_to));
+        self
+    }
+
+    pub(crate) fn direction_at(self, u: f32) -> Turn {
+        let base = self.direction.at(u);
+        if let Some(reaim) = self.reaim {
+            let s = reaim.share(u);
+            if s > 0.0 {
+                return slerp(base, reaim.basis_to, s);
+            }
+        }
+        base
+    }
+
     pub(crate) fn at(self, shoe: &Shoe, u: f32, clearance: Clearance) -> (Vec3, Turn) {
         let ankle = self.ankle(shoe, u, clearance);
         let (a, b, share) = Shoe::frames(&shoe.swing, u);
         let raw = slerp(a.turn, b.turn, share);
         let [x, y, z, w] = self.capture_turn.at(u);
         let roll = turn_after([-x, -y, -z, w], raw);
-        (ankle, turn_after(self.contact_turn.at(u), roll))
+        let mut turn = turn_after(self.contact_turn.at(u), roll);
+        if let Some(reaim) = self.reaim {
+            let s = reaim.share(u);
+            if s > 0.0 {
+                turn = turn_after(slerp(UPRIGHT, reaim.turn_delta, s), turn);
+            }
+        }
+        (ankle, turn)
     }
 
     pub(crate) fn ankle(self, shoe: &Shoe, u: f32, clearance: Clearance) -> Vec3 {
@@ -162,6 +231,12 @@ impl SwingCurve {
             ankle[2] = point(slowed)[2];
         }
         ankle[2] += clearance.at(u);
+        if let Some(reaim) = self.reaim {
+            let s = reaim.share(u);
+            if s > 0.0 {
+                ankle = add(ankle, reaim.ankle_delta.map(|x| x * s));
+            }
+        }
         ankle
     }
 }
@@ -177,6 +252,9 @@ pub(crate) fn sole_samples(quad: [Vec3; 4]) -> impl Iterator<Item = Vec3> {
 }
 
 pub(crate) fn shoe_contact(shoe: &Shoe, ratio: Vec3, plant: &Plant, phase: f32) -> (Vec3, Turn) {
+    if let Some(override_pose) = plant.override_pose {
+        return override_pose;
+    }
     if phase < 0.0 || plant.level {
         return (plant.ankle, turn_after(plant.basis, shoe.idle.turn));
     }
@@ -291,6 +369,36 @@ pub(crate) fn heading(front: Vec3, direction: Vec3, fallback: Turn) -> Turn {
             direction[1].atan2(direction[0]) - front[1].atan2(front[0]),
         )
     }
+}
+
+pub(crate) fn horizontal_unit(v: Vec3) -> Vec3 {
+    let len = v[0].hypot(v[1]);
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, 0.0]
+    } else {
+        [0.0; 3]
+    }
+}
+
+pub(crate) fn signed_yaw_delta(from: Vec3, to: Vec3) -> f32 {
+    let a = horizontal_unit(from);
+    let b = horizontal_unit(to);
+    if a == [0.0; 3] || b == [0.0; 3] {
+        return 0.0;
+    }
+    let cos = dot(a, b).clamp(-1.0, 1.0);
+    let sin = a[0] * b[1] - a[1] * b[0];
+    if sin.abs() < 1e-6 && cos < -0.9999 {
+        std::f32::consts::PI
+    } else {
+        sin.atan2(cos)
+    }
+}
+
+pub(crate) fn rotate_horizontal(dir: Vec3, angle: f32) -> Vec3 {
+    let d = horizontal_unit(dir);
+    let (s, c) = angle.sin_cos();
+    [c * d[0] - s * d[1], s * d[0] + c * d[1], 0.0]
 }
 
 pub(crate) fn ease(value: f32) -> f32 {
