@@ -15,8 +15,8 @@ use rendom_core::math::Vec3;
 use rendom_core::{Error, PieceRest};
 use rendom_geometry::RasterData;
 use rendom_gpu::{
-    BlendMode, ClearColor, CompareOp, Device, Format, GraphicsPipeline, GraphicsPipelineDesc,
-    ImageDesc, Kernel,
+    BlendMode, Buffer, ClearColor, CompareOp, Device, Format, GraphicsPipeline,
+    GraphicsPipelineDesc, ImageDesc, Kernel, Memory,
 };
 use rendom_graph::{BufferId, DrawBuilder, Graph as Passes};
 use rendom_look::{Look, with_library};
@@ -186,6 +186,8 @@ pub(super) struct Surfaces {
     lod_cmds_scratch: Vec<DrawIndexedIndirectCommand>,
     /// Reusable CPU scratch for per-meshlet draw metadata (`row`, `first_corner`, `first_prim`, 16 B/meshlet).
     lod_meta_scratch: Vec<MeshletDrawMeta>,
+    lod_cmd_staging: Vec<Buffer>,
+    lod_meta_staging: Vec<Buffer>,
     wire_resolve: Option<Kernel>,
 }
 
@@ -755,6 +757,8 @@ impl Surfaces {
                 last_lod_stats: FastLodStats::default(),
                 lod_cmds_scratch: Vec::new(),
                 lod_meta_scratch: Vec::new(),
+                lod_cmd_staging: Vec::new(),
+                lod_meta_staging: Vec::new(),
                 wire_resolve: None,
             },
             piece_values,
@@ -919,8 +923,9 @@ impl Surfaces {
         &mut self,
         passes: &mut Passes,
         data: &FrameData<'_>,
+        gpu: &Device,
         hidden_diagnostics: bool,
-    ) -> Rasterized {
+    ) -> Result<Rasterized, Error> {
         let FrameData {
             moment,
             raster,
@@ -1299,16 +1304,13 @@ impl Surfaces {
         }
 
         // Upload compact indirect draw commands + draw metadata (~36 B/selected meshlet, zero triangle gathering!).
-        let lod_indirect_bufs: Option<(BufferId, BufferId)> = if !self.lod_cmds_scratch.is_empty() {
-            let cmd_bytes = size_of_val(self.lod_cmds_scratch.as_slice()) as u64;
-            let cmd_cap = cmd_bytes.next_power_of_two().max(64 * 1024);
-            let cmd_buf = passes.temp_buffer("lod indirect cmds", cmd_cap);
-            passes.upload(cmd_buf, &self.lod_cmds_scratch);
-
-            let meta_bytes = size_of_val(self.lod_meta_scratch.as_slice()) as u64;
-            let meta_cap = meta_bytes.next_power_of_two().max(64 * 1024);
-            let meta_buf = passes.temp_buffer("lod draw meta", meta_cap);
-            passes.upload(meta_buf, &self.lod_meta_scratch);
+        let lod_indirect_bufs = if !self.lod_cmds_scratch.is_empty() {
+            let cmd_buf = stage_lod_stream(
+                passes, gpu, "lod indirect cmds", &mut self.lod_cmd_staging, &self.lod_cmds_scratch,
+            )?;
+            let meta_buf = stage_lod_stream(
+                passes, gpu, "lod draw meta", &mut self.lod_meta_staging, &self.lod_meta_scratch,
+            )?;
             Some((cmd_buf, meta_buf))
         } else {
             None
@@ -1658,7 +1660,7 @@ impl Surfaces {
         }
         rp.finish();
 
-        Rasterized { cam, vis_ms, pyramid }
+        Ok(Rasterized { cam, vis_ms, pyramid })
     }
 
     pub(super) fn resolve_surfaces(
@@ -1955,4 +1957,40 @@ impl Surfaces {
             );
         }
     }
+}
+
+fn stage_lod_stream<T: bytemuck::NoUninit>(
+    passes: &mut Passes,
+    gpu: &Device,
+    name: &str,
+    staging: &mut Vec<Buffer>,
+    data: &[T],
+) -> Result<BufferId, Error> {
+    let _phase = rendom_graph::start_trace::scope(rendom_graph::start_trace::Phase::Upload);
+    let bytes = size_of_val(data) as u64;
+    let capacity = bytes.next_power_of_two().max(64 * 1024);
+    // The graph and in-flight submission hold clones of sources that can still be read.
+    let slot = if let Some(slot) = staging
+        .iter()
+        .position(|buffer| !buffer.is_shared() && buffer.size() >= bytes)
+    {
+        slot
+    } else {
+        let fresh = gpu
+            .buffer(&format!("{name} staging"), capacity, Memory::Upload)
+            .map_err(of_card)?;
+        if let Some(slot) = staging.iter().position(|buffer| !buffer.is_shared()) {
+            staging[slot] = fresh;
+            slot
+        } else {
+            staging.push(fresh);
+            staging.len() - 1
+        }
+    };
+    let source = &staging[slot];
+    source.write(0, data).map_err(of_card)?;
+    let source = passes.buffer(source);
+    let destination = passes.temp_buffer(name, capacity);
+    passes.copy_buffer_prefix(source, destination, bytes);
+    Ok(destination)
 }
