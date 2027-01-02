@@ -1,8 +1,8 @@
+#include "fast_args.slang"
 #include "bounce_samples.slang"
 #include "fast_gbuf.slang"
 
 RWStructuredBuffer<BounceSample> bounce_out;
-StructuredBuffer<FastHit> hits;
 #if BOUNCE_FILTER
 #define SHADOW_PARAMS_ONLY 1
 #include "fast_shadows.slang"
@@ -11,18 +11,11 @@ StructuredBuffer<BounceSample> bounce_in;
 #include "fog.slang"
 #include "fast_shadows.slang"
 #include "sky_probe.slang"
-StructuredBuffer<FastShown> shown;
-StructuredBuffer<LookStage> stage;
-StructuredBuffer<Lamp> lamps;
-StructuredBuffer<Spot> spots;
 #if TRACE_SURFACE_BOUNCE
 #include "water_reflection.slang"
 #endif
 #if USE_LIGHT_GRID
 #include "light_grid.slang"
-#endif
-#if MESHES
-StructuredBuffer<uint> face_normals;
 #endif
 
 #include "hit_contact.slang"

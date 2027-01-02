@@ -289,3 +289,230 @@ fn progressive_final_matches_the_still_and_stops_at_a_cancelled_checkpoint() {
     assert_eq!(mismatch, None);
     assert_eq!(rgb.len(), expected.len());
 }
+
+fn metal_highest_buffer(msl: &str) -> Option<u32> {
+    msl.split("[[buffer(")
+        .skip(1)
+        .filter_map(|attr| attr.split_once(')')?.0.trim().parse::<u32>().ok())
+        .max()
+}
+
+fn check_metal_buffer_limit(
+    compiler: &rendom_shader::Compiler,
+    label: &str,
+    source: &rendom_shader::ShaderSource,
+) -> Result<(rendom_shader::Shader, Option<u32>), String> {
+    let shader = compiler
+        .compile(source)
+        .map_err(|e| format!("{label}: Metal Slang compile failed: {e}"))?;
+    let msl = shader
+        .metal_source()
+        .ok_or_else(|| format!("{label}: missing Metal source"))?;
+    let highest = metal_highest_buffer(msl);
+    if let Some(slot) = highest
+        && slot > 30
+    {
+        return Err(format!(
+            "{label}: Metal highest buffer index is {slot}, exceeding Apple's 0..=30 direct limit"
+        ));
+    }
+    Ok((shader, highest))
+}
+
+#[test]
+fn fast_shaders_stay_within_metals_30_buffer_limit() {
+    use rendom_look::with_library;
+    use rendom_shader::{Compiler, ParamKind, ShaderSource, Target};
+
+    let compiler = Compiler::new()
+        .include_dir(rendom_core::SLANG_FOLDER)
+        .include_dir(rendom_motion::SLANG_FOLDER)
+        .target(Target::Metal);
+
+    // Prove the guard itself catches an overflowing shader (>= 31 direct buffers).
+    let mut overflow = String::new();
+    for i in 0..31 {
+        overflow.push_str(&format!("StructuredBuffer<uint> b{i};\n"));
+    }
+    overflow.push_str("RWStructuredBuffer<uint> out_buf;\n");
+    overflow.push_str("[shader(\"compute\")] [numthreads(1,1,1)] void main() { uint s = 0u;\n");
+    for i in 0..31 {
+        overflow.push_str(&format!("  s += b{i}[0];\n"));
+    }
+    overflow.push_str("  out_buf[0] = s;\n}\n");
+    let err = check_metal_buffer_limit(
+        &compiler,
+        "planted-overflow",
+        &ShaderSource::text("metal_overflow_guard.slang", overflow),
+    )
+    .expect_err("32 direct buffers must be rejected");
+    assert!(err.contains("31"), "{err}");
+
+    let fast = |file: &str| with_library(ShaderSource::file(format!("<rendom>/render/fast/{file}")));
+
+    // Worst-case Fast shader combinations (heavy feature flags enabled together).
+    let shade_all = fast("shade.slang")
+        .include_dir(rendom_dust::SLANG_FOLDER)
+        .define("MESHES", 1)
+        .define("SKINS", 1)
+        .define("CUTS", 1)
+        .define("KEY_SHAFT_GRID", 1)
+        .define("COLD_COLUMNS", 1)
+        .define("WATER_REFLECTION", 1)
+        .define("CLEAR_SCREEN_TRACE", 1)
+        .define("SOFT_SHADOWS", 1)
+        .define("FROXEL_SPOT_BEAMS", 1)
+        .define("USE_LIGHT_GRID", 1)
+        .define("FOLIAGE_COVERAGE", 1)
+        .define("COPY_BITS", 1)
+        .define("SHAPES", 1)
+        .define("SHAFTS", 0)
+        .define("REFLECTED_LAYER_FOG", 0)
+        .define("FILM_LIGHT", 0)
+        .define("FILM_AIR", 0)
+        .define("SEPARATE_AREA", 0);
+
+    let cases: Vec<(&str, ShaderSource)> = vec![
+        ("shade primary (all features + points)", shade_all.clone().define("POINTS", 1).define("EDGE_PASS", 0)),
+        ("shade edge (all features)", shade_all.define("EDGE_PASS", 1)),
+        (
+            "shade primary (sharp mirrors + rules 2)",
+            fast("shade.slang")
+                .define("MESHES", 1)
+                .define("SKINS", 1)
+                .define("CUTS", 1)
+                .define("SOFT_SHADOWS", 1)
+                .define("FROXEL_SPOT_BEAMS", 1)
+                .define("USE_LIGHT_GRID", 1)
+                .define("FOLIAGE_COVERAGE", 1)
+                .define("SHARP_MIRRORS", 1)
+                .define("RULES_TWO", 1)
+                .define("COPY_BITS", 1)
+                .define("SHAPES", 1)
+                .define("SHAFTS", 0)
+                .define("REFLECTED_LAYER_FOG", 0)
+                .define("FILM_LIGHT", 0)
+                .define("FILM_AIR", 0)
+                .define("SEPARATE_AREA", 0)
+                .define("EDGE_PASS", 0),
+        ),
+        (
+            "mirror (all reflection features)",
+            fast("mirror.slang")
+                .define("SHAFTS", 0)
+                .define("SHAPES", 1)
+                .define("REFLECTED_LAYER_FOG", 0)
+                .define("FILM_LIGHT", 0)
+                .define("FILM_AIR", 0)
+                .define("EDGE_PASS", 0)
+                .define("HAS_OVERPAINT", 0)
+                .define("STYLE_OVERPAINT", 0)
+                .define("REFLECTED_FILM_SURFACES", 0)
+                .define("REFLECTED_CLOUD_SHADOW", 0)
+                .define("MESHES", 1)
+                .define("SKINS", 1)
+                .define("PATTERNS", 1)
+                .define("FOLIAGE_COVERAGE", 1)
+                .define("SOFT_SHADOWS", 1)
+                .define("MIRROR_WATER_HIT", 1)
+                .define("TRACE_SURFACE_BOUNCE", 1)
+                .define("CUTS", 1)
+                .define("COPY_BITS", 1)
+                .define("USE_LIGHT_GRID", 1),
+        ),
+        (
+            "bounce_columns trace (all features)",
+            fast("bounce_columns.slang")
+                .define("TRACE_SURFACE_BOUNCE", 1)
+                .define("USE_LIGHT_GRID", 1)
+                .define("MESHES", 1)
+                .define("CUTS", 1)
+                .define("COPY_BITS", 1)
+                .define("BOUNCE_FILTER", 0),
+        ),
+        (
+            "bounce_columns filter",
+            fast("bounce_columns.slang").define("BOUNCE_FILTER", 1),
+        ),
+        (
+            "bounce_tints",
+            fast("bounce_tints.slang").define("BUILD_BOUNCE_TINTS", 1),
+        ),
+        (
+            "resolve_hits (meshes + skins + lod + copies)",
+            fast("resolve_hits.slang")
+                .define("MESHES", 1)
+                .define("SKINS", 1)
+                .define("PATTERNS", 0)
+                .define("LOD_MESHLETS", 1)
+                .define("LOD_PARTS", 0)
+                .define("COPY_BITS", 1),
+        ),
+        (
+            "surface_fast (meshes + patterns + lod + copies)",
+            fast("surface_fast.slang")
+                .define("MESHES", 1)
+                .define("PATTERNS", 1)
+                .define("LOD_MESHLETS", 1)
+                .define("LOD_PARTS", 1)
+                .define("COPY_BITS", 1)
+                .define("FAMILY", 7)
+                .define("SHAPES", 1)
+                .define("FAMILY_NUMBER", "1001u")
+                .define("EDGE_PASS", 0),
+        ),
+        (
+            "soft_shadow_grid (meshes + cuts + copies + coverage)",
+            fast("soft_shadow_grid.slang")
+                .define("MESHES", 1)
+                .define("CUTS", 1)
+                .define("COPY_BITS", 1)
+                .define("FILTER_GRID", 0)
+                .define("AREA_COVERAGE", 1),
+        ),
+        (
+            "light_grid_bake",
+            fast("light_grid_bake.slang")
+                .define("MESHES", 1)
+                .define("CUTS", 1)
+                .define("COPY_BITS", 1),
+        ),
+    ];
+
+    let mut fast_args_layout = None;
+    for (label, source) in &cases {
+        let (shader, highest) =
+            check_metal_buffer_limit(&compiler, label, source).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            highest.is_some(),
+            "{label}: expected at least one Metal buffer parameter"
+        );
+        if *label == "bounce_tints" {
+            let msl = shader.metal_source().unwrap();
+            assert!(
+                !msl.contains("packed_uint4"),
+                "bounce_tints must use scalar uint atomics, not uint4 vectors"
+            );
+            assert!(msl.contains("atomic_fetch_add_explicit"), "{msl}");
+        }
+        if label.starts_with("shade ")
+            || label.starts_with("mirror ")
+            || label.starts_with("bounce_columns ")
+        {
+            let pb = shader
+                .layout
+                .param("fast_args")
+                .unwrap_or_else(|| panic!("{label}: missing shared fast_args ParameterBlock"));
+            assert_eq!(pb.kind, ParamKind::Constants { size: 376 }, "{label}");
+            assert_eq!(pb.fields.len(), 47, "{label}");
+            if let Some((prev_label, prev_fields)) = &fast_args_layout {
+                assert_eq!(
+                    &pb.fields, prev_fields,
+                    "{label} fast_args layout differs from {prev_label}"
+                );
+            } else {
+                fast_args_layout = Some((*label, pb.fields.clone()));
+            }
+        }
+    }
+}

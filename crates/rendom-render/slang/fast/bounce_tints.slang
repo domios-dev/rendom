@@ -1,3 +1,5 @@
+#ifndef RENDOM_BOUNCE_TINTS
+#define RENDOM_BOUNCE_TINTS
 #include "look.slang"
 #include "fast_gbuf.slang"
 
@@ -17,11 +19,19 @@ uint bounceObject(StructuredBuffer<Named> names, uint object)
 
 static const float BOUNCE_TINT_SCALE = 1024.0;
 
+// Each row keeps the same 16-byte layout (4 consecutive uints) so atomic adds
+// address scalar uint elements rather than vector components (forbidden in MSL).
+uint4 bounceTintRow(StructuredBuffer<uint> tints, uint row)
+{
+    uint base = 4u * row;
+    return uint4(tints[base], tints[base + 1u], tints[base + 2u], tints[base + 3u]);
+}
+
 #if BUILD_BOUNCE_TINTS
 StructuredBuffer<FastHit> hits;
 StructuredBuffer<FastShown> shown;
 StructuredBuffer<Named> names;
-RWStructuredBuffer<uint4> bounce_tints;
+RWStructuredBuffer<uint> bounce_tints;
 
 [shader("compute")] [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -38,13 +48,14 @@ void main(uint3 id : SV_DispatchThreadID)
     Skin skin = skin_of(fastUnpackShown(shown[at]));
     uint3 colour = uint3(clamp(skin.colour, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
     uint3 glow = uint3(clamp(skin.glow, 0.0, 8.0) * BOUNCE_TINT_SCALE + 0.5);
-    uint row = 2u * object;
-    InterlockedAdd(bounce_tints[row].x, colour.x);
-    InterlockedAdd(bounce_tints[row].y, colour.y);
-    InterlockedAdd(bounce_tints[row].z, colour.z);
-    InterlockedAdd(bounce_tints[row].w, 1u);
-    InterlockedAdd(bounce_tints[row + 1u].x, glow.x);
-    InterlockedAdd(bounce_tints[row + 1u].y, glow.y);
-    InterlockedAdd(bounce_tints[row + 1u].z, glow.z);
+    uint base = 8u * object;
+    InterlockedAdd(bounce_tints[base], colour.x);
+    InterlockedAdd(bounce_tints[base + 1u], colour.y);
+    InterlockedAdd(bounce_tints[base + 2u], colour.z);
+    InterlockedAdd(bounce_tints[base + 3u], 1u);
+    InterlockedAdd(bounce_tints[base + 4u], glow.x);
+    InterlockedAdd(bounce_tints[base + 5u], glow.y);
+    InterlockedAdd(bounce_tints[base + 6u], glow.z);
 }
+#endif
 #endif

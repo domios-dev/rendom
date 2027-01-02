@@ -2,7 +2,9 @@
 #ifndef RENDOM_NAMED
 #define RENDOM_NAMED
 #include "look.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<Named> named;
+#endif
 
 bool find(uint object, out Named n)
 {

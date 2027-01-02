@@ -417,3 +417,63 @@ fn only_a_table_that_is_read_place_by_place_leaves_the_program() {
     assert_eq!(tables(256, "uint t[256] = T; t[at] = 1; o[i.x] = t[at + 1];"), None);
     assert_eq!(tables(256, "uint t[256] = T; if (at > 3) t = { }; o[i.x] = t[at + 1];"), None);
 }
+
+#[test]
+fn parameter_block_flattens_live_fields_on_vulkan_and_packs_on_metal() {
+    let f = Film::new();
+    let text = r#"
+struct SharedArgs {
+    StructuredBuffer<uint> used_a;
+    StructuredBuffer<uint> unused_b;
+    StructuredBuffer<uint> used_c;
+};
+ParameterBlock<SharedArgs> shared_args;
+RWStructuredBuffer<uint> out_buf;
+
+[shader("compute")] [numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    out_buf[0] = shared_args.used_a[0] + shared_args.used_c[0];
+}
+"#;
+    let source = ShaderSource::text("pb_contract.slang", text);
+
+    let vk = f.compiler().compile(&source).unwrap();
+    let names: Vec<_> = vk
+        .layout
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.set, p.binding))
+        .collect();
+    assert!(names.contains(&("used_a", 1, 0)), "{names:?}");
+    assert!(names.contains(&("used_c", 1, 2)), "{names:?}");
+    assert!(names.contains(&("out_buf", 0, 0)), "{names:?}");
+    assert!(
+        vk.layout.param("unused_b").is_none(),
+        "dead ParameterBlock fields must not appear in Vulkan layout: {names:?}"
+    );
+    assert!(vk.layout.param("shared_args").is_none());
+
+    let mtl = f
+        .compiler()
+        .target(rendom_shader::Target::Metal)
+        .compile(&source)
+        .unwrap();
+    let block = mtl
+        .layout
+        .param("shared_args")
+        .expect("Metal layout keeps the ParameterBlock");
+    assert_eq!(block.kind, rendom_shader::ParamKind::Constants { size: 24 });
+    let offsets: Vec<_> = block
+        .fields
+        .iter()
+        .map(|field| (field.name.as_str(), field.offset, field.size))
+        .collect();
+    assert_eq!(
+        offsets,
+        [("used_a", 0, 8), ("unused_b", 8, 8), ("used_c", 16, 8)]
+    );
+    let msl = mtl.metal_source().unwrap();
+    assert!(msl.contains("[[buffer(0)]]"), "{msl}");
+    assert!(msl.contains("[[buffer(1)]]"), "{msl}");
+    assert!(!msl.contains("[[buffer(2)]]"), "{msl}");
+}

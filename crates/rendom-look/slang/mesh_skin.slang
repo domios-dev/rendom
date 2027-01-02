@@ -1,13 +1,7 @@
 // What a file of triangles says of its own surface: colours, roughness, glow, and pictures by uv. `skins` tells for each
 // pixel which triangle its ray has met; the geometry writes it beside the hits.
-#ifndef RENDOM_MESH_SKIN
-#define RENDOM_MESH_SKIN
-#include "rest.slang"
-#include "mesh.slang"
-StructuredBuffer<uint2> skins;          // the triangle, and the shares of its second and third corner in 16 bits each
-StructuredBuffer<uint3> mesh_triangles;
-StructuredBuffer<float3> mesh_corners;
-
+#ifndef RENDOM_MESH_SKIN_TYPES
+#define RENDOM_MESH_SKIN_TYPES
 // `src/simple/skins.rs` of rendom-render writes these.
 struct MeshSkin
 {
@@ -37,11 +31,23 @@ struct MeshMaterial
     MeshPaint normals;
     float normal_scale;
 };
+#endif
+
+#if !RENDOM_TYPES_ONLY
+#ifndef RENDOM_MESH_SKIN
+#define RENDOM_MESH_SKIN
+#include "rest.slang"
+#include "mesh.slang"
+#ifndef RENDOM_FAST_ARGS
+StructuredBuffer<uint2> skins;          // the triangle, and the shares of its second and third corner in 16 bits each
+StructuredBuffer<uint3> mesh_triangles;
+StructuredBuffer<float3> mesh_corners;
 StructuredBuffer<MeshSkin> mesh_skins;  // one for each mesh, as `meshes`
 StructuredBuffer<MeshPart> mesh_parts;
 StructuredBuffer<MeshMaterial> mesh_materials;
 StructuredBuffer<float2> mesh_uv;
 StructuredBuffer<uint> mesh_texels;
+#endif
 static const uint NO_UV = 0xffffffffu;
 
 // The part a triangle belongs to: the last one that begins at it or before it.
@@ -177,7 +183,9 @@ float3 meshMappedNormal(Hit hit, uint3 t, MeshUv uv, MeshMaterial material)
 }
 
 #if HAS_OVERPAINT
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<MeshPaint> mesh_overpaints;
+#endif
 
 float4 mesh_dot_rgba_pm(MeshPaint p, uint first, int2 size, int2 at)
 {
@@ -228,5 +236,6 @@ float3 overpaint_srgb_to_linear(float3 s)
 {
     return select(s <= 0.04045, s / 12.92, pow((s + 0.055) / 1.055, 2.4));
 }
+#endif
 #endif
 #endif

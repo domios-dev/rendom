@@ -1,11 +1,69 @@
 //! One addition to what Slang writes, because Slang has no option for it.
 
+use std::collections::{HashMap, HashSet};
+
 const VERSION_1_4: u32 = 0x0001_0400;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_EXECUTION_MODE: u32 = 16;
 const OP_CAPABILITY: u32 = 17;
 const OP_TYPE_FLOAT: u32 = 22;
+const OP_DECORATE: u32 = 71;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const SIGNED_ZERO_INF_NAN_PRESERVE: (u32, u32) = (4466, 4461); // capability, execution mode
+
+/// `(set, binding)` pairs statically referenced by an entry point in a SPIR-V 1.4+ module.
+pub(crate) fn used_bindings(words: &[u32]) -> HashSet<(u32, u32)> {
+    let mut used = HashSet::new();
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return used;
+    }
+    let mut interface = HashSet::new();
+    let mut sets = HashMap::new();
+    let mut bindings = HashMap::new();
+    let mut at = 5;
+    while at < words.len() {
+        let length = (words[at] >> 16) as usize;
+        let Some(op) = words.get(at..at + length).filter(|op| !op.is_empty()) else {
+            break;
+        };
+        at += length;
+        match op[0] & 0xffff {
+            OP_ENTRY_POINT if op.len() > 3 => {
+                // Skip null-terminated UTF-8 entry name words to reach the interface variable IDs.
+                let mut i = 3;
+                while i < op.len() {
+                    let w = op[i];
+                    i += 1;
+                    if (w & 0xff) == 0
+                        || (w & 0xff00) == 0
+                        || (w & 0xff_0000) == 0
+                        || (w & 0xff00_0000) == 0
+                    {
+                        break;
+                    }
+                }
+                interface.extend(op[i..].iter().copied());
+            }
+            OP_DECORATE if op.len() >= 4 => match op[2] {
+                DECORATION_BINDING => {
+                    bindings.insert(op[1], op[3]);
+                }
+                DECORATION_DESCRIPTOR_SET => {
+                    sets.insert(op[1], op[3]);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for id in interface {
+        if let (Some(&set), Some(&binding)) = (sets.get(&id), bindings.get(&id)) {
+            used.insert((set, binding));
+        }
+    }
+    used
+}
 
 /// Tells the driver that infinities and NaN count, for every width of float in the module. Without it the driver may
 /// assume that they never occur: it leaves out a write it can prove to be one, and takes `x * 0` and `x - x` for 0.

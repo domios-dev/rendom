@@ -1,3 +1,5 @@
+#ifndef RENDOM_BOUNCE_SAMPLES
+#define RENDOM_BOUNCE_SAMPLES
 #include "look.slang"
 #include "tiles.slang"
 
@@ -59,3 +61,4 @@ float bounceWeight(BounceGuide sample, uint object, float distance, float3 norma
     float above = abs(sample.plane - plane) / (0.012 + 0.5 * frame.pixel * distance + curve);
     return (1.0 - smoothstep(0.28, 1.0, above)) * aligned;
 }
+#endif

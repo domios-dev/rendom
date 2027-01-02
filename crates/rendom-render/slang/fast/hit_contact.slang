@@ -80,7 +80,7 @@ float3 ambientProbe(LookStage st, Hit h, Skin skin, uint packed_face, uint2 cell
                         float3 hit_albedo = float3(0.5);
                         if (obj < frame.objects)
                         {
-                            uint4 samp = bounce_tints[2u * obj];
+                            uint4 samp = bounceTintRow(bounce_tints, 2u * obj);
                             if (samp.w != 0u)
                             {
                                 hit_albedo = float3(samp.xyz) * rcp(BOUNCE_TINT_SCALE * float(samp.w));

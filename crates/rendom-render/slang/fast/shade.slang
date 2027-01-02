@@ -1,5 +1,6 @@
 // Single-pass fused stylized shading + 1-ray hardware VK_KHR_ray_query shadows +
 // deterministic active lamps + filtered indirect light + sky + drifting air.fog.
+#include "fast_args.slang"
 #include "fog.slang"
 #include "edges.slang"
 #include "screen_rim.slang"
@@ -9,11 +10,8 @@
 ConstantBuffer<FoliageCam> foliage_cam;
 Texture2D<float> foliage_depth;
 #endif
-#if MESHES
-StructuredBuffer<uint> face_normals;
-#if SKINS
+#if MESHES && SKINS
 #include "mesh_skin.slang"
-#endif
 #endif
 #if FILM_LIGHT
 #include "film_light.slang"
@@ -46,11 +44,9 @@ StructuredBuffer<ShaftColumn> shaft_columns;
 #if USE_LIGHT_GRID
 #include "light_grid.slang"
 #endif
-StructuredBuffer<Spot> spots;
 #include "froxel_read.slang"
 bool hasFroxelAir() { return (sparams.edge_mode & 8u) != 0u; }
 #include "bounce_samples.slang"
-StructuredBuffer<BounceSample> bounce_columns;
 #if COLD_COLUMNS
 #include "cold_columns.slang"
 StructuredBuffer<ColdColumn> cold_columns;
@@ -89,14 +85,9 @@ ColdColumn cold_for(uint2 pixel, float depth)
 
 #include "fog_halo.slang"
 
-StructuredBuffer<FastHit> hits;
 #if EDGE_PASS
 StructuredBuffer<FastHit> primary_hits;
 #endif
-StructuredBuffer<FastShown> shown;
-StructuredBuffer<PieceNow> now;
-StructuredBuffer<LookStage> stage;
-StructuredBuffer<Lamp> lamps;
 
 float3 screenRimFast(Far rim, Hit h, uint2 pixel, StructuredBuffer<FastHit> image_hits, uint surface_flags)
 {
@@ -217,19 +208,15 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
 
 #include "hit_area_emitters.slang"
 
-StructuredBuffer<Brief> briefs;
-StructuredBuffer<Cluster> clusters;
 #if SHARP_MIRRORS && !LIGHT_VIEW && !AREA_SAMPLE_PASS
 RWStructuredBuffer<float> mirror_camera_air;
 #endif
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
-StructuredBuffer<uint> edge_pixels;
 #if !AREA_SAMPLE_PASS
 RWStructuredBuffer<float3> out_light;
 #endif
 #else
-StructuredBuffer<uint> msaa_meta;
 #if !AREA_SAMPLE_PASS
 StructuredBuffer<float3> edge_light;
 #if POINTS

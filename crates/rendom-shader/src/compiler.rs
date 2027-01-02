@@ -1,7 +1,7 @@
 use crate::cache::{self, Version};
 use crate::engine::{self, LIBRARY};
 use crate::slang::{self, Input};
-use crate::spirv::keep_infinities;
+use crate::spirv::{keep_infinities, used_bindings};
 use crate::statics::{find_static, statics_from_zero};
 use crate::tables::{Tables, tables_to_buffer};
 use crate::{
@@ -478,7 +478,15 @@ impl Compiler {
             }
             return Err(error);
         }
-        let layout = Layout::read(&out.reflection, &s.entry, &s.path, s.stage, self.target)?;
+        let used = (self.target == Target::Vulkan).then(|| used_bindings(&out.spirv));
+        let layout = Layout::read(
+            &out.reflection,
+            &s.entry,
+            &s.path,
+            s.stage,
+            self.target,
+            used.as_ref(),
+        )?;
         let code = match self.target {
             Target::Vulkan => Code::Spirv(keep_infinities(&out.spirv).ok_or_else(|| {
                 Error::new(

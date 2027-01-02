@@ -3,9 +3,8 @@
 // Uses the precomputed coverage-preserving mip pyramid in `cut_dots` (built by `rendom-geometry`),
 // with a coarse-level resolution floor so distant leaf/grass cards keep their silhouette instead
 // of collapsing to a uniform semi-opaque box.
-#ifndef RENDOM_FAST_CUTS
-#define RENDOM_FAST_CUTS
-
+#ifndef RENDOM_FAST_CUTS_TYPES
+#define RENDOM_FAST_CUTS_TYPES
 struct CutMesh
 {
     uint first_triangle;     // of this mesh among those of all
@@ -28,6 +27,11 @@ struct CutPart
     uint2 size;
     uint beyond;             // two bits for u and two for v: 0 repeat, 1 mirror, 2 clamp
 };
+#endif
+
+#if !RENDOM_TYPES_ONLY
+#ifndef RENDOM_FAST_CUTS
+#define RENDOM_FAST_CUTS
 
 #if CUT_SET1
 #include "rendom/bindings.slang"
@@ -35,7 +39,7 @@ RENDOM_READ_BUFFER(CutMesh, cut_meshes, 1, 1);
 RENDOM_READ_BUFFER(CutPart, cut_parts, 2, 1);
 RENDOM_READ_BUFFER(float2, cut_uv, 4, 1);
 RENDOM_READ_BUFFER(uint, cut_dots, 3, 1);
-#else
+#elif !defined(RENDOM_FAST_ARGS)
 StructuredBuffer<CutMesh> cut_meshes;
 StructuredBuffer<CutPart> cut_parts;
 StructuredBuffer<float2> cut_uv;
@@ -115,8 +119,10 @@ CutPart cutFindPart(CutMesh c, uint mesh_tri)
 #if CUT_RAYS
 #include "rest.slang"
 #include "mesh.slang"
+#ifndef RENDOM_FAST_ARGS
 StructuredBuffer<uint3> cut_triangles;
 StructuredBuffer<float3> cut_corners;
+#endif
 
 float cutHash(float3 from, float3 way, uint row, uint tri)
 {
@@ -192,5 +198,6 @@ bool cutThereRay(uint inst_id, uint prim_idx, uint geom_idx, float2 shares,
     if (share >= 0.96) return true;
     return share > cutHash(ray_from, ray_way, row, tri);
 }
+#endif
 #endif
 #endif
