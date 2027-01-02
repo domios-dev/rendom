@@ -371,7 +371,9 @@ impl RasterSources {
         let vs_planes = shaders.compile(vs_planes_src)?;
         let fs_vis = shaders.compile(fs_vis_src)?;
         // The depth-only prototype has no consumers until the pyramid is recorded.
-        let hidden = if std::env::var("RENDOM_HIDDEN").as_deref() == Ok("depth") {
+        let hidden = if super::hidden::tests_enabled()
+            || std::env::var("RENDOM_HIDDEN").as_deref() == Ok("depth")
+        {
             Some(Hidden::compile(shaders, &vs_mesh, &vs_mesh_lod)?)
         } else {
             None
@@ -1288,20 +1290,20 @@ impl Surfaces {
 
         let lod_meshlets = raster.lod_meshlets;
         let forest_light = matches!(scene.film.forest, rendom_scene::Forest::Light);
-        let culled_instances = self
-            .instances
-            .as_ref()
-            .map(|inst| inst.record_cull(passes, camera, &cam, raster.now, forest_light));
-        if let Some(hidden) = &self.hidden {
-            hidden.record(
+        let pyramid = self.hidden.as_ref().and_then(|hidden| {
+            let depth = hidden.record(
                 passes,
                 raster,
                 &cam,
                 size,
                 lod_indirect_bufs,
                 &mut occluders,
-            );
-        }
+            )?;
+            hidden.pyramid(passes, depth, &cam, size)
+        });
+        let culled_instances = self.instances.as_ref().map(|inst| {
+            inst.record_cull(passes, camera, &cam, raster.now, forest_light, pyramid.as_ref())
+        });
 
         let vis_ms = passes.temp_image(
             "vis msaa",

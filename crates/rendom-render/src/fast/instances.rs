@@ -5,6 +5,7 @@
 //! clusters, 32-byte `CellHeader`) so `rendom grow` Morton-sorted tables, per-kind ground-plant
 //! distance fade, and far-cell micro-voxel LODs share one unified draw path.
 
+use super::hidden::{self, HiddenPyramid};
 use super::kernels::{NamedKernels, ShaderBatch};
 use super::surfaces::{DrawPush, KIND_MESH, RasterCam};
 use super::Bind;
@@ -172,6 +173,7 @@ pub(crate) struct FastInstances {
     k_reset: Kernel,
     k_cells: Kernel,
     k_instances: Kernel,
+    k_hidden: Option<(Kernel, Kernel)>,
     k_finalize: Kernel,
 }
 
@@ -617,6 +619,11 @@ impl BuiltInstances {
         batch.push("cull_reset", base.clone().define("MODE", 0).entry("cull_reset"));
         batch.push("cull_cells", base.clone().define("MODE", 1).entry("cull_cells"));
         batch.push("cull_instances", base.clone().define("MODE", 2).entry("cull_instances"));
+        if hidden::tests_enabled() {
+            let source = base.clone().define("HIDDEN_QUERY", 1);
+            batch.push("cull_hidden_cells", source.clone().define("MODE", 1).entry("cull_cells"));
+            batch.push("cull_hidden_instances", source.define("MODE", 2).entry("cull_instances"));
+        }
         batch.push("cull_finalize", base.define("MODE", 3).entry("cull_finalize"));
     }
 
@@ -626,6 +633,10 @@ impl BuiltInstances {
             k_reset: compiled.take("cull_reset"),
             k_cells: compiled.take("cull_cells"),
             k_instances: compiled.take("cull_instances"),
+            k_hidden: hidden::tests_enabled().then(|| (
+                compiled.take("cull_hidden_cells"),
+                compiled.take("cull_hidden_instances"),
+            )),
             k_finalize: compiled.take("cull_finalize"),
         }
     }
@@ -644,13 +655,14 @@ impl FastInstances {
     }
 
     /// Dispatches the 4-stage GPU spatial culler (`reset -> 192m/48m cells -> indirect instances -> finalize`).
-    pub(crate) fn record_cull(
+    pub(super) fn record_cull(
         &self,
         passes: &mut Passes,
         camera: &Camera,
         cam: &RasterCam,
         now: BufferId,
         forest_light: bool,
+        pyramid: Option<&HiddenPyramid>,
     ) -> CulledInstances {
         let d = &self.data;
         let params = build_cull_params(camera, cam, d, forest_light);
@@ -708,7 +720,10 @@ impl FastInstances {
             .write("far_cell_count", far_cell_count)
             .threads([reset_n, 1]);
 
-        Bind::new(passes, "cull copies cells", &self.k_cells)
+        let (cells_kernel, instances_kernel) = self.k_hidden.as_ref()
+            .filter(|_| pyramid.is_some())
+            .map_or((&self.k_cells, &self.k_instances), |(cells, instances)| (cells, instances));
+        let cell_pass = Bind::new(passes, "cull copies cells", cells_kernel)
             .constants("params", &params)
             .read("parents", parents)
             .read("cells", cells)
@@ -716,10 +731,15 @@ impl FastInstances {
             .write("work_items", work_items)
             .update("dispatch_args", dispatch_args)
             .write("far_cells", far_cells)
-            .update("far_cell_count", far_cell_count)
-            .threads([d.cell_count.max(1), 1]);
+            .update("far_cell_count", far_cell_count);
+        let cell_pass = if let Some(pyramid) = pyramid {
+            cell_pass.constants("hidden_camera", &pyramid.camera).read("hidden_depth", pyramid.depth)
+        } else {
+            cell_pass
+        };
+        cell_pass.threads([d.cell_count.max(1), 1]);
 
-        let inst_pass = Bind::new(passes, "cull copies instances", &self.k_instances)
+        let inst_pass = Bind::new(passes, "cull copies instances", instances_kernel)
             .constants("params", &params)
             .read("work_items", work_items)
             .read("cell_meta", cell_meta)
@@ -728,6 +748,11 @@ impl FastInstances {
             .read("now", now)
             .update("batch_counts", batch_counts)
             .write("visible_rows", visible_rows);
+        let inst_pass = if let Some(pyramid) = pyramid {
+            inst_pass.constants("hidden_camera", &pyramid.camera).read("hidden_depth", pyramid.depth)
+        } else {
+            inst_pass
+        };
         inst_pass.pass.dispatch_indirect(dispatch_args, 0);
 
         Bind::new(passes, "cull copies finalize", &self.k_finalize)

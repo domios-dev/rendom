@@ -1,11 +1,12 @@
 //! A private depth attachment for opaque occluders in the current picture.
 
+use super::Bind;
 use super::surfaces::{DrawPush, KIND_MESH, LodDrawPush, RasterCam};
 use crate::{error::of_card, shaders::Shaders};
 use rendom_core::math::rotate;
 use rendom_core::{Error, PieceRest};
 use rendom_geometry::RasterData;
-use rendom_gpu::{CompareOp, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc};
+use rendom_gpu::{CompareOp, Format, GraphicsPipeline, GraphicsPipelineDesc, ImageDesc, Kernel};
 use rendom_graph::{BufferId, DrawBuilder, Graph, ImageId};
 use rendom_mesh::DrawIndexedIndirectCommand;
 use rendom_shader::{Shader, Stage};
@@ -15,6 +16,52 @@ const MOST_OCCLUDERS: usize = 6;
 pub(super) struct Hidden {
     mesh: GraphicsPipeline,
     lod: GraphicsPipeline,
+    reduce: Option<(Kernel, Kernel)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+pub(super) struct HiddenCamera {
+    eye: [f32; 3],
+    near_z: f32,
+    forward: [f32; 3],
+    inv_half_x: f32,
+    right: [f32; 3],
+    inv_half_y: f32,
+    up: [f32; 3],
+    shift_x: f32,
+    shift_y: f32,
+    size: [u32; 2],
+    levels: u32,
+    offsets: [[u32; 4]; 4],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HiddenPyramid {
+    pub(super) camera: HiddenCamera,
+    pub(super) depth: BufferId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ReduceBase {
+    size: [u32; 2],
+    tiles_x: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ReduceLevel {
+    src_size: [u32; 2],
+    dst_size: [u32; 2],
+    src_offset: u32,
+    dst_offset: u32,
+    pad: [u32; 2],
+}
+
+pub(super) fn tests_enabled() -> bool {
+    std::env::var("RENDOM_HIDDEN").as_deref() == Ok("on")
 }
 
 #[derive(Clone, Copy)]
@@ -105,9 +152,88 @@ impl Hidden {
                 })
                 .map_err(of_card)
         };
-        Ok(Self {
-            mesh: make("fast.hidden.mesh", mesh)?,
-            lod: make("fast.hidden.lod", lod)?,
+        let mesh = make("fast.hidden.mesh", mesh)?;
+        let lod = make("fast.hidden.lod", lod)?;
+        let reduce = if tests_enabled() {
+            let source = shaders.engine("fast/hidden.slang");
+            let base = shaders.kernel(
+                &source
+                    .clone()
+                    .define("HIDDEN_REDUCE_BASE", 1)
+                    .entry("reduce_base"),
+            )?;
+            let level = shaders.kernel(
+                &source
+                    .define("HIDDEN_REDUCE_LEVEL", 1)
+                    .entry("reduce_level"),
+            )?;
+            Some((base, level))
+        } else {
+            None
+        };
+        Ok(Self { mesh, lod, reduce })
+    }
+
+    pub(super) fn pyramid(
+        &self,
+        passes: &mut Graph,
+        source: ImageId,
+        cam: &RasterCam,
+        size: [u32; 2],
+    ) -> Option<HiddenPyramid> {
+        let (base, level) = self.reduce.as_ref()?;
+        let mut dims = [size.map(|n| n.div_ceil(8)); 16];
+        let mut offsets = [[0u32; 4]; 4];
+        let mut levels = 1;
+        let mut words = dims[0][0] * dims[0][1];
+        while dims[levels - 1] != [1, 1] {
+            let next = dims[levels - 1].map(|n| n.div_ceil(2));
+            dims[levels] = next;
+            offsets[levels / 4][levels % 4] = words;
+            words += next[0] * next[1];
+            levels += 1;
+        }
+        let depth = passes.temp_buffer("occlusion pyramid", u64::from(words) * 4);
+        let params = ReduceBase {
+            size,
+            tiles_x: dims[0][0],
+            pad: 0,
+        };
+        Bind::new(passes, "occlusion pyramid base", base)
+            .constants("reduce", &params)
+            .read("occluder_depth", source)
+            .write("pyramid", depth)
+            .threads(size);
+        for i in 1..levels {
+            let offset = |index: usize| offsets[index / 4][index % 4];
+            let params = ReduceLevel {
+                src_size: dims[i - 1],
+                dst_size: dims[i],
+                src_offset: offset(i - 1),
+                dst_offset: offset(i),
+                pad: [0; 2],
+            };
+            Bind::new(passes, "occlusion pyramid levels", level)
+                .constants("reduce", &params)
+                .update("pyramid", depth)
+                .threads(dims[i]);
+        }
+        Some(HiddenPyramid {
+            depth,
+            camera: HiddenCamera {
+                eye: cam.eye,
+                near_z: cam.z_near,
+                forward: cam.forward,
+                inv_half_x: cam.inv_half_x,
+                right: cam.right,
+                inv_half_y: cam.inv_half_y,
+                up: cam.up,
+                shift_x: cam.shift_x,
+                shift_y: cam.shift_y,
+                size,
+                levels: levels as u32,
+                offsets,
+            },
         })
     }
 
