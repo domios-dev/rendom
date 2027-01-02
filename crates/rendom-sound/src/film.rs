@@ -371,25 +371,104 @@ impl Mix {
         Ok(Read::Samples(written))
     }
 
+    /// Replace the resolved cues and retain cache entries whose samples are
+    /// still valid. The replacement is prepared separately so failed edits
+    /// leave the playing mix intact.
+    pub fn replace(&mut self, mut replacement: Self) {
+        replacement.limit = self.limit;
+        let old_cache = self.cache.get_mut().unwrap();
+        if self.end != replacement.end
+            || self.buses != replacement.buses
+            || self.order != replacement.order
+            || self.ducks != replacement.ducks
+            || self.look_ahead != replacement.look_ahead
+        {
+            *self = replacement;
+            return;
+        }
+
+        let equal = |a: &(Clip, usize), b: &(Clip, usize)| {
+            a.1 == b.1 && Arc::ptr_eq(&a.0.samples, &b.0.samples) && a.0 == b.0
+        };
+        let prefix = self
+            .clips
+            .iter()
+            .zip(&replacement.clips)
+            .take_while(|(a, b)| equal(a, b))
+            .count();
+        let old = &self.clips[prefix..];
+        let new = &replacement.clips[prefix..];
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| equal(a, b))
+            .count();
+        let changed = old[..old.len() - suffix]
+            .iter()
+            .chain(&new[..new.len() - suffix]);
+        let Some(first) = changed.clone().map(|(clip, _)| clip.from).min() else {
+            *replacement.cache.get_mut().unwrap() = std::mem::take(old_cache);
+            *self = replacement;
+            return;
+        };
+        let last = changed.map(|(clip, _)| clip.end(self.end)).max().unwrap();
+        let preview = if self.look_ahead {
+            DUCK_AHEAD + LIMIT_AHEAD
+        } else {
+            HISTORY
+        };
+        let first = first.saturating_sub(preview as i64).max(0) / RATE as i64;
+        let stale = old_cache.blocks.split_off(&first);
+        old_cache.bytes -= stale.values().map(MixedBlock::bytes).sum::<usize>();
+
+        // If a dirty block has been evicted, rebuild from the nearest retained
+        // checkpoint before it. The state must agree exactly before we reuse
+        // any old suffix, and only after all changed inputs have passed.
+        if let Some((&last_kept, _)) = stale.last_key_value() {
+            let (start, mut state) = old_cache.blocks.last_key_value().map_or_else(
+                || (0, replacement.start_state()),
+                |(&i, block)| (i + 1, block.after.clone()),
+            );
+            let end = self.end.map_or(last_kept + 1, |end| {
+                end / RATE as i64 + i64::from(end % RATE as i64 != 0)
+            });
+            let mut stale = stale.into_iter().peekable();
+            for index in start..end {
+                let block = replacement.make_block(index, state);
+                state = block.after.clone();
+                let previous = stale.next_if(|(i, _)| *i == index);
+                let converged = (index + 1).saturating_mul(RATE as i64) >= last
+                    && previous.is_some_and(|(_, old)| old.after == state);
+                old_cache.keep(index, block, self.limit);
+                if converged {
+                    for (i, block) in stale {
+                        old_cache.keep(i, block, self.limit);
+                    }
+                    break;
+                }
+            }
+        }
+        *replacement.cache.get_mut().unwrap() = std::mem::take(old_cache);
+        *self = replacement;
+    }
+
     /// Scan the finite film in order, preserving K-weighting and measurement
     /// windows across mix blocks.
     pub fn measure(&self) -> Result<Loudness, Error> {
         let end = self
             .end
             .ok_or_else(|| Error::new("sound.bad_time", "Measurement needs a film end"))?;
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| Error::new("sound.cache", "Mix cache failed"))?;
         let mut meter = Meter::default();
         let mut limited = false;
+        let mut state = self.start_state();
         for index in 0..(end / RATE as i64 + i64::from(end % RATE as i64 != 0)) {
-            self.in_block(&mut cache, index, |block| {
-                limited |= block.limited;
-                for &sample in &block.samples {
-                    meter.push(sample);
-                }
-            });
+            let block = self.make_block(index, state);
+            state = block.after;
+            limited |= block.limited;
+            for sample in block.samples {
+                meter.push(sample);
+            }
         }
         Ok(meter.finish(limited))
     }
@@ -510,16 +589,17 @@ impl Mix {
             if i >= limit_ahead {
                 levels.push(level);
             }
-            if i < count {
-                state.history[i % HISTORY] = peak(sum);
-            }
             if i + 1 == count {
                 state.duck.copy_from_slice(&preview);
             }
         }
-        // A short final block can contain fewer frames than HISTORY.
-        if count >= HISTORY {
-            state.history.rotate_left(count % HISTORY);
+        let retained = count.min(HISTORY);
+        state.history.rotate_left(retained % HISTORY);
+        for (next, &sample) in state.history[HISTORY - retained..]
+            .iter_mut()
+            .zip(&film[count - retained..count])
+        {
+            *next = peak(sample);
         }
         film.truncate(count);
         let mut limited = false;
@@ -543,4 +623,111 @@ fn valid_db(db: f32) -> bool {
 fn add(to: &mut Sample, sample: Sample) {
     to[0] += sample[0];
     to[1] += sample[1];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(mix: &Mix, from: usize, count: usize) -> Vec<[u32; 2]> {
+        let mut samples = vec![[0.0; 2]; count];
+        assert_eq!(
+            mix.read(from as i64, &mut samples),
+            Ok(Read::Samples(count))
+        );
+        samples
+            .into_iter()
+            .map(|sample| sample.map(f32::to_bits))
+            .collect()
+    }
+
+    fn tone(frames: usize, hz: f32, volume: f32) -> Arc<[Sample]> {
+        (0..frames)
+            .map(|i| [(i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * volume; 2])
+            .collect()
+    }
+
+    #[test]
+    fn fade_trim_bus_and_gain_automation_on_the_sample_clock() {
+        let mut cue = Clip::new(vec![[0.5; 2]; 8].into(), 5, "cue");
+        cue.trim = 1..5;
+        cue.fades = [2, 2];
+        cue.gain_keys = Gain {
+            keys: vec![(5, 0.0), (7, -6.0)],
+            steps: true,
+        };
+        let mut bus = Bus::new("cue");
+        bus.into = Some("effects".into());
+        bus.gain = -6.0;
+        let mix = Mix::prepare(Some(9), vec![cue], vec![bus]).unwrap();
+        let mut samples = [[1.0; 2]; 5];
+        assert_eq!(mix.read(5, &mut samples), Ok(Read::Samples(4)));
+        let bus_gain = amplitude(-6.0);
+        assert_eq!(
+            samples,
+            [
+                [0.0; 2],
+                [0.25 * bus_gain; 2],
+                [0.25 * bus_gain * bus_gain; 2],
+                [0.0; 2],
+                [1.0; 2],
+            ]
+        );
+        assert_eq!(mix.read(9, &mut samples), Ok(Read::Over));
+    }
+
+    #[test]
+    fn voice_ducks_music_before_it_starts_and_loud_tone_is_limited() {
+        let mut bed = Clip::new(tone(RATE * 2, 500.0, 0.2), 0, "music");
+        let voice = Clip::new(tone(RATE / 4, 713.0, 0.35), RATE as i64, "voice");
+        let clean = Mix::prepare(Some(2 * RATE as i64), vec![bed.clone()], vec![]).unwrap();
+        let ducked = Mix::prepare(Some(2 * RATE as i64), vec![bed.clone(), voice], vec![]).unwrap();
+        let before = RATE - RATE / 10 + 24;
+        let plain = f32::from_bits(read(&clean, before, 1)[0][0]);
+        let lowered = f32::from_bits(read(&ducked, before, 1)[0][0]);
+        assert!((lowered / plain - amplitude(-8.0)).abs() < 1e-6);
+        assert_eq!(
+            read(&clean, RATE * 9 / 5, 100),
+            read(&ducked, RATE * 9 / 5, 100)
+        );
+
+        bed.samples = tone(RATE * 2, 12_000.0, 1.5);
+        let loud = Mix::prepare(Some(2 * RATE as i64), vec![bed], vec![]).unwrap();
+        let meter = loud.measure().unwrap();
+        assert!(meter.limited && meter.whole.is_finite());
+        assert!(meter.true_peak <= -1.0, "{} dBTP", meter.true_peak);
+    }
+
+    #[test]
+    fn edits_at_a_block_border_and_seeks_under_twenty_mb_are_sample_exact() {
+        let end = RATE * 63 + 13;
+        let mut bed = Clip::new(tone(RATE / 10, 241.0, 0.18), 0, "music");
+        bed.looped = true;
+        let voice = Clip::new(tone(RATE / 5, 579.0, 0.5), 2 * RATE as i64, "voice");
+        let prepare =
+            |voice: Clip| Mix::prepare(Some(end as i64), vec![bed.clone(), voice], vec![]).unwrap();
+        let mut edited = prepare(voice.clone()).with_cache_limit(20 * 1024 * 1024);
+        let old_late = read(&edited, 62 * RATE, 200);
+        let old_edge = read(&edited, 2 * RATE - 1200, 2400);
+        assert!(edited.kept_bytes() <= 20 * 1024 * 1024);
+        let changed = Clip {
+            gain: -14.0,
+            ..voice
+        };
+        let fresh = prepare(changed.clone());
+        edited.replace(prepare(changed));
+        let whole = read(&fresh, 0, end);
+        for index in (0..=63).rev() {
+            let from = index * RATE;
+            let to = end.min(from + RATE);
+            assert_eq!(
+                read(&edited, from, to - from),
+                whole[from..to],
+                "block {index}"
+            );
+            assert!(edited.kept_bytes() <= 20 * 1024 * 1024);
+        }
+        assert_eq!(read(&edited, 62 * RATE, 200), old_late);
+        assert_ne!(read(&edited, 2 * RATE - 1200, 2400), old_edge);
+    }
 }
