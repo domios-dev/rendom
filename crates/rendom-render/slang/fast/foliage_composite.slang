@@ -94,12 +94,10 @@ void main(uint3 id : SV_DispatchThreadID)
     uint at = id.y * cam.width + id.x;
 
     FastHit fh = hits[at];
-    float scene_d = fh.distance >= 0.0 ? dot(fh.place - cam.eye, cam.forward) : 1e30;
-    float fz = foliage_depth.Load(int3(px, 0));
-    bool has_fol = fz > 1e-7;
-    float fol_d = has_fol ? (cam.z_near / fz) : 1e30;
+    float scene_d = foliageSceneDepth(cam, fh.place, fh.distance);
+    float fol_d = foliageViewDepth(foliage_depth.Load(int3(px, 0)), cam.z_near);
 
-    if (has_fol && fol_d < scene_d)
+    if (fol_d < 1e30 && fol_d < scene_d)
     {
         float4 fc = foliage_color.Load(int3(px, 0));
         mean_image[px] = float4(fc.rgb, 1.0);
