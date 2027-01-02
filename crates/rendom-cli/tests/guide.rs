@@ -29,7 +29,172 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
 use shell::{split_cmd, wav};
+
+/// Serializes GPU-drawing commands across threads in this test binary so the card queue stays orderly.
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+/// Bounded semaphore (6..=8 concurrent CPU workers) shared across guide tests so parallel topic
+/// checks stay fast without oversubscribing the machine when tests run side by side.
+struct WorkerPermits {
+    cap: usize,
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl WorkerPermits {
+    fn global() -> &'static Self {
+        static PERMITS: OnceLock<WorkerPermits> = OnceLock::new();
+        PERMITS.get_or_init(|| {
+            let cap = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(6, 8))
+                .unwrap_or(6);
+            WorkerPermits {
+                cap,
+                active: Mutex::new(0),
+                ready: Condvar::new(),
+            }
+        })
+    }
+
+    fn acquire(&'static self) -> WorkerPermit {
+        let mut active = self.active.lock().unwrap();
+        while *active >= self.cap {
+            active = self.ready.wait(active).unwrap();
+        }
+        *active += 1;
+        WorkerPermit(self)
+    }
+}
+
+struct WorkerPermit(&'static WorkerPermits);
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap();
+        *active -= 1;
+        self.0.ready.notify_one();
+    }
+}
+
+/// Runs `work` over `items` across a bounded pool (at most 6..=8 active workers globally),
+/// returning any failure messages in deterministic input order.
+fn run_bounded<T, F>(items: &[T], work: F) -> Vec<String>
+where
+    T: Sync,
+    F: Fn(&T) -> Result<(), String> + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let permits = WorkerPermits::global();
+    let workers = items.len().min(permits.cap);
+    let next = AtomicUsize::new(0);
+    let errors: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let _permit = permits.acquire();
+                    if let Err(err) = work(&items[idx]) {
+                        errors.lock().unwrap().push((idx, err));
+                    }
+                }
+            });
+        }
+    });
+    let mut errs = errors.into_inner().unwrap();
+    errs.sort_by_key(|(idx, _)| *idx);
+    errs.into_iter().map(|(_, msg)| msg).collect()
+}
+
+/// Optional comma-separated name filter from an env var (`GUIDE_TOPICS`, `GUIDE_HELP_COMMANDS`).
+/// Unset means `None` (run everything). `"none"` or empty means `Some(empty)`.
+fn env_name_filter(var: &str) -> Option<BTreeSet<String>> {
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(BTreeSet::new());
+    }
+    Some(
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Returns true when a command line invokes the GPU so CPU-only shell tests stop before it
+/// and GPU tests serialize from it onward on `GPU_LOCK`.
+fn is_gpu_command(line: &str) -> bool {
+    let args = split_cmd(line);
+    match args.first().map(String::as_str) {
+        Some("frame" | "sheet" | "render" | "play" | "compare" | "speed") => true,
+        Some("bake") => args.get(1).map(String::as_str) == Some("light"),
+        Some("shot") => {
+            args.get(1).map(String::as_str) == Some("paint")
+                && args.get(2).map(String::as_str) == Some("start")
+        }
+        Some("scene") => {
+            args.get(1).map(String::as_str) == Some("faster")
+                && !args.iter().any(|a| a == "--dry-run")
+        }
+        Some("compose") => {
+            args.get(1).map(String::as_str) == Some("picture")
+                && args.get(2).map(String::as_str) == Some("project")
+        }
+        _ => false,
+    }
+}
+
+/// Seeds a fresh empty folder for a guide markdown block (`scene.json`/`time.json`, auxiliary
+/// `text`/`slang` files, and test GLBs when referenced).
+fn seed_guide_block_dir(
+    dir: &Path,
+    blocks: &[CodeBlock],
+    block_idx: usize,
+    lines: &[&str],
+    use_inline_scene: bool,
+) {
+    if use_inline_scene
+        && let Some(sb) = blocks.iter().find(|b| b.tag == "json scene")
+    {
+        std::fs::write(dir.join("scene.json"), &sb.body).unwrap();
+        if let Some(tb) = blocks.iter().find(|b| b.tag == "json time") {
+            std::fs::write(dir.join("time.json"), &tb.body).unwrap();
+        }
+    } else if !starts_fresh_scene(lines) {
+        seed_start_scene(dir);
+    }
+    for aux in &blocks[..block_idx] {
+        if let Some(filename) = aux.tag.strip_prefix("text ") {
+            std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
+        } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
+            std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
+        }
+    }
+    if lines.iter().any(|l| l.contains("actor.glb")) && !dir.join("actor.glb").exists() {
+        std::fs::write(dir.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
+    }
+    if blocks.iter().any(|b| b.body.contains("traveller_far.glb"))
+        && !dir.join("traveller_far.glb").exists()
+    {
+        std::fs::copy(
+            repo_root().join("examples/desert/traveller_far.glb"),
+            dir.join("traveller_far.glb"),
+        )
+        .unwrap();
+    }
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -170,12 +335,6 @@ fn matches_json_shape(actual: &Value, expected: &Value, path: &str) -> Result<()
         _ => Err(format!(
             "type mismatch at {path}: actual={actual}, expected={expected}"
         )),
-    }
-}
-
-fn assert_json_shape(actual: &Value, expected: &Value, path: &str) {
-    if let Err(msg) = matches_json_shape(actual, expected, path) {
-        panic!("{msg}");
     }
 }
 
@@ -1703,90 +1862,121 @@ fn minimal_rigged_retarget_glb() -> Vec<u8> {
 
 #[test]
 fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
-    let mut ran_count = 0usize;
+    let topic_filter = env_name_filter("GUIDE_TOPICS");
+    let help_filter = env_name_filter("GUIDE_HELP_COMMANDS");
 
-    // 1. Non-GPU examples from every docs/guide/*.md file.
-    for entry in std::fs::read_dir(guide_dir()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+    // 1. Non-GPU examples from every selected docs/guide/*.md file (parallel, bounded).
+    struct ShBlockJob {
+        path: PathBuf,
+        blocks: Vec<CodeBlock>,
+        index: usize,
+        expected_code: i32,
+    }
+    let mut sh_jobs = Vec::new();
+    let mut md_paths: Vec<PathBuf> = std::fs::read_dir(guide_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    md_paths.sort();
+
+    for path in md_paths {
+        let topic = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(filter) = &topic_filter
+            && !filter.contains(topic)
+        {
             continue;
         }
         let raw = std::fs::read_to_string(&path).unwrap();
         let blocks = parse_code_blocks(&raw);
         for i in 0..blocks.len() {
-            let block = &blocks[i];
-            let expected_code = if block.tag == "sh" {
+            let expected_code = if blocks[i].tag == "sh" {
                 0
-            } else if let Some(code_str) = block.tag.strip_prefix("sh fail=") {
+            } else if let Some(code_str) = blocks[i].tag.strip_prefix("sh fail=") {
                 code_str.parse::<i32>().expect("invalid fail=N code")
             } else {
                 continue;
             };
-            // Several lines are one after the other in one folder; the answer is that of the last.
-            let lines = block.body.lines().map(str::trim);
-            let mut lines: Vec<&str> =
-                lines.filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-            let cmd_line = lines.pop().expect("sh block has no command line");
-            let args = split_cmd(cmd_line);
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let temp = tempfile::tempdir().unwrap();
-            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
-            if !starts_fresh_scene(&all_lines) {
-                seed_start_scene(temp.path());
-            }
-            for aux in &blocks[..i] {
-                if let Some(filename) = aux.tag.strip_prefix("text ") {
-                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
-                } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
-                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
-                }
-            }
-            if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
-                std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
-            }
-            if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !temp.path().join("traveller_far.glb").exists() {
-                std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), temp.path().join("traveller_far.glb")).unwrap();
-            }
-            for line in lines {
-                let args = split_cmd(line);
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let out = run_rendom(&args, Some(temp.path()));
-                assert_eq!(out.code, 0, "{}: `{line}`\n{}", path.display(), out.stdout);
-            }
-            let out = run_rendom(&arg_refs, Some(temp.path()));
-            assert_eq!(
-                out.code, expected_code,
-                "{}: `{cmd_line}` exited {} (expected {expected_code})\nstdout: {}\nstderr: {}",
-                path.display(),
-                out.code,
-                out.stdout,
-                out.stderr
-            );
-            if let Some(next) = blocks.get(i + 1)
-                && next.tag == "json expect"
-            {
-                let actual = parse_envelope(&out);
-                let expected: Value = serde_json::from_str(&next.body).unwrap_or_else(|e| {
-                    panic!("{}: invalid json expect block: {e}", path.display())
-                });
-                assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
-            }
-            ran_count += 1;
+            sh_jobs.push(ShBlockJob {
+                path: path.clone(),
+                blocks: parse_code_blocks(&raw),
+                index: i,
+                expected_code,
+            });
         }
     }
 
-    let mut failed = Vec::new();
-    // 2. Non-GPU examples from `rendom guide list commands --json` that do not depend on
-    // rendered output directories (pipeline commands run after `render draft` in the GPU test).
+    let sh_failures = run_bounded(&sh_jobs, |job| {
+        let block = &job.blocks[job.index];
+        // Several lines are one after the other in one folder; the answer is that of the last.
+        let mut lines: Vec<&str> = block
+            .body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let cmd_line = lines.pop().ok_or_else(|| format!("{}: sh block has no command line", job.path.display()))?;
+        let args = split_cmd(cmd_line);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let temp = tempfile::tempdir().unwrap();
+        let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
+        seed_guide_block_dir(temp.path(), &job.blocks, job.index, &all_lines, false);
+        for line in lines {
+            let step = split_cmd(line);
+            let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+            let out = run_rendom(&step_refs, Some(temp.path()));
+            if out.code != 0 {
+                return Err(format!("{}: `{line}` exited {}\n{}", job.path.display(), out.code, out.stdout));
+            }
+        }
+        let out = run_rendom(&arg_refs, Some(temp.path()));
+        if out.code != job.expected_code {
+            return Err(format!(
+                "{}: `{cmd_line}` exited {} (expected {})\nstdout: {}\nstderr: {}",
+                job.path.display(),
+                out.code,
+                job.expected_code,
+                out.stdout,
+                out.stderr
+            ));
+        }
+        if let Some(next) = job.blocks.get(job.index + 1)
+            && next.tag == "json expect"
+        {
+            let actual = parse_envelope(&out);
+            let expected: Value = serde_json::from_str(&next.body).map_err(|e| {
+                format!("{}: invalid json expect block: {e}", job.path.display())
+            })?;
+            matches_json_shape(&actual, &expected, &format!("{}:{cmd_line}", job.path.display()))?;
+        }
+        Ok(())
+    });
+    assert!(sh_failures.is_empty(), "non-GPU guide examples failed:\n{}", sh_failures.join("\n"));
+
+    // 2. Non-GPU examples from `rendom guide list commands --json` (parallel, bounded).
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
+    let mut help_jobs: Vec<(String, String)> = Vec::new();
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
         let name = cmd["name"].as_str().unwrap();
         if cmd["example"]["needs_gpu"] == Value::Bool(true)
-            || matches!(name, "job status" | "film check" | "export clip" | "shot paint look" | "shot paint put" | "compose choose")
+            || matches!(
+                name,
+                "job status" | "film check" | "export clip" | "shot paint look" | "shot paint put" | "compose choose"
+            )
         {
             continue;
         }
-        let line = cmd["example"]["command"].as_str().unwrap();
+        if let Some(filter) = &help_filter
+            && !filter.contains(name)
+        {
+            continue;
+        }
+        let line = cmd["example"]["command"].as_str().unwrap().to_owned();
+        help_jobs.push((name.to_owned(), line));
+    }
+
+    let failed = run_bounded(&help_jobs, |(name, line)| {
+        let name = name.as_str();
         let args = split_cmd(line);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // A film folder, as the reader of the help stands in one.
@@ -1808,7 +1998,9 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                 let words = split_cmd(step);
                 let refs: Vec<&str> = words.iter().map(String::as_str).collect();
                 let res = run_rendom(&refs, Some(film.path()));
-                assert_eq!(res.code, 0, "{name} setup `{step}` failed: {}", res.stdout);
+                if res.code != 0 {
+                    return Err(format!("{name} setup `{step}` failed: {}", res.stdout));
+                }
             }
         } else {
             let fixture = repo_root().join("tests/fixtures/first");
@@ -1830,7 +2022,9 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                     &["scene", "script", "add", "night", "arrival.luau", "--by", "anna"],
                     Some(film.path()),
                 );
-                assert_eq!(added.code, 0, "{}", added.stdout);
+                if added.code != 0 {
+                    return Err(format!("{name} setup failed: {}", added.stdout));
+                }
             }
         }
         if matches!(name, "scene sound set" | "scene sound rm") {
@@ -1838,13 +2032,17 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
                 &["scene", "sound", "add", "theme", "theme.flac", "bus=music", "--by", "demo"],
                 Some(film.path()),
             );
-            assert_eq!(added.code, 0, "{}", added.stdout);
+            if added.code != 0 {
+                return Err(format!("{name} setup failed: {}", added.stdout));
+            }
         }
         if name == "scene letters set" {
             // the film of the tests has no words yet
             let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";
             let out = run_rendom(&words.split(' ').collect::<Vec<_>>(), Some(film.path()));
-            assert_eq!(out.code, 0, "{}", out.stdout);
+            if out.code != 0 {
+                return Err(format!("{name} setup failed: {}", out.stdout));
+            }
         }
         if name == "shot paint auto" {
             // Seed a tiny rendered look frame so the help example runs end-to-end without GPU.
@@ -1865,211 +2063,238 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
         }
         let out = run_rendom(&arg_refs, Some(film.path()));
         if out.code != 0 {
-            failed.push(format!("`{line}`: {}", out.stdout));
+            return Err(format!("`{line}`: {}", out.stdout));
         }
-        ran_count += 1;
-    }
+        Ok(())
+    });
     assert!(failed.is_empty(), "help examples failed:\n{}", failed.join("\n"));
 
-    assert!(ran_count >= 10, "expected at least 10 non-GPU examples, ran {ran_count}");
+    let ran_count = sh_jobs.len() + help_jobs.len();
+    if topic_filter.is_none() && help_filter.is_none() {
+        assert!(ran_count >= 10, "expected at least 10 non-GPU examples, ran {ran_count}");
+    }
 }
 
 #[test]
 fn every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form() {
-    let mut ran_count = 0usize;
+    let topic_filter = env_name_filter("GUIDE_TOPICS");
+    let help_filter = env_name_filter("GUIDE_HELP_COMMANDS");
 
-    // 1. GPU examples from every docs/guide/*.md file.
-    for entry in std::fs::read_dir(guide_dir()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+    // 1. GPU examples from every selected docs/guide/*.md file.
+    // Pure-CPU setup lines run in parallel across bounded workers; GPU steps serialize on GPU_LOCK.
+    struct GpuBlockJob {
+        path: PathBuf,
+        blocks: Vec<CodeBlock>,
+        index: usize,
+    }
+    let mut gpu_jobs = Vec::new();
+    let mut md_paths: Vec<PathBuf> = std::fs::read_dir(guide_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    md_paths.sort();
+
+    for path in md_paths {
+        let topic = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(filter) = &topic_filter
+            && !filter.contains(topic)
+        {
             continue;
         }
         let raw = std::fs::read_to_string(&path).unwrap();
         let blocks = parse_code_blocks(&raw);
-        let scene_block = blocks.iter().find(|b| b.tag == "json scene");
-        let time_block = blocks.iter().find(|b| b.tag == "json time");
-
         for i in 0..blocks.len() {
-            let block = &blocks[i];
-            if block.tag != "sh gpu" {
-                continue;
+            if blocks[i].tag == "sh gpu" {
+                gpu_jobs.push(GpuBlockJob {
+                    path: path.clone(),
+                    blocks: parse_code_blocks(&raw),
+                    index: i,
+                });
             }
-            let mut lines: Vec<&str> = block
-                .body
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect();
-            let cmd_line = lines.pop().expect("sh gpu block has no command line");
-            let temp = tempfile::tempdir().unwrap();
-            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
-            let args = split_cmd(cmd_line);
+        }
+    }
 
-            // If this topic defines inline `scene.json` (and optional `time.json`), write them
-            // into `temp`; if the block runs `scene new`, start empty; otherwise seed a scene.
-            if let Some(sb) = scene_block {
-                std::fs::write(temp.path().join("scene.json"), &sb.body).unwrap();
-                if let Some(tb) = time_block {
-                    std::fs::write(temp.path().join("time.json"), &tb.body).unwrap();
-                }
-            } else if !starts_fresh_scene(&all_lines) {
-                seed_start_scene(temp.path());
-            }
-            for aux in &blocks[..i] {
-                if let Some(filename) = aux.tag.strip_prefix("text ") {
-                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
-                } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
-                    std::fs::write(temp.path().join(filename.trim()), &aux.body).unwrap();
-                }
-            }
-            if all_lines.iter().any(|l| l.contains("actor.glb")) && !temp.path().join("actor.glb").exists() {
-                std::fs::write(temp.path().join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
-            }
-            if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !temp.path().join("traveller_far.glb").exists() {
-                std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), temp.path().join("traveller_far.glb")).unwrap();
-            }
-            for line in lines {
-                let step = split_cmd(line);
-                let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
-                let step_out = run_rendom(&step_refs, Some(temp.path()));
-                assert_eq!(
-                    step_out.code, 0,
+    let gpu_failures = run_bounded(&gpu_jobs, |job| {
+        let block = &job.blocks[job.index];
+        let all_lines: Vec<&str> = block
+            .body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        if all_lines.is_empty() {
+            return Err(format!("{}: sh gpu block has no command line", job.path.display()));
+        }
+        let cmd_line = *all_lines.last().unwrap();
+        let args = split_cmd(cmd_line);
+        let temp = tempfile::tempdir().unwrap();
+        seed_guide_block_dir(temp.path(), &job.blocks, job.index, &all_lines, true);
+
+        // Run pure-CPU setup steps before the first GPU command without holding the card lock.
+        let first_gpu = all_lines
+            .iter()
+            .position(|l| is_gpu_command(l))
+            .unwrap_or(all_lines.len() - 1);
+        for line in &all_lines[..first_gpu] {
+            let step = split_cmd(line);
+            let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+            let step_out = run_rendom(&step_refs, Some(temp.path()));
+            if step_out.code != 0 {
+                return Err(format!(
                     "{}: setup `{line}` failed:\nstdout: {}\nstderr: {}",
-                    path.display(),
+                    job.path.display(),
                     step_out.stdout,
                     step_out.stderr
-                );
+                ));
             }
+        }
 
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = run_rendom(&arg_refs, Some(temp.path()));
-            assert_eq!(
-                out.code, 0,
+        // Hold the card queue lock for all GPU steps of this example.
+        let _card = GPU_LOCK.lock().unwrap();
+        for line in &all_lines[first_gpu..all_lines.len() - 1] {
+            let step = split_cmd(line);
+            let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+            let step_out = run_rendom(&step_refs, Some(temp.path()));
+            if step_out.code != 0 {
+                return Err(format!(
+                    "{}: GPU setup `{line}` failed:\nstdout: {}\nstderr: {}",
+                    job.path.display(),
+                    step_out.stdout,
+                    step_out.stderr
+                ));
+            }
+        }
+
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_rendom(&arg_refs, Some(temp.path()));
+        if out.code != 0 {
+            return Err(format!(
                 "{}: GPU example `{cmd_line}` failed:\nstdout: {}\nstderr: {}",
-                path.display(),
+                job.path.display(),
                 out.stdout,
                 out.stderr
-            );
-            let actual = parse_envelope(&out);
-            assert_eq!(actual["ok"], true);
-            let rendered_image = if actual["command"] == "play" {
-                assert_eq!(actual["data"]["swapchain"], true);
-                assert!(actual["data"]["shown"].as_u64().unwrap_or_default() > 0);
-                assert!(find_generated_png(temp.path()).is_none());
-                None
-            } else if actual["command"] == "export clip" {
-                let clip_path = temp.path().join(actual["data"]["clip"].as_str().expect("export clip must report data.clip"));
-                let sidecar_path = temp.path().join(actual["data"]["clip_json"].as_str().expect("export clip must report data.clip_json"));
-                assert!(clip_path.is_file() && std::fs::metadata(&clip_path).unwrap().len() > 0, "clip missing: {}", clip_path.display());
-                assert!(sidecar_path.is_file() && std::fs::metadata(&sidecar_path).unwrap().len() > 0, "clip.json missing: {}", sidecar_path.display());
-                None
-            } else if let Some(video) = actual["data"]["video"].as_str() {
-                let clip_path = temp.path().join(video);
-                assert!(clip_path.is_file() && std::fs::metadata(&clip_path).unwrap().len() > 0, "video missing: {}", clip_path.display());
-                None
+            ));
+        }
+        let actual = parse_envelope(&out);
+        if actual["ok"] != Value::Bool(true) {
+            return Err(format!("{}: `{cmd_line}` returned ok=false: {actual}", job.path.display()));
+        }
+        let rendered_image = if actual["command"] == "play" {
+            if actual["data"]["swapchain"] != Value::Bool(true)
+                || actual["data"]["shown"].as_u64().unwrap_or_default() == 0
+                || find_generated_png(temp.path()).is_some()
+            {
+                return Err(format!("{}: play check failed: {actual}", job.path.display()));
+            }
+            None
+        } else if actual["command"] == "export clip" {
+            let clip_path = temp.path().join(actual["data"]["clip"].as_str().ok_or("export clip missing data.clip")?);
+            let sidecar_path = temp.path().join(actual["data"]["clip_json"].as_str().ok_or("export clip missing data.clip_json")?);
+            if !clip_path.is_file() || std::fs::metadata(&clip_path).unwrap().len() == 0 {
+                return Err(format!("clip missing: {}", clip_path.display()));
+            }
+            if !sidecar_path.is_file() || std::fs::metadata(&sidecar_path).unwrap().len() == 0 {
+                return Err(format!("clip.json missing: {}", sidecar_path.display()));
+            }
+            None
+        } else if let Some(video) = actual["data"]["video"].as_str() {
+            let clip_path = temp.path().join(video);
+            if !clip_path.is_file() || std::fs::metadata(&clip_path).unwrap().len() == 0 {
+                return Err(format!("video missing: {}", clip_path.display()));
+            }
+            None
+        } else {
+            let rendered_file = if let Some(file) = actual["data"]["file"].as_str() {
+                temp.path().join(file)
             } else {
-                let rendered_file = if let Some(file) = actual["data"]["file"].as_str() {
-                    temp.path().join(file)
-                } else {
-                    find_generated_png(temp.path()).unwrap_or_else(|| {
-                        panic!("{}: no PNG generated by `{cmd_line}`", path.display())
-                    })
+                find_generated_png(temp.path()).ok_or_else(|| {
+                    format!("{}: no PNG generated by `{cmd_line}`", job.path.display())
+                })?
+            };
+            if !rendered_file.exists() {
+                return Err(format!("output file missing: {}", rendered_file.display()));
+            }
+            let img = read_png(&rendered_file).map_err(|e| format!("rendered PNG unreadable: {e}"))?;
+            if actual["command"] == "frame" {
+                if actual["data"]["check"]["verdict"] != "pass" {
+                    return Err(format!("{}: frame check did not pass: {actual}", job.path.display()));
+                }
+                let flag_value = |flag: &str| {
+                    args.windows(2)
+                        .find(|w| w[0] == flag)
+                        .map(|w| w[1].as_str())
+                        .or_else(|| {
+                            let prefix = format!("{flag}=");
+                            args.iter().find_map(|a| a.strip_prefix(&prefix))
+                        })
                 };
-                assert!(rendered_file.exists(), "output file missing: {}", rendered_file.display());
-                let img = read_png(&rendered_file).expect("rendered PNG must be readable");
-                if actual["command"] == "frame" {
-                    assert_eq!(actual["data"]["check"]["verdict"], "pass");
-                    let flag_value = |flag: &str| {
-                        args.windows(2)
-                            .find(|w| w[0] == flag)
-                            .map(|w| w[1].as_str())
-                            .or_else(|| {
-                                let prefix = format!("{flag}=");
-                                args.iter().find_map(|a| a.strip_prefix(&prefix))
-                            })
-                    };
-                    let quality_name = flag_value("--quality").unwrap_or(Quality::DEFAULT);
-                    let scene_arg = flag_value("--scene").unwrap_or("scene.json");
-                    let scene_json: Value = serde_json::from_str(
-                        &std::fs::read_to_string(temp.path().join(scene_arg)).unwrap(),
-                    )
-                    .unwrap();
-                    let frame = scene_json["frame"].as_array().expect("scene.frame must be an array");
-                    let frame = [
-                        frame[0].as_u64().unwrap() as u32,
-                        frame[1].as_u64().unwrap() as u32,
-                    ];
-                    let expected_size = Quality::named(quality_name).unwrap().for_frame(frame).size;
-                    assert_eq!(
-                        [img.width(), img.height()],
-                        expected_size,
+                let quality_name = flag_value("--quality").unwrap_or(Quality::DEFAULT);
+                let scene_arg = flag_value("--scene").unwrap_or("scene.json");
+                let scene_json: Value = serde_json::from_str(
+                    &std::fs::read_to_string(temp.path().join(scene_arg)).unwrap(),
+                )
+                .unwrap();
+                let frame = scene_json["frame"].as_array().expect("scene.frame must be an array");
+                let frame = [
+                    frame[0].as_u64().unwrap() as u32,
+                    frame[1].as_u64().unwrap() as u32,
+                ];
+                let expected_size = Quality::named(quality_name).unwrap().for_frame(frame).size;
+                if [img.width(), img.height()] != expected_size {
+                    return Err(format!(
                         "{}: `{cmd_line}` rendered {}x{}, expected {}x{} for quality `{quality_name}` and frame {:?}",
-                        path.display(),
+                        job.path.display(),
                         img.width(),
                         img.height(),
                         expected_size[0],
                         expected_size[1],
                         frame
-                    );
-                } else {
-                    assert!(img.width() > 0 && img.height() > 0);
+                    ));
                 }
-                Some(img)
-            };
-
-            if let Some(next) = blocks.get(i + 1)
-                && next.tag == "json expect"
-            {
-                let expected: Value = serde_json::from_str(&next.body).unwrap();
-                assert_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()));
+            } else if img.width() == 0 || img.height() == 0 {
+                return Err(format!("{}: empty rendered image", job.path.display()));
             }
+            Some(img)
+        };
 
-            // For start.md, also verify that changing the tower changes the rendered image.
-            if path.file_stem().and_then(|s| s.to_str()) == Some("start") {
-                let edit = run_rendom(
-                    &["scene", "set", "keep.size.z", "14", "--by", "anna"],
-                    Some(temp.path()),
-                );
-                assert_eq!(edit.code, 0, "editing keep failed: {}", edit.stdout);
-                let out2 = run_rendom(
-                    &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/still_1.png"],
-                    Some(temp.path()),
-                );
-                assert_eq!(out2.code, 0, "edited render failed: {}", out2.stdout);
-                let img2 = read_png(&temp.path().join("out/still_1.png")).unwrap();
-                assert!(rendered_image.as_ref() != Some(&img2), "changing keep must change the rendered picture");
-            }
-            ran_count += 1;
+        if let Some(next) = job.blocks.get(job.index + 1)
+            && next.tag == "json expect"
+        {
+            let expected: Value = serde_json::from_str(&next.body).unwrap();
+            matches_json_shape(&actual, &expected, &format!("{}:{cmd_line}", job.path.display()))?;
         }
-    }
+
+        // For start.md, also verify that changing the tower changes the rendered image.
+        if job.path.file_stem().and_then(|s| s.to_str()) == Some("start") {
+            let edit = run_rendom(
+                &["scene", "set", "keep.size.z", "14", "--by", "anna"],
+                Some(temp.path()),
+            );
+            if edit.code != 0 {
+                return Err(format!("editing keep failed: {}", edit.stdout));
+            }
+            let out2 = run_rendom(
+                &["frame", "--scene", "scene.json", "--at", "0f", "--out", "out/still_1.png"],
+                Some(temp.path()),
+            );
+            if out2.code != 0 {
+                return Err(format!("edited render failed: {}", out2.stdout));
+            }
+            let img2 = read_png(&temp.path().join("out/still_1.png")).unwrap();
+            if rendered_image.as_ref() == Some(&img2) {
+                return Err("changing keep must change the rendered picture".into());
+            }
+        }
+        Ok(())
+    });
+    assert!(gpu_failures.is_empty(), "GPU guide examples failed:\n{}", gpu_failures.join("\n"));
+
+    let mut ran_count = gpu_jobs.len();
 
     // 2. GPU & pipeline examples from `rendom guide list commands --json`.
     // Run in one seeded pipeline directory so `render draft` produces frames for `job status`,
     // `film check`, and `export clip` to verify and encode end-to-end.
-    let pipeline_dir = tempfile::tempdir().unwrap();
-    seed_start_scene(pipeline_dir.path());
-    let seed_keys = run_rendom(
-        &[
-            "scene",
-            "motion",
-            "keys",
-            "cube",
-            "0s at=1,0,0.5 ; 1.0s at=2,0,0.5 yaw=30",
-            "--by",
-            "setup",
-        ],
-        Some(pipeline_dir.path()),
-    );
-    assert_eq!(seed_keys.code, 0, "seed keys for strip failed: {}", seed_keys.stdout);
-    let chair_parts_slang = r#"float sdBox(float3 p, float3 b) {
-    float3 q = abs(p) - b;
-    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
-}
-float seat(float3 p) { return sdBox(p - float3(0.0, 0.0, 0.0), float3(0.24, 0.24, 0.03)); }
-float front_leg_l(float3 p) { return sdBox(p - float3(-0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
-float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
-"#;
-    std::fs::write(pipeline_dir.path().join("chair-parts.slang"), chair_parts_slang).unwrap();
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
     let items = cmds_env["data"]["items"].as_array().unwrap();
 
@@ -2100,42 +2325,88 @@ float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float
         }
     }
 
-    for cmd in ordered {
-        let name = cmd["name"].as_str().unwrap();
-        let line = cmd["example"]["command"].as_str().unwrap();
-        let args = split_cmd(line);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        if name == "shot paint look" {
-            // Nobody has painted here: the frame itself comes back.
-            let from = pipeline_dir.path().join("paint_0f/frame.png");
-            std::fs::copy(from, pipeline_dir.path().join("painted.png")).unwrap();
+    let selected: Vec<&Value> = if let Some(filter) = &help_filter {
+        let mut needed = filter.clone();
+        if ["job status", "film check", "export clip"].iter().any(|k| needed.contains(*k)) {
+            needed.insert("render draft".into());
         }
-        if name.starts_with("compose picture") {
-            seed_voice_and_history(pipeline_dir.path(), name);
+        if needed.contains("shot paint look") {
+            needed.insert("shot paint start".into());
         }
-        let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
-        let env = parse_envelope(&out);
-        if name == "doctor" {
-            // `doctor` may exit 6 on machines with low free disk space; either way it must return
-            // a valid envelope with structured checks.
-            assert!(
-                out.code == 0 || out.code == 6,
-                "help example `{line}` unexpected exit {}:\n{}",
-                out.code,
-                out.stdout
-            );
-        } else {
-            assert_eq!(
-                out.code, 0,
-                "help example `{line}` failed:\nstdout: {}\nstderr: {}",
-                out.stdout, out.stderr
-            );
-            assert_eq!(env["ok"], true, "{line}: {env}");
+        ordered
+            .into_iter()
+            .filter(|c| needed.contains(c["name"].as_str().unwrap()))
+            .collect()
+    } else {
+        ordered
+    };
+
+    if !selected.is_empty() {
+        let pipeline_dir = tempfile::tempdir().unwrap();
+        seed_start_scene(pipeline_dir.path());
+        let seed_keys = run_rendom(
+            &[
+                "scene",
+                "motion",
+                "keys",
+                "cube",
+                "0s at=1,0,0.5 ; 1.0s at=2,0,0.5 yaw=30",
+                "--by",
+                "setup",
+            ],
+            Some(pipeline_dir.path()),
+        );
+        assert_eq!(seed_keys.code, 0, "seed keys for strip failed: {}", seed_keys.stdout);
+        let chair_parts_slang = r#"float sdBox(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+float seat(float3 p) { return sdBox(p - float3(0.0, 0.0, 0.0), float3(0.24, 0.24, 0.03)); }
+float front_leg_l(float3 p) { return sdBox(p - float3(-0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
+float front_leg_r(float3 p) { return sdBox(p - float3(0.18, -0.18, -0.24), float3(0.03, 0.03, 0.22)); }
+"#;
+        std::fs::write(pipeline_dir.path().join("chair-parts.slang"), chair_parts_slang).unwrap();
+
+        let _card = GPU_LOCK.lock().unwrap();
+        for cmd in selected {
+            let name = cmd["name"].as_str().unwrap();
+            let line = cmd["example"]["command"].as_str().unwrap();
+            let args = split_cmd(line);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if name == "shot paint look" {
+                // Nobody has painted here: the frame itself comes back.
+                let from = pipeline_dir.path().join("paint_0f/frame.png");
+                std::fs::copy(from, pipeline_dir.path().join("painted.png")).unwrap();
+            }
+            if name.starts_with("compose picture") {
+                seed_voice_and_history(pipeline_dir.path(), name);
+            }
+            let out = run_rendom(&arg_refs, Some(pipeline_dir.path()));
+            let env = parse_envelope(&out);
+            if name == "doctor" {
+                // `doctor` may exit 6 on machines with low free disk space; either way it must return
+                // a valid envelope with structured checks.
+                assert!(
+                    out.code == 0 || out.code == 6,
+                    "help example `{line}` unexpected exit {}:\n{}",
+                    out.code,
+                    out.stdout
+                );
+            } else {
+                assert_eq!(
+                    out.code, 0,
+                    "help example `{line}` failed:\nstdout: {}\nstderr: {}",
+                    out.stdout, out.stderr
+                );
+                assert_eq!(env["ok"], true, "{line}: {env}");
+            }
+            ran_count += 1;
         }
-        ran_count += 1;
     }
 
-    assert!(ran_count >= 8, "expected at least 8 GPU/pipeline examples, ran {ran_count}");
+    if topic_filter.is_none() && help_filter.is_none() {
+        assert!(ran_count >= 8, "expected at least 8 GPU/pipeline examples, ran {ran_count}");
+    }
 }
 
 #[test]
@@ -2244,6 +2515,7 @@ Surface film_surface(Hit hit, float pixel, FilmMoment moment)
         (root.path(), "тест сцена/scene.json", "out/cyr_rel.png"),
         (&cyr_dir, "scene.json", "out/cyr_bare.png"),
     ];
+    let _card = GPU_LOCK.lock().unwrap();
     for &(cwd, scene_arg, out_arg) in cases {
         let out = run_rendom(&["frame", "--scene", scene_arg, "--at", "0f", "--out", out_arg], Some(cwd));
         assert_eq!(
@@ -3359,34 +3631,42 @@ fn find_posix_sh() -> Option<PathBuf> {
     None
 }
 
-fn run_lines_in_powershell(lines: &[&str], cwd: &Path, expected_last: i32) -> Result<(), String> {
+fn shell_path_with_rendom() -> std::ffi::OsString {
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_rendom")).parent().unwrap();
     let old_path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![bin_dir.to_path_buf()];
     paths.extend(std::env::split_paths(&old_path));
-    let new_path = std::env::join_paths(paths).unwrap();
+    std::env::join_paths(paths).unwrap()
+}
 
-    // Run each line individually checking $LASTEXITCODE so every step is verified in PowerShell.
+/// Runs one or more blocks (each in its own isolated subdirectory) inside a single PowerShell
+/// process so each topic pays at most one shell start.
+fn run_blocks_in_powershell(blocks: &[(PathBuf, Vec<String>, i32)]) -> Result<(), String> {
     let mut script = String::from("$ErrorActionPreference = 'Continue'\n");
-    for (idx, line) in lines.iter().enumerate() {
-        let is_last = idx + 1 == lines.len();
-        script.push_str(line);
-        script.push('\n');
-        if is_last {
-            script.push_str(&format!(
-                "if ($LASTEXITCODE -ne {expected_last}) {{ Write-Error \"last exit $LASTEXITCODE != {expected_last}\"; exit 99 }}\nexit 0\n"
-            ));
-        } else {
-            script.push_str(
-                "if ($LASTEXITCODE -ne 0) { Write-Error \"step exit $LASTEXITCODE\"; exit 98 }\n",
-            );
+    for (dir, lines, expected_last) in blocks {
+        let dir_s = dir.display().to_string().replace('\'', "''");
+        script.push_str(&format!("Set-Location -LiteralPath '{dir_s}'\n"));
+        for (idx, line) in lines.iter().enumerate() {
+            let is_last = idx + 1 == lines.len();
+            script.push_str(line);
+            script.push('\n');
+            if is_last {
+                script.push_str(&format!(
+                    "if ($LASTEXITCODE -ne {expected_last}) {{ Write-Error \"last exit $LASTEXITCODE != {expected_last}\"; exit 99 }}\n"
+                ));
+            } else {
+                script.push_str(
+                    "if ($LASTEXITCODE -ne 0) { Write-Error \"step exit $LASTEXITCODE\"; exit 98 }\n",
+                );
+            }
         }
     }
+    script.push_str("exit 0\n");
 
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .current_dir(cwd)
-        .env("PATH", new_path)
+        .env("PATH", shell_path_with_rendom())
+        .env("RENDOM_SOUND_NULL", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed to launch powershell.exe: {e}"))?;
@@ -3402,39 +3682,34 @@ fn run_lines_in_powershell(lines: &[&str], cwd: &Path, expected_last: i32) -> Re
     }
 }
 
-fn run_lines_in_posix_sh(
-    sh: &Path,
-    lines: &[&str],
-    cwd: &Path,
-    expected_last: i32,
-) -> Result<(), String> {
-    let bin_dir = Path::new(env!("CARGO_BIN_EXE_rendom")).parent().unwrap();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin_dir.to_path_buf()];
-    paths.extend(std::env::split_paths(&old_path));
-    let new_path = std::env::join_paths(paths).unwrap();
-
+/// Runs one or more blocks (each in its own isolated subdirectory) inside a single POSIX `sh`
+/// process so each topic pays at most one shell start.
+fn run_blocks_in_posix_sh(sh: &Path, blocks: &[(PathBuf, Vec<String>, i32)]) -> Result<(), String> {
     let mut script = String::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let is_last = idx + 1 == lines.len();
-        if is_last {
-            script.push_str("set +e\n");
-            script.push_str(line);
-            script.push('\n');
-            script.push_str(&format!(
-                "code=$?; if [ \"$code\" -ne {expected_last} ]; then echo \"last exit $code != {expected_last}\" >&2; exit 99; fi\n"
-            ));
-        } else {
-            script.push_str("set -e\n");
-            script.push_str(line);
-            script.push('\n');
+    for (dir, lines, expected_last) in blocks {
+        let dir_s = dir.display().to_string().replace('\\', "/").replace('\'', "'\\''");
+        script.push_str(&format!("cd '{dir_s}' || exit 97\n"));
+        for (idx, line) in lines.iter().enumerate() {
+            let is_last = idx + 1 == lines.len();
+            if is_last {
+                script.push_str("set +e\n");
+                script.push_str(line);
+                script.push('\n');
+                script.push_str(&format!(
+                    "code=$?; if [ \"$code\" -ne {expected_last} ]; then echo \"last exit $code != {expected_last}\" >&2; exit 99; fi\n"
+                ));
+            } else {
+                script.push_str("set -e\n");
+                script.push_str(line);
+                script.push('\n');
+            }
         }
     }
 
     let out = Command::new(sh)
         .args(["-c", &script])
-        .current_dir(cwd)
-        .env("PATH", new_path)
+        .env("PATH", shell_path_with_rendom())
+        .env("RENDOM_SOUND_NULL", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed to launch sh: {e}"))?;
@@ -3450,24 +3725,41 @@ fn run_lines_in_posix_sh(
     }
 }
 
-/// Every `sh` example (and every CPU setup step of `sh gpu` examples) must run unmodified
-/// in BOTH Windows PowerShell and POSIX `sh`.
+/// Every `sh` example (and every non-GPU setup step of `sh gpu` examples) must run unmodified
+/// in BOTH Windows PowerShell and POSIX `sh`. Topics run side by side (bounded 6..=8 workers),
+/// with one shell start per topic and each block in its own clean folder.
 #[test]
 fn every_sh_example_runs_in_powershell_and_sh() {
     let sh_path = find_posix_sh().expect("POSIX sh (Git sh.exe or /bin/sh) must be available");
-    let mut checked = 0usize;
+    let topic_filter = env_name_filter("GUIDE_TOPICS");
 
+    struct TopicShellJob {
+        topic: String,
+        blocks: Vec<CodeBlock>,
+        /// `(block_index, lines, expected_last_exit)` for each shell block in this topic.
+        runs: Vec<(usize, Vec<String>, i32)>,
+    }
+
+    let mut jobs = Vec::new();
+    let mut checked = 0usize;
     for topic in all_topic_names() {
+        if let Some(filter) = &topic_filter
+            && !filter.contains(&topic)
+        {
+            continue;
+        }
         let raw = std::fs::read_to_string(guide_dir().join(format!("{topic}.md"))).unwrap();
         let blocks = parse_code_blocks(&raw);
+        let mut runs = Vec::new();
         for (i, block) in blocks.iter().enumerate() {
-            let (lines, expected_last): (Vec<&str>, i32) = if block.tag == "sh" {
+            let (lines, expected_last): (Vec<String>, i32) = if block.tag == "sh" {
                 (
                     block
                         .body
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(str::to_owned)
                         .collect(),
                     0,
                 )
@@ -3478,75 +3770,86 @@ fn every_sh_example_runs_in_powershell_and_sh() {
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(str::to_owned)
                         .collect(),
                     code_str.parse().unwrap(),
                 )
             } else if block.tag == "sh gpu" {
-                // Verify all non-GPU setup commands in both shells (drop the final GPU render line).
-                let mut v: Vec<&str> = block
+                // Verify every pure-CPU setup step before the first GPU command in both shells.
+                let all: Vec<&str> = block
                     .body
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty() && !l.starts_with('#'))
                     .collect();
-                v.pop();
-                if v.is_empty() {
+                let first_gpu = all
+                    .iter()
+                    .position(|l| is_gpu_command(l))
+                    .unwrap_or_else(|| all.len().saturating_sub(1));
+                let cpu_only: Vec<String> = all[..first_gpu].iter().map(|s| (*s).to_owned()).collect();
+                if cpu_only.is_empty() {
                     continue;
                 }
-                (v, 0)
+                (cpu_only, 0)
             } else {
                 continue;
             };
-
-            let prepare = |dir: &Path| {
-                if let Some(sb) = blocks[..i].iter().find(|b| b.tag == "json scene") {
-                    std::fs::write(dir.join("scene.json"), &sb.body).unwrap();
-                } else if !starts_fresh_scene(&lines) {
-                    seed_start_scene(dir);
-                }
-                if let Some(times) = blocks[..i].iter().find(|b| b.tag == "json time") {
-                    std::fs::write(dir.join("time.json"), &times.body).unwrap();
-                }
-                for aux in &blocks[..i] {
-                    if let Some(filename) = aux.tag.strip_prefix("text ") {
-                        std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
-                    } else if let Some(filename) = aux.tag.strip_prefix("slang ") {
-                        std::fs::write(dir.join(filename.trim()), &aux.body).unwrap();
-                    }
-                }
-                if lines.iter().any(|l| l.contains("actor.glb")) && !dir.join("actor.glb").exists() {
-                    std::fs::write(dir.join("actor.glb"), minimal_rigged_retarget_glb()).unwrap();
-                }
-                if blocks.iter().any(|b| b.body.contains("traveller_far.glb")) && !dir.join("traveller_far.glb").exists() {
-                    std::fs::copy(repo_root().join("examples/desert/traveller_far.glb"), dir.join("traveller_far.glb")).unwrap();
-                }
-            };
-
-            let ps_dir = tempfile::tempdir().unwrap();
-            prepare(ps_dir.path());
-            if let Err(err) = run_lines_in_powershell(&lines, ps_dir.path(), expected_last) {
-                panic!("docs/guide/{topic}.md failed in PowerShell:\n{err}");
-            }
-
-            let sh_dir = tempfile::tempdir().unwrap();
-            prepare(sh_dir.path());
-            if let Err(err) = run_lines_in_posix_sh(&sh_path, &lines, sh_dir.path(), expected_last)
-            {
-                panic!("docs/guide/{topic}.md failed in POSIX sh:\n{err}");
-            }
             checked += 1;
+            runs.push((i, lines, expected_last));
+        }
+        if !runs.is_empty() {
+            jobs.push(TopicShellJob { topic, blocks, runs });
         }
     }
-    assert!(checked >= 15, "expected at least 15 cross-shell examples, checked {checked}");
+
+    let failures = run_bounded(&jobs, |job| {
+        let ps_root = tempfile::tempdir().unwrap();
+        let sh_root = tempfile::tempdir().unwrap();
+        let mut ps_blocks = Vec::with_capacity(job.runs.len());
+        let mut sh_blocks = Vec::with_capacity(job.runs.len());
+
+        for (slot, (block_idx, lines, expected_last)) in job.runs.iter().enumerate() {
+            let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let ps_dir = ps_root.path().join(format!("b{slot}"));
+            let sh_dir = sh_root.path().join(format!("b{slot}"));
+            std::fs::create_dir(&ps_dir).unwrap();
+            std::fs::create_dir(&sh_dir).unwrap();
+            seed_guide_block_dir(&ps_dir, &job.blocks, *block_idx, &line_refs, true);
+            seed_guide_block_dir(&sh_dir, &job.blocks, *block_idx, &line_refs, true);
+            ps_blocks.push((ps_dir, lines.clone(), *expected_last));
+            sh_blocks.push((sh_dir, lines.clone(), *expected_last));
+        }
+
+        if let Err(err) = run_blocks_in_powershell(&ps_blocks) {
+            return Err(format!("docs/guide/{}.md failed in PowerShell:\n{err}", job.topic));
+        }
+        if let Err(err) = run_blocks_in_posix_sh(&sh_path, &sh_blocks) {
+            return Err(format!("docs/guide/{}.md failed in POSIX sh:\n{err}", job.topic));
+        }
+        Ok(())
+    });
+    assert!(
+        failures.is_empty(),
+        "cross-shell guide examples failed:\n{}",
+        failures.join("\n")
+    );
+
+    if topic_filter.is_none() {
+        assert!(checked >= 15, "expected at least 15 cross-shell examples, checked {checked}");
+    }
 
     // Negative proof: single-quoted JSON fails in PowerShell and is caught by this harness.
     let bad_dir = tempfile::tempdir().unwrap();
-    let bad_lines = [
-        "rendom scene new --name bad --by anna",
-        r#"rendom scene set looks.slate '{"preset":"wet_slate"}' --by anna"#,
-    ];
+    let bad_blocks = vec![(
+        bad_dir.path().to_path_buf(),
+        vec![
+            "rendom scene new --name bad --by anna".to_owned(),
+            r#"rendom scene set looks.slate '{"preset":"wet_slate"}' --by anna"#.to_owned(),
+        ],
+        0,
+    )];
     assert!(
-        run_lines_in_powershell(&bad_lines, bad_dir.path(), 0).is_err(),
+        run_blocks_in_powershell(&bad_blocks).is_err(),
         "single-quoted JSON must fail in PowerShell"
     );
 }
