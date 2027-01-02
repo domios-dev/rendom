@@ -211,6 +211,11 @@ impl<'s> Play<'s> {
         Ok(play)
     }
 
+    /// Scene data used to resolve names and seed script choices.
+    pub fn scene(&self) -> &rendom_scene::Scene {
+        self.draft.scene()
+    }
+
     /// Declares an act and returns its real start and end as soon as its path is known.
     pub fn act(&mut self, act: Act, place: &Place) -> Result<Span, Error> {
         self.declare(act, place, None)
@@ -1133,6 +1138,9 @@ impl<'s> Play<'s> {
     }
 
     pub(crate) fn validate(&self) -> Result<Vec<ShotGrid>, Error> {
+        if !self.draft.scene().scripts.is_empty() {
+            Order::new(&self.draft)?.check_terminal(&self.draft, &self.strikes, false)?;
+        }
         let grids = self.grids()?;
         let spans = self.writer_spans();
         self.draft.check_writers(Some(&self.strikes), &spans)?;

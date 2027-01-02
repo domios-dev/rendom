@@ -285,6 +285,12 @@ impl Draft {
         self.id
     }
 
+    /// Binds the rows to the same inputs as the caller that prepared them.
+    pub fn with_input_digest(mut self, digest: Digest) -> Self {
+        self.id.digest = digest;
+        self
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
@@ -449,6 +455,7 @@ impl Draft {
             rows,
             lazy_digest: None,
             notes: Default::default(),
+            inputs: Default::default(),
         })
     }
 }
@@ -738,9 +745,22 @@ pub struct Snapshot {
     rows: Option<Arc<Performance>>,
     lazy_digest: Option<Arc<std::sync::OnceLock<Digest>>>,
     notes: Arc<PerformanceNotes>,
+    inputs: Arc<[PathBuf]>,
 }
 
 impl Snapshot {
+    /// Source files used by the loader to make this snapshot.
+    pub fn inputs(&self) -> &[PathBuf] { &self.inputs }
+
+    /// Adds the loader's file dependencies to the ready snapshot.
+    pub fn with_inputs(mut self, mut inputs: Vec<PathBuf>) -> Self {
+        inputs.extend_from_slice(&self.inputs);
+        inputs.sort();
+        inputs.dedup();
+        self.inputs = inputs.into();
+        self
+    }
+
     pub fn performance_notes(&self) -> &PerformanceNotes { &self.notes }
 
     pub fn with_performance_notes(mut self, notes: PerformanceNotes) -> Self {
@@ -773,6 +793,7 @@ impl Snapshot {
             rows: None,
             lazy_digest: Some(Default::default()),
             notes: Default::default(),
+            inputs: Default::default(),
         })
     }
 

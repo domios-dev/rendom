@@ -229,7 +229,7 @@ pub struct Scene {
     pub acts: Vec<crate::Act>,
     /// Film script files in execution order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scripts: Vec<String>,
+    pub scripts: Vec<Script>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<crate::Sound>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -238,6 +238,56 @@ pub struct Scene {
     pub rooms: Vec<crate::Room>,
     /// The shots in the order of the film.
     pub shots: Vec<Shot>,
+}
+
+/// A possible script strike can wait while the authored clock is being checked.
+pub fn waits_for_script(at: &When, error: &Error) -> bool {
+    error.code == "clock.unknown_strike" && at.strike.as_ref().is_some_and(|name| {
+        name.as_str().ends_with(".starts") || name.as_str().ends_with(".ends")
+    })
+}
+
+/// A film script in declaration order. The short form is a file running API 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Script {
+    Named(ScriptFile),
+    File(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptFile {
+    pub name: Name,
+    pub file: String,
+    #[serde(default = "script_api")]
+    pub api: u32,
+}
+
+const fn script_api() -> u32 { 1 }
+
+impl Script {
+    pub fn file(&self) -> &str {
+        match self {
+            Self::Named(script) => &script.file,
+            Self::File(file) => file,
+        }
+    }
+
+    pub fn api(&self) -> u32 {
+        match self {
+            Self::Named(script) => script.api,
+            Self::File(_) => script_api(),
+        }
+    }
+
+    /// The name used to remove this declaration.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Named(script) => script.name.as_str(),
+            Self::File(file) => file,
+        }
+    }
 }
 
 /// One authored keyframe of an object's world pose over film time.
@@ -1598,7 +1648,7 @@ impl Scene {
     pub fn check_awaiting_acts(&self, time: &FilmTime) -> Vec<Error> {
         let waiting: Vec<_> = self.acts.iter().flat_map(|act| crate::act_strikes(&act.name))
             .filter_map(|name| time.strikes.get(&name).err()).collect();
-        self.check_time(time).into_iter()
+        check_time(self, time, !self.scripts.is_empty()).into_iter()
             .chain(self.acts.iter().filter_map(|act| act.from.resolve(&time.strikes).err()))
             .filter(|error| !waiting.contains(error))
             .collect()
@@ -1606,7 +1656,7 @@ impl Scene {
 
     /// Checks every time reference, shot boundary, and key ordering against `time`.
     pub fn check_time(&self, time: &FilmTime) -> Vec<Error> {
-        check_time(self, time)
+        check_time(self, time, false)
     }
 }
 

@@ -24,8 +24,8 @@ pub use performance::{Act, Base, BaseStep, Channel, ClipShare, Deed, Draft, Even
 pub use sound::{Bus, FilledSound, Room, Sound, SoundStart, Under};
 pub use writers::{Layer, WriterSpan, check_writers, is_foot};
 pub use scene::{
-    Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Seen, Shot, ShotPath,
-    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles,
+    Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Script, ScriptFile, Seen, Shot, ShotPath,
+    Speed, TABLE_SCHEMA, TableFile, TableMaker, Track, TrackKey, OWN_COLOURS, own_colours, turn_from_angles, waits_for_script,
 };
 pub use state::{FrameState, ObjectPose, ObjectState, WorldBox, authored_key_at, camera_at, camera_rests, check_view_camera, event_ticks, object_pose_at, state_at, update_state_at, wake_objects, wind_field, with_view_camera};
 pub use table_bin::{

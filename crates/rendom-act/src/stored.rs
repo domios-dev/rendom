@@ -4,7 +4,7 @@ use crate::Play;
 use crate::order::refused;
 use crate::rows::{MAX_BYTES, ShotGrid, too_large};
 use rendom_core::{Digest, Error, FilmTime, Name, Strikes};
-use rendom_scene::{Draft, Performance, PerformanceNotes, Performed, Snapshot};
+use rendom_scene::{Draft, Performance, PerformanceNotes, Performed, SceneId, Snapshot};
 use rendom_solid::Solid;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,6 +91,8 @@ struct Manifest {
     schema: String,
     performer: Digest,
     source: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authored: Option<Digest>,
     made: Strikes,
     notes: PerformanceNotes,
     shots: BTreeMap<Name, Part>,
@@ -134,6 +136,17 @@ pub struct Stored {
 
 /// Reads a current performance if one exists, otherwise performs without publishing files.
 pub fn preview(draft: Draft, solid: &Solid, folder: &Path) -> Result<Snapshot, Error> {
+    crate::require_authored(&draft)?;
+    preview_with(draft, solid, folder, |_| Ok(()))
+}
+
+/// Previews a script-directed draft without writing a cache.
+pub fn preview_with(
+    draft: Draft,
+    solid: &Solid,
+    folder: &Path,
+    direct: impl FnOnce(&mut Play<'_>) -> Result<(), Error>,
+) -> Result<Snapshot, Error> {
     let kept = folder.join("kept");
     if kept.join(MANIFEST).exists() {
         return open_kept(draft, &kept).map(|(snapshot, _)| snapshot);
@@ -154,7 +167,9 @@ pub fn preview(draft: Draft, solid: &Solid, folder: &Path) -> Result<Snapshot, E
     {
         return Ok(snapshot.with_performance_notes(saved.notes));
     }
-    crate::perform(draft, solid)
+    let mut play = Play::new(draft, solid)?;
+    direct(&mut play)?;
+    play.finish()
 }
 
 /// Reuses checked shot data when possible. A kept performance must agree with the inputs.
@@ -162,6 +177,17 @@ pub fn perform_cached(
     draft: Draft,
     solid: &Solid,
     folder: &Path,
+) -> Result<(Snapshot, Stored), Error> {
+    crate::require_authored(&draft)?;
+    perform_cached_with(draft, solid, folder, |_| Ok(()))
+}
+
+/// Directs a draft on a cache miss, after its authored acts and before making the shot rows.
+pub fn perform_cached_with(
+    draft: Draft,
+    solid: &Solid,
+    folder: &Path,
+    direct: impl FnOnce(&mut Play<'_>) -> Result<(), Error>,
 ) -> Result<(Snapshot, Stored), Error> {
     let kept = folder.join("kept");
     if kept.join(MANIFEST).exists() {
@@ -195,8 +221,8 @@ pub fn perform_cached(
         ));
     }
 
-    crate::require_authored(&draft)?;
     let mut play = Play::new(draft, solid)?;
+    direct(&mut play)?;
     play.warn_later_routes()?;
     let grids = play.validate()?;
     let mut total = 0usize;
@@ -205,6 +231,7 @@ pub fn perform_cached(
         schema: FORMAT.into(),
         performer: performer(),
         source: play.draft.id().digest,
+        authored: None,
         made: play.made.clone(),
         notes: play.notes(),
         shots: BTreeMap::new(),
@@ -331,6 +358,7 @@ pub fn freeze(snapshot: &Snapshot, clock: &FilmTime, folder: &Path) -> Result<Ve
         schema: FORMAT.into(),
         performer: performer(),
         source: snapshot.id().digest,
+        authored: (!film.scene.scripts.is_empty()).then(|| SceneId::of(0, film.scene, clock).digest),
         made,
         notes: snapshot.performance_notes().clone(),
         shots: BTreeMap::new(),
@@ -378,13 +406,15 @@ pub fn open_frozen(draft: Draft, folder: &Path) -> Result<Snapshot, Error> {
         ));
     }
     let saved = manifest(folder).map_err(|error| fault(error.to_string()))?;
-    if saved.schema != FORMAT || saved.performer != performer() || saved.source != draft.id().digest
+    if saved.schema != FORMAT || saved.performer != performer()
+        || saved.authored.unwrap_or(saved.source) != draft.id().digest
     {
         return Err(fault(
             "the frozen snapshot differs from the scene, clock or performer version".into(),
         ));
     }
     let shots = read_all(folder, &saved).map_err(fault)?;
+    let draft = draft.with_input_digest(saved.source);
     let of = draft.id();
     draft
         .finish(Performance { of, shots }, saved.made)

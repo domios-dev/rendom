@@ -8,10 +8,19 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+edit = ["dep:rendom-store", "dep:serde_json"]
+
 [dependencies]
 libm = "=0.2.16"
 mlua = { version = "=0.11.6", default-features = false, features = ["luau"] }
 rendom-core = { path = "../rendom-core" }
 rendom-layout = { path = "../rendom-layout" }
-rendom-store = { path = "../rendom-store" }
+rendom-act = { path = "../rendom-act" }
+rendom-scene = { path = "../rendom-scene" }
+rendom-store = { path = "../rendom-store", optional = true }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+rendom-solid = { path = "../rendom-solid" }
 serde_json = "1"

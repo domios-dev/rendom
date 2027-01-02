@@ -27,13 +27,13 @@ rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-kit rendom-motion
 rendom-layout: rendom-core rendom-scene
-rendom-script: rendom-core rendom-layout rendom-store
 rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
 rendom-mesh: rendom-core
 rendom-solid: rendom-core rendom-mesh rendom-scene
 rendom-act: rendom-cache rendom-core rendom-motion rendom-scene rendom-solid
+rendom-script: rendom-core rendom-layout rendom-act rendom-scene rendom-store
 rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
