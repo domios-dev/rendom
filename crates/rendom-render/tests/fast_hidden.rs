@@ -251,6 +251,60 @@ fn close_wall_far_from_the_origin_keeps_its_own_draw() {
 }
 
 #[test]
+fn rounding_at_a_distant_origin_keeps_the_edge_of_a_doorway_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = cube(dir.path(), "grid.glb", 24, false);
+    let bit = cube(dir.path(), "small.glb", 2, false);
+    let x = 3000.0;
+    let focal_px = 1080.0 / 20.0_f64.to_radians().tan();
+    // The unrounded query ends in the tile before x = 2104. The world-space
+    // vertex addition rounds outwards, across that tile boundary and into the opening.
+    let wall_edge = 1920.0 + 184.5;
+    let query_edge = 1920.0 + 182.0;
+    let lens_shift = (0.0048828125 + 0.00013) / 0.08 - (query_edge - 1920.0) / focal_px;
+    let front = 0.00146484375 / (lens_shift + (wall_edge - 1920.0) / focal_px);
+    let objects = vec![
+        object(
+            "left",
+            [x - 0.25, front + 0.0005, 1.5],
+            [0.5029296875, 0.001, 0.4],
+            "red",
+            &grid,
+        ),
+        object(
+            "right",
+            [x + 0.251953125, front + 0.0005, 1.5],
+            [0.5, 0.001, 0.4],
+            "red",
+            &grid,
+        ),
+        crowd(&mut Rng(44), [x - 7.0, 29.0, 1.5], [2.0, 2.0, 1.0], 1500),
+        object(
+            "witness",
+            [x + 0.0048828125, 0.0802, 1.5],
+            [0.00026, 0.0004, 0.0001],
+            "blue",
+            &grid,
+        ),
+    ];
+    let camera = json!({"at":0, "pos":[x,0,1.5], "target":[x,5,1.5], "vfov":40,
+        "shift":[lens_shift / (2.0 * 20.0_f64.to_radians().tan()), 0]});
+    let mut scene = scene(objects, &bit, camera);
+    let size = [3840, 2160];
+    let shot = parity(dir.path(), &scene, size);
+    assert!(
+        shot.rejected[1] + shot.rejected[2] > 0,
+        "the wall should hide copies"
+    );
+    scene["objects"].as_array_mut().unwrap().pop();
+    let without_witness = render(dir.path(), &scene, size, false);
+    assert!(
+        shot.pixels != without_witness.pixels,
+        "the witness should show through the opening"
+    );
+}
+
+#[test]
 fn random_walls_reject_work_without_changing_pixels() {
     let dir = tempfile::tempdir().unwrap();
     let grid = cube(dir.path(), "grid.glb", 24, false);
@@ -326,6 +380,100 @@ fn rectangle_reaches_one_pixel_into_each_neighbouring_tile() {
     let done = Runner::new(&gpu).run(graph).unwrap();
     // The projected pixels [8,15] only touch tile 1. The guard reaches tiles 0 and 2.
     assert_eq!(done.values::<f32>(ticket).unwrap(), &[7.0, 7.0, 16.0, 16.0]);
+}
+
+#[test]
+fn foliage_caps_keep_the_earliest_accepted_rows_in_camera_and_shadow_buckets() {
+    let gpu = Device::new(DeviceOptions::default()).unwrap();
+    let compiler = Compiler::new().include_dir(rendom_core::SLANG_FOLDER);
+    let indirect = gpu
+        .kernel(
+            &compiler
+                .compile(&ShaderSource::file(
+                    "<rendom>/render/fast/foliage_indirect.slang",
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+    let compact = gpu
+        .kernel(
+            &compiler
+                .compile(
+                    &ShaderSource::file("<rendom>/render/fast/foliage_cull.slang")
+                        .define("FOLIAGE_COMPACT", 1)
+                        .entry("compact"),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+    let mut graph = Graph::new("stable foliage capacity");
+    let chunks = graph.temp_buffer("source chunks", 24);
+    graph.upload(chunks, &[[0u32, 3, 0], [3, 3, 0]]);
+    let counts = graph.temp_buffer("chunk counts", 40);
+    graph.upload(counts, &[[1u32, 0, 0, 0, 2], [2, 1, 0, 0, 2]]);
+    let masks = graph.temp_buffer("chunk masks", 320);
+    let mut words = [0u32; 80];
+    words[0] = 0b001;
+    words[32] = 0b101;
+    words[40] = 0b011;
+    words[48] = 0b100;
+    words[72] = 0b110;
+    graph.upload(masks, &words);
+    let picks = graph.temp_buffer("picks", 96);
+    graph.upload(
+        picks,
+        &[17u32, 0, 16, 1, 17, 18].map(|mask| [mask, 1.0f32.to_bits(), 1.0f32.to_bits(), 0]),
+    );
+
+    let ranges = graph.temp_buffer("bucket ranges", 80);
+    graph.upload(
+        ranges,
+        &[
+            [0u32, 2, 0, 1],
+            [0, 2, 1, 2],
+            [0, 2, 2, 2],
+            [0, 2, 2, 2],
+            [0, 2, 2, 3],
+        ],
+    );
+    let entries = graph.temp_buffer("entries", 48);
+    graph.upload(entries, &[[0u32, 3, 0, 0], [1, 3, 0, 0], [4, 3, 0, 0]]);
+    let order = graph.temp_buffer("entry order", 12);
+    graph.upload(order, &[0u32, 1, 2]);
+    let offsets = graph.temp_buffer("chunk offsets", 40);
+    let commands = graph.temp_buffer("indexed commands", 60);
+    let direct = graph.temp_buffer("direct commands", 48);
+    graph
+        .pass("foliage indirect", &indirect)
+        .constants("iparams", &[1u32, 2, 0, 0])
+        .read("bucket_ranges", ranges)
+        .read("chunk_counts", counts)
+        .read("entry_order", order)
+        .read("entries", entries)
+        .write("chunk_offsets", offsets)
+        .write("indexed_cmds", commands)
+        .write("direct_cmds", direct)
+        .threads([5, 1, 1]);
+    let visible = graph.temp_buffer("visible lists", 160);
+    graph
+        .pass("foliage compact", &compact)
+        .constants("cparams", &[2u32, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        .read("chunks", chunks)
+        .read("picks", picks)
+        .read("chunk_masks", masks)
+        .read("chunk_offsets", offsets)
+        .write("visible_lists", visible)
+        .threads([512, 1, 1]);
+    let (a, b) = (graph.read_back(commands), graph.read_back(visible));
+    let done = Runner::new(&gpu).run(graph).unwrap();
+    let commands = done.values::<u32>(a).unwrap();
+    assert_eq!([commands[1], commands[6], commands[11]], [2, 1, 2]);
+    let rows = done.values::<u32>(b).unwrap();
+    assert_eq!(
+        [rows[0], rows[4], rows[8], rows[32], rows[36]],
+        [0, 3, 5, 0, 2]
+    );
 }
 
 #[test]

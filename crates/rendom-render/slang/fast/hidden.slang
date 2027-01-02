@@ -122,10 +122,15 @@ float depthRoundoff(float row_extent)
 
 bool hiddenRect(float2 lo_ndc, float2 hi_ndc, float nearest, float roundoff, uint kind, uint count)
 {
+    float safe_nearest = nearest - roundoff;
+    if (safe_nearest <= hidden_camera.near_z) return false;
+    // Both the numerator and the denominator of view_xy / view_z can move by roundoff.
+    float2 ratio = max(abs(lo_ndc), abs(hi_ndc));
+    float2 pad = (1.0 + ratio) * (roundoff / safe_nearest);
     float2 shift = float2(hidden_camera.shift_x, hidden_camera.shift_y);
     float2 proj = float2(hidden_camera.inv_half_x, hidden_camera.inv_half_y);
-    lo_ndc = (lo_ndc - shift) * proj;
-    hi_ndc = (hi_ndc - shift) * proj;
+    lo_ndc = (lo_ndc - pad - shift) * proj;
+    hi_ndc = (hi_ndc + pad - shift) * proj;
 
     float4 bounds = hiddenPixelBounds(lo_ndc, hi_ndc, hidden_camera.size);
     float2 lo_px = bounds.xy;
@@ -144,8 +149,7 @@ bool hiddenRect(float2 lo_ndc, float2 hi_ndc, float nearest, float roundoff, uin
     uint hi_row = offset + upper.y * row_width;
     float depth = min(min(hidden_depth[lo_row + lower.x], hidden_depth[lo_row + upper.x]),
                       min(hidden_depth[hi_row + lower.x], hidden_depth[hi_row + upper.x]));
-    nearest = max(nearest - roundoff, hidden_camera.near_z);
-    bool occluded = hidden_camera.near_z / nearest + 2.0e-6 < depth;
+    bool occluded = hidden_camera.near_z / safe_nearest + 2.0e-6 < depth;
 #ifdef HIDDEN_DIAGNOSTICS
     if (occluded) countHidden(lo_px, hi_px, kind, count);
 #endif

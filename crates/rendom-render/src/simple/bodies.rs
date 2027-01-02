@@ -314,6 +314,17 @@ fn base_clips(
             time: clip.time,
             weight: clip.weight,
         });
+        let mut active = samples.iter().filter(|sample| sample.weight > 0.0);
+        if let Some(one) = active.next()
+            && one.weight == 1.0
+            && active.next().is_none()
+            && !goals(actor, state).iter().any(|goal| rendom_scene::is_foot(&goal.limb))
+        {
+            let duration = skeleton.clips.get(one.clip).map_or(0.0, |clip| clip.duration);
+            return (samples, AnimationClock {
+                clip: Some(one.clip), time: one.time, duration: if looping { duration } else { 0.0 }
+            });
+        }
         // Performed clips carry a continuous unwrapped clock. A blend or a loop
         // inside that performance does not cut the cloth history.
         let clock = AnimationClock {
