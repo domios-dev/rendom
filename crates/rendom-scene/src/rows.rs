@@ -275,6 +275,14 @@ impl Film<'_> {
             || self.rows.is_some_and(|rows| rows.shots.values().any(|shot| shot.channels.keys().any(&matches)))
     }
 
+    /// Whether a track or performance channel has a value above the given threshold.
+    pub fn track_exceeds(&self, name: &Name, threshold: f32) -> bool {
+        self.scene.tracks.get(name).is_some_and(|track| track.keys.iter().any(|key| key.value > threshold))
+            || self.rows.is_some_and(|rows| rows.shots.values().any(|shot| {
+                shot.channels.get(name).is_some_and(|channel| channel.values.iter().any(|&value| value > threshold))
+            }))
+    }
+
     /// The authored limbs whose fallback can change during a cut history.
     pub fn led_limbs(&self) -> impl Iterator<Item = (&Name, Name, &rendom_core::When)> {
         self.scene.acts.iter().flat_map(|act| {

@@ -1164,14 +1164,14 @@ impl Geometry {
         let mut named = Vec::new();
         let mut defaults = Vec::new();
         let mut bindings = Vec::new();
-        let mut has_authored_track = false;
+        let mut has_shape_channel = false;
         for group in &world.groups {
             let own = if let Some(object) = object(group) {
                 let own = scene.shape_of(object, &BTreeMap::new())?;
                 if let Some((shape, values)) = &own {
                     for (offset, knob) in shape.values.iter().enumerate() {
                         if let Ok(name) = Name::new(&format!("{}.{}", object.name, knob.name)) {
-                            has_authored_track |= scene.tracks.contains_key(&name);
+                            has_shape_channel |= film.has_track_matching(|track| track == &name);
                             bindings.push((defaults.len() + offset, name));
                         }
                     }
@@ -1193,9 +1193,8 @@ impl Geometry {
             }
             named.push(own);
         }
-        // Preserve the authored-track gate. Once enabled, the sample can also
-        // supply performed values for any of the named shapes.
-        let form_tracks = has_authored_track.then_some(FormTracks { defaults, bindings });
+        // Both authored tracks and performed channels can change named shapes.
+        let form_tracks = has_shape_channel.then_some(FormTracks { defaults, bindings });
         let form = |own: &Option<(rendom_kit::Shape, Vec<f32>)>| -> Option<usize> {
             let (shape, _) = own.as_ref()?;
             kinds.keys().position(|name| *name == shape.name)

@@ -7,7 +7,7 @@ mod stored;
 mod walk;
 
 pub use play::{Play, Span};
-pub use stored::{Stored, freeze, home, open_frozen, perform_cached, preview};
+pub use stored::{Stored, freeze, home, open_frozen, perform_cached, perform_cached_with, preview, preview_with};
 pub use walk::WalkState;
 
 use rendom_core::Error;

@@ -349,6 +349,7 @@ fn solve_layout(
         &screen_placed,
         strikes,
         &waiting,
+        !layout.scripts.is_empty(),
         aspect,
     )?;
 
@@ -557,11 +558,13 @@ fn solve_all_shots(
     screen_placed: &BTreeSet<Name>,
     strikes: &Strikes,
     waiting: &[Error],
+    scripts_pending: bool,
     aspect: f64,
 ) -> Result<(Vec<Shot>, BTreeMap<Name, Vec<CameraSolveReport>>, Vec<Name>), Error> {
     let check_time = |at: &When| match at.resolve(strikes) {
         Ok(_) => Ok(()),
-        Err(error) if waiting.contains(&error) => Ok(()),
+        Err(error) if waiting.contains(&error)
+            || (scripts_pending && rendom_scene::waits_for_script(at, &error)) => Ok(()),
         Err(error) => Err(error),
     };
     let mut solved_shots = Vec::with_capacity(shots.len());

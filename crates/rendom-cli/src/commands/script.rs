@@ -20,7 +20,7 @@ const FILE: Arg = Arg {
     about: "The edit script to run against the scene.",
 };
 
-const API: Arg = Arg {
+pub(crate) const API: Arg = Arg {
     name: "--api",
     value: "NUMBER",
     required: false,
@@ -36,6 +36,15 @@ const UNTRUSTED: Arg = Arg {
     unit: "switch",
     default: "off",
     about: "Use the extra ten-second time limit for a script from someone else.",
+};
+
+const FILM: Arg = Arg {
+    name: "--film",
+    value: "",
+    required: false,
+    unit: "switch",
+    default: "off",
+    about: "Perform the scene's film scripts. A supplied file can be tried before adding it.",
 };
 
 const ERRORS: &[ErrorDoc] = &[
@@ -101,9 +110,9 @@ pub const COMMANDS: &[Command] = &[
     Command {
         path: &["script", "check"],
         topic: "script",
-        summary: "Check an edit script twice in fresh VMs and preview the edits.",
-        usage: "rendom script check FILE [--untrusted] [--api NUMBER] [--scene FILE] [--time FILE]",
-        args: &[FILE, UNTRUSTED, API, SCENE, TIME],
+        summary: "Check scene edits or film directions twice in fresh Luau machines.",
+        usage: "rendom script check [FILE] [--film] [--untrusted] [--api NUMBER] [--scene FILE] [--time FILE]",
+        args: &[FILM, UNTRUSTED, API, SCENE, TIME],
         example: Example {
             command: "rendom script check lamps.luau",
             needs_gpu: false,
@@ -126,7 +135,7 @@ fn invoke(command: &Command, rest: &[String], check: bool) -> Envelope {
     }
 }
 
-fn read_script(file: &str) -> Result<String, Error> {
+pub(crate) fn read_script(file: &str) -> Result<String, Error> {
     let bad_file = |error: std::io::Error| {
         let kind = if error.kind() == std::io::ErrorKind::NotFound {
             Failure::NotFound
@@ -174,6 +183,20 @@ fn read_script(file: &str) -> Result<String, Error> {
 }
 
 fn run(words: &Words, checking: bool) -> Result<(Value, Vec<String>), Error> {
+    if checking && (words.has("--film") || words.plain.is_empty()) {
+        let script = match words.plain.as_slice() {
+            [] => None,
+            [file] => Some((std::path::Path::new(file), words.number("--api")?.unwrap_or(1))),
+            _ => return Err(words.wrong("give at most one film script file")),
+        };
+        let data = crate::load::check_scripts(
+            &words.scene(),
+            words.get("--time").map(std::path::Path::new),
+            script,
+            words.has("--untrusted"),
+        )?;
+        return Ok((data, vec!["rendom guide film-scripts".into()]));
+    }
     let [file] = words.exactly("one script file")?;
     let api = words.number("--api")?.unwrap_or(1);
     let text = read_script(file)?;

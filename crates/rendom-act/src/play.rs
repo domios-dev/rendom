@@ -211,6 +211,21 @@ impl<'s> Play<'s> {
         Ok(play)
     }
 
+    /// Scene data used to resolve names and seed script choices.
+    pub fn scene(&self) -> &rendom_scene::Scene {
+        self.draft.scene()
+    }
+
+    /// The first tick outside the film.
+    pub fn end(&self) -> Tick {
+        self.draft.time().end
+    }
+
+    /// Work a declaration can do against the authored bodies and preceding acts.
+    pub fn act_work(&self) -> usize {
+        32 + self.objects.len() + self.made.0.len() / 2
+    }
+
     /// Declares an act and returns its real start and end as soon as its path is known.
     pub fn act(&mut self, act: Act, place: &Place) -> Result<Span, Error> {
         self.declare(act, place, None)
@@ -227,11 +242,18 @@ impl<'s> Play<'s> {
         }
         let [starts_name, ends_name] = act_strikes(&act.name);
         if self.strikes.0.contains_key(&starts_name) || self.strikes.0.contains_key(&ends_name) {
-            let fault = refused(
+            let next = "give the act a unique name";
+            let mut fault = refused(
                 "perform.two_writers",
                 format!("the strikes of {} already have a writer", act.name),
-                "give the act a unique name",
+                next,
             );
+            if let Some(first) = self.actions.values().flatten().find(|action| action.act.name == act.name) {
+                fault.more.push(located(
+                    refused("perform.two_writers", format!("first declaration of {}", act.name), next),
+                    first.place.clone(),
+                ));
+            }
             return Err(fault);
         }
         let starts = act.from.resolve(&self.strikes)?;
@@ -1133,6 +1155,9 @@ impl<'s> Play<'s> {
     }
 
     pub(crate) fn validate(&self) -> Result<Vec<ShotGrid>, Error> {
+        if !self.draft.scene().scripts.is_empty() {
+            Order::new(&self.draft)?.check_terminal(&self.draft, &self.strikes, false)?;
+        }
         let grids = self.grids()?;
         let spans = self.writer_spans();
         self.draft.check_writers(Some(&self.strikes), &spans)?;
@@ -1164,7 +1189,16 @@ impl<'s> Play<'s> {
     }
 
     pub(crate) fn notes(&self) -> PerformanceNotes {
+        let authored: BTreeSet<_> = self.draft.scene().acts.iter().map(|act| &act.name).collect();
+        let directed_acts = self.actions.values().flatten()
+            .filter(|action| !authored.contains(&action.act.name))
+            .map(|action| rendom_scene::DirectedAct {
+                name: action.act.name.clone(),
+                who: action.act.who.clone(),
+                source: action.place.clone(),
+            }).collect();
         PerformanceNotes {
+            directed_acts,
             omitted: self.left_out.iter().cloned().collect(),
             held: self.held.iter().cloned().collect(),
             route_warnings: self.route_warnings.iter().cloned().collect(),

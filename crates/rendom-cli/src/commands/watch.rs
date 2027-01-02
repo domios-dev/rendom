@@ -171,12 +171,19 @@ impl Files {
             let text = std::fs::read_to_string(scene).unwrap_or_default();
             if let Ok(value) = serde_json::from_str(text.trim_start_matches('\u{feff}')) {
                 named(&value, folder, &mut all);
+                for script in value["scripts"].as_array().into_iter().flatten() {
+                    let file = script.as_str().or_else(|| script["file"].as_str());
+                    if let Some(file) = file.filter(|file| rendom_scene::path_fault(file).is_none()) {
+                        all.insert(folder.join(file));
+                    }
+                }
             }
         }
         let mut folders: HashMap<PathBuf, HashMap<OsString, (PathBuf, Stamp)>> = HashMap::new();
         let mut shading = BTreeSet::new();
         for path in all {
             let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { continue };
+            let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
             if is_slang(name) {
                 shading.insert(folder.to_owned());
             }
@@ -200,10 +207,9 @@ impl Files {
         Self { folders, shading }
     }
 
-    /// Adds include paths reported by the renderer without consuming changes to
-    /// paths the existing snapshot has already observed.
-    pub(crate) fn follow_shaders(&mut self, shaders: &[PathBuf]) {
-        let added = Self::from_paths(&[], None, shaders);
+    /// Adds source and include paths without consuming changes the watcher has already observed.
+    pub(crate) fn follow_paths(&mut self, paths: &[PathBuf]) {
+        let added = Self::from_paths(&[], None, paths);
         self.shading.extend(added.shading);
         for (folder, paths) in added.folders {
             let existing = self.folders.entry(folder).or_default();
