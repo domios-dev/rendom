@@ -104,7 +104,7 @@ fn replay(gpu: &Device, native: Graph) -> Result<Replay> {
     let mut counts = vec![0; native.resources.len()];
     for (pass, live) in native.passes.iter().zip(&live) {
         if *live {
-            for &(id, _, _) in &pass.uses {
+            for &(id, _, _) in pass.accesses() {
                 counts[id.index as usize] += 1;
             }
         }
@@ -190,11 +190,14 @@ fn overwrite(frame: &GraphData<usize>, resource: usize) -> GraphData<usize> {
                 value: 0,
             },
             uses: vec![(id, Use::Write, GpuUse::CopyTo)],
+            scene_reads: None,
             place: Location::caller(),
         }],
         readbacks: 0,
         checkpoints: Vec::new(),
         error: None,
+        imports: Default::default(),
+        scene_dependencies: Default::default(),
     }
 }
 
@@ -275,6 +278,7 @@ fn prepared(
                 work,
                 name: pass.name,
                 uses: pass.uses,
+                scene_reads: pass.scene_reads,
                 place: pass.place,
             }
         })
@@ -287,5 +291,7 @@ fn prepared(
         readbacks: native.readbacks,
         checkpoints: native.checkpoints,
         error: native.error,
+        imports: Default::default(),
+        scene_dependencies: Default::default(),
     }
 }
