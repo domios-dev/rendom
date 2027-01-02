@@ -102,6 +102,7 @@ impl FrameInputs<'_> {
             light_zones,
             acts: _,
             scripts: _,
+            sound: _,
             sounds: _,
             buses: _,
             rooms: _,

@@ -21,7 +21,7 @@ mod writers;
 pub use check::{other_spelling, path_fault};
 pub use read::{OBJECT_RELATION_KEYS, keep_tables, read_table_ref, shapes_twice};
 pub use performance::{Act, Base, BaseStep, Channel, ClipShare, Deed, DirectedAct, Draft, Event, Foot, Film, Goal, LimbGoal, Performance, PerformanceNotes, Performed, Pose, ROW_STEP, SceneId, Snapshot, act_strikes};
-pub use sound::{Bus, FilledSound, Room, Sound, SoundStart, Under};
+pub use sound::{Bus, FilledSound, Room, SOUND_KNOBS, Sound, SoundSettings, SoundStart, Under};
 pub use writers::{Layer, WriterSpan, check_writers, is_foot};
 pub use scene::{
     Build, CameraKey, Ease, BANDS, End, FLAT, Film as FilmHooks, Fit, Forest, Group, IkKind, IkSpace, IkTarget, LayerFile, LightMode, LightZone, Look, MOST_BANDS, Object, ObjectKey, Picture, RetargetSpec, RigLink, SCHEMA, Scene, Script, ScriptFile, Seen, Shot, ShotPath,

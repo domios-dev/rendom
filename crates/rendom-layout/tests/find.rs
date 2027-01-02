@@ -475,6 +475,7 @@ fn find_on_200_object_scene() {
         light_zones: Vec::new(),
         acts: Vec::new(),
         scripts: Vec::new(),
+        sound: None,
         sounds: Vec::new(),
         buses: Vec::new(),
         rooms: Vec::new(),
