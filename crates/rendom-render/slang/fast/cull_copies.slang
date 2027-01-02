@@ -9,6 +9,7 @@ static const uint CELL_SMALL_FADE = 1u;
 static const uint CELL_HAS_VOXELS = 2u;
 static const uint CELL_IS_BOX     = 4u;
 static const uint CHUNK_SIZE      = 256u;
+static const uint MASK_WORDS      = CHUNK_SIZE / 32u;
 static const uint NO_CMD          = 0xffffffffu;
 
 struct CullParams
@@ -60,9 +61,9 @@ struct CellMeta
     float max_height;
     float max_xy_diam;
     uint flags;
+    uint first_chunk;
     uint _pad0;
     uint _pad1;
-    uint _pad2;
 };
 
 struct InstanceCull
@@ -81,10 +82,8 @@ struct BatchMeta
     uint solid_cmd_idx;
     uint cutout_cmd_idx;
     uint box_cmd_idx;
-    uint first_triangle;
-    uint solid_count;
-    uint triangle_count;
-    uint first_corner;
+    uint first_chunk;
+    uint chunk_count;
 };
 
 struct WorkItem
@@ -93,6 +92,7 @@ struct WorkItem
     uint first_inst;
     uint inst_count;
     uint fully_inside;
+    uint chunk; // Stable batch/cell index, independent of the dispatch slot.
 };
 
 struct FarCellEmit
@@ -168,7 +168,6 @@ StructuredBuffer<DrawIndexedCmd> init_mesh_cmds;
 StructuredBuffer<DrawBoxCmd> init_box_cmds;
 RWStructuredBuffer<DrawIndexedCmd> mesh_cmds;
 RWStructuredBuffer<DrawBoxCmd> box_cmds;
-RWStructuredBuffer<uint> batch_counts;
 RWStructuredBuffer<uint> dispatch_args;
 RWStructuredBuffer<uint> far_cell_count;
 
@@ -183,10 +182,6 @@ void cull_reset(uint3 dtid : SV_DispatchThreadID)
         dispatch_args[1] = 1u;
         dispatch_args[2] = 1u;
         far_cell_count[0] = 0u;
-    }
-    if (tid < params.batch_count)
-    {
-        batch_counts[tid] = 0u;
     }
     if (tid < params.mesh_cmd_count)
     {
@@ -274,6 +269,7 @@ void cull_cells(uint3 dtid : SV_DispatchThreadID)
         w.first_inst = cell.first_instance + offset;
         w.inst_count = min(CHUNK_SIZE, cell.instance_count - offset);
         w.fully_inside = fully_inside;
+        w.chunk = meta.first_chunk + k;
         work_items[slot] = w;
     }
 }
@@ -282,11 +278,12 @@ void cull_cells(uint3 dtid : SV_DispatchThreadID)
 #if MODE == 2
 StructuredBuffer<WorkItem> work_items;
 StructuredBuffer<CellMeta> cell_meta;
-StructuredBuffer<BatchMeta> batches;
 StructuredBuffer<InstanceCull> instances;
 StructuredBuffer<PieceNow> now;
-RWStructuredBuffer<uint> batch_counts;
-RWStructuredBuffer<uint> visible_rows;
+RWStructuredBuffer<uint> chunk_counts;
+RWStructuredBuffer<uint> chunk_masks;
+groupshared uint accepted[CHUNK_SIZE];
+groupshared uint word_counts[MASK_WORDS];
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -297,19 +294,15 @@ void cull_instances(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     WorkItem w = work_items[work_idx];
     CellMeta meta = cell_meta[w.cell_idx];
-    BatchMeta batch = batches[meta.batch_idx];
     bool is_small = (meta.flags & CELL_SMALL_FADE) != 0u;
-    uint rounded = (w.inst_count + 63u) & ~63u;
 
-    for (uint i = gtid.x; i < rounded; i += 64u)
+    for (uint i = gtid.x; i < CHUNK_SIZE; i += 64u)
     {
         bool alive = false;
-        uint inst_row = 0u;
         if (i < w.inst_count)
         {
             InstanceCull inst = instances[w.first_inst + i];
-            inst_row = inst.row;
-            PieceNow n = now[inst_row];
+            PieceNow n = now[inst.row];
             if (!any(n.size <= 0.0))
             {
                 bool in_frust = (w.fully_inside != 0u) || sphereInFrustum(inst.center, inst.radius);
@@ -343,28 +336,35 @@ void cull_instances(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
         }
 
-        uint wave_cnt = WaveActiveCountBits(alive);
-        if (wave_cnt > 0u)
-        {
-            uint base = 0u;
-            if (WaveIsFirstLane())
-            {
-                InterlockedAdd(batch_counts[meta.batch_idx], wave_cnt, base);
-            }
-            base = WaveReadLaneFirst(base);
-            uint slot = base + WavePrefixCountBits(alive);
-            if (alive)
-            {
-                visible_rows[batch.base_offset + slot] = inst_row;
-            }
-        }
+        // Transpose for parallel packing by one thread per word.
+        accepted[(i & 31u) * MASK_WORDS + (i >> 5u)] = uint(alive);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint word = gtid.x;
+    if (word < MASK_WORDS)
+    {
+        uint mask = 0u;
+        [unroll]
+        for (uint lane = 0u; lane < 32u; lane++)
+            mask |= accepted[lane * MASK_WORDS + word] << lane;
+        chunk_masks[w.chunk * MASK_WORDS + word] = mask;
+        word_counts[word] = countbits(mask);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (word == 0u)
+    {
+        uint count = 0u;
+        [unroll]
+        for (uint i = 0u; i < MASK_WORDS; i++) count += word_counts[i];
+        chunk_counts[w.chunk] = count;
     }
 }
 #endif
 
 #if MODE == 3
 StructuredBuffer<BatchMeta> batches;
-StructuredBuffer<uint> batch_counts;
+StructuredBuffer<uint> chunk_counts;
+RWStructuredBuffer<uint> chunk_offsets;
 RWStructuredBuffer<DrawIndexedCmd> mesh_cmds;
 RWStructuredBuffer<DrawBoxCmd> box_cmds;
 
@@ -374,8 +374,15 @@ void cull_finalize(uint3 dtid : SV_DispatchThreadID)
 {
     uint b = dtid.x;
     if (b >= params.batch_count) return;
-    uint c = batch_counts[b];
     BatchMeta meta = batches[b];
+    // Walk resident chunks in batch order. Rejected cells contribute zero rows.
+    uint c = 0u;
+    for (uint i = 0u; i < meta.chunk_count; i++)
+    {
+        uint chunk = meta.first_chunk + i;
+        chunk_offsets[chunk] = meta.base_offset + c;
+        c += chunk_counts[chunk];
+    }
     if (meta.solid_cmd_idx != NO_CMD)
     {
         mesh_cmds[meta.solid_cmd_idx].instanceCount = c;
@@ -387,6 +394,44 @@ void cull_finalize(uint3 dtid : SV_DispatchThreadID)
     if (meta.box_cmd_idx != NO_CMD)
     {
         box_cmds[meta.box_cmd_idx].instanceCount = c;
+    }
+}
+#endif
+
+#if MODE == 4
+StructuredBuffer<WorkItem> work_items;
+StructuredBuffer<InstanceCull> instances;
+StructuredBuffer<uint> chunk_offsets;
+StructuredBuffer<uint> chunk_masks;
+RWStructuredBuffer<uint> visible_rows;
+groupshared uint masks[MASK_WORDS];
+groupshared uint prefix[MASK_WORDS];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cull_compact(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    if (gid.x >= params.work_item_cap) return;
+    WorkItem w = work_items[gid.x];
+    uint lane = gtid.x;
+    if (lane < MASK_WORDS)
+        masks[lane] = chunk_masks[w.chunk * MASK_WORDS + lane];
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < MASK_WORDS)
+    {
+        uint before = 0u;
+        for (uint word = 0u; word < lane; word++) before += countbits(masks[word]);
+        prefix[lane] = before;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint start = chunk_offsets[w.chunk];
+    for (uint i = lane; i < w.inst_count; i += 64u)
+    {
+        uint word = i >> 5u;
+        uint bits = masks[word];
+        uint bit = 1u << (i & 31u);
+        if ((bits & bit) != 0u)
+            visible_rows[start + prefix[word] + countbits(bits & (bit - 1u))] = instances[w.first_inst + i].row;
     }
 }
 #endif
