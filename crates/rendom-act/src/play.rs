@@ -77,6 +77,7 @@ struct Read {
     tick: Tick,
     answer: WorldBox,
     place: Place,
+    planted_until: Option<Tick>,
 }
 
 #[derive(Clone, Copy)]
@@ -430,12 +431,20 @@ impl<'s> Play<'s> {
                     })? {
                         Route::Clear(route) => points = route,
                         Route::Blocked(hit) => return Err(blocked(subject, hit)),
+                        Route::Exhausted(hit) => return Err(refused(
+                            "act.route_search_ended",
+                            format!("{} reached the end of the detour search near {}", subject.name, hit.thing),
+                            "give a by waypoint around the obstruction",
+                        )),
                         Route::Limit { obstacles } => return Err(refused(
                             "act.route_limit",
                             format!("{} reached the search limit of {obstacles} obstacles", subject.name),
                             "give a by waypoint to guide the route",
                         )),
                     }
+                }
+                if let Some(walker) = &walker {
+                    walker.check_turns(&points, base.turn)?;
                 }
                 let sharp = rounded(&points, 0.0);
                 let mut trims = [0.18, 0.045, 0.0].into_iter();
@@ -468,10 +477,15 @@ impl<'s> Play<'s> {
                 };
                 let mut walk = Walk::along(departure, &route, pace)?;
                 let feet = if let Some(walker) = walker {
-                    let nearby: Vec<_> = self.draft.scene().objects.iter().map(|object| {
-                        self.planning_body(object, starts, PlanningPose::Bystander, &mut held)
-                    }).collect::<Result<_, _>>()?;
-                    let here = self.solid.at_draft(&self.draft, &nearby)?;
+                    let mut world = |tick| {
+                        let nearby = self.draft.scene().objects.iter().map(|object| {
+                            self.planning_body(object, tick, PlanningPose::Bystander, &mut held)
+                        }).collect::<Result<Vec<_>, _>>()?;
+                        self.solid.at_draft(&self.draft, &nearby)
+                    };
+                    let mut check_support = |id, anchor, point, from, until| {
+                        self.check_foot_support(id, anchor, point, from, until, place, &mut read)
+                    };
                     let mut origins: Vec<_> = self.draft.scene().shots.iter()
                         .filter_map(|shot| shot.from.resolve(&self.strikes).ok())
                         .collect();
@@ -483,12 +497,14 @@ impl<'s> Play<'s> {
                         let row = origin + Tick(((at - origin).0 + step / 2).div_euclid(step) * step);
                         origins.get(n).map_or(row, |&next| row.min(next))
                     };
-                    let mut feet = walker.plan(&walk, starts, base, space.size, &here, subject.id(), snap)?;
+                    let mut feet = walker.plan(&walk, starts, end, base, space.size, subject.id(),
+                        snap, &mut world, &mut check_support)?;
                     for _ in 0..3 {
                         if feet.speed_ratio() <= 1.0 { break; }
                         pace /= feet.speed_ratio() * 1.02;
                         walk = Walk::along(departure, &route, pace)?;
-                        feet = walker.plan(&walk, starts, base, space.size, &here, subject.id(), snap)?;
+                        feet = walker.plan(&walk, starts, end, base, space.size, subject.id(),
+                            snap, &mut world, &mut check_support)?;
                     }
                     if feet.speed_ratio() > 1.0 {
                         return Err(refused(
@@ -501,7 +517,9 @@ impl<'s> Play<'s> {
                 } else {
                     None
                 };
-                ends = feet.as_ref().map_or_else(|| walk.ends(), |feet| feet.ends().max(walk.ends()));
+                ends = feet.as_ref().map_or_else(|| walk.ends(), |feet| {
+                    crate::feet::settled_end(feet.ends().max(walk.ends()), end)
+                });
                 (Layer::Base, Movement::Walk { base, walk, feet })
             }
             Deed::LookAt { at, lasts, share } => {
@@ -659,8 +677,26 @@ impl<'s> Play<'s> {
         for read in self
             .reads
             .iter()
-            .filter(|read| read.who == subject.name && read.tick >= newer.starts)
+            .filter(|read| {
+                read.who == subject.name
+                    && (read.tick >= newer.starts
+                        || read.planted_until.is_some_and(|until| newer.starts < until))
+            })
         {
+            if let Some(until) = read.planted_until
+                && matches!(newer.movement, Movement::Walk { .. })
+                && newer.starts < until
+                && read.tick < newer.ends
+            {
+                return Err(refused(
+                    "act.moving_support",
+                    format!("{} would walk away while a foot is planted on {}", newer.act.name, read.who),
+                    "move the support after lift-off, or use a different landing",
+                ));
+            }
+            if read.tick < newer.starts {
+                continue;
+            }
             if self
                 .action_at(&subject.name, read.tick)
                 .is_some_and(|old| old.starts > newer.starts)
@@ -754,6 +790,49 @@ impl<'s> Play<'s> {
                 route.place.clone(),
             ));
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn check_foot_support(
+        &self, id: rendom_core::ObjectId, anchor: Vec3, point: Vec3, from: Tick, until: Tick,
+        place: &Place, reads: &mut Vec<Read>,
+    ) -> Result<(), Error> {
+        let support = self.draft.scene().objects.iter().find(|object| object.id() == id)
+            .expect("foot support has a scene object");
+        let changed = || refused(
+            "act.moving_support",
+            format!("{} moves, turns or disappears while a foot is planted", support.name),
+            "keep that support still until lift-off, or use a different landing",
+        );
+        let last = (until - Tick(1)).max(from);
+        let rest = self.box_at(support, from).map_err(|_| changed())?;
+        let mut cuts = vec![from, last];
+        for key in &support.keys {
+            let tick = key.at.resolve(&self.strikes).map_err(|_| changed())?;
+            if from < tick && tick < last {
+                cuts.push(tick);
+            }
+        }
+        if let Some(actions) = self.actions.get(&support.name) {
+            cuts.extend(actions.iter().flat_map(|action| [action.starts, action.ends])
+                .filter(|&tick| from < tick && tick < last));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let middle = cuts.windows(2).map(|p| p[0] + Tick((p[1] - p[0]).0 / 2));
+        for tick in cuts.iter().copied().chain(middle) {
+            let space = self.box_at(support, tick).map_err(|_| changed())?;
+            let planted = rendom_mesh::mesh_to_world_point(
+                anchor, space.middle, space.turn, space.size, [0.0; 3], [1.0; 3],
+            );
+            if space != rest || space.size.contains(&0.0) || length(sub(planted, point)) > 0.0005 {
+                return Err(changed());
+            }
+            reads.push(Read {
+                who: support.name.clone(), tick, answer: space, place: place.clone(),
+                planted_until: (tick == from).then_some(until),
+            });
         }
         Ok(())
     }
@@ -927,6 +1006,7 @@ impl<'s> Play<'s> {
                     tick,
                     answer,
                     place: place.clone(),
+                    planted_until: None,
                 });
                 Ok(answer.middle)
             }
@@ -1078,6 +1158,7 @@ impl<'s> Play<'s> {
             tick: at,
             answer,
             place: place.clone(),
+            planted_until: None,
         });
         Ok(answer)
     }

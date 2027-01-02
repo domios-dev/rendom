@@ -131,33 +131,49 @@ pub(crate) fn body_rows(
         }
     }
 
-    let mut walking = BTreeMap::<Name, Vec<_>>::new();
-    if let Some((action, feet)) = acts.iter().find_map(|action| match &action.movement {
-        Movement::Walk { feet: Some(feet), .. } => Some((action, feet)),
+    let walks = base_acts.iter().filter_map(|act| match &act.movement {
+        Movement::Walk { feet: Some(feet), .. } if act.ends > grid.first && act.starts < grid.end => Some((*act, feet)),
         _ => None,
-    }) {
-        let rest = feet.goals(action.starts).map(|mut goal| {
-            goal.weight = 0.0;
-            goal
-        });
-        let mut next = 0;
-        for tick in grid.ticks() {
-            while next < acts.len() && acts[next].starts <= tick { next += 1; }
-            let active = acts[..next].iter().rev().find(|act| act.writer == Layer::Base);
-            let goals = match active.map(|act| &act.movement) {
-                Some(Movement::Walk { feet: Some(feet), .. }) => feet.goals(tick),
-                _ => rest.clone(),
-            };
-            for goal in goals { walking.entry(goal.limb.clone()).or_default().push(goal); }
+    });
+    let mut walking: BTreeMap<Name, Vec<_>> = BTreeMap::new();
+    for (act, feet) in walks {
+        for (row, tick) in grid.ticks().enumerate() {
+            if tick < act.starts || tick > act.ends {
+                continue;
+            }
+            for mut goal in feet.goals(tick) {
+                let rise = ((tick - act.starts - ROW_STEP).0 as f32 / ROW_STEP.0 as f32)
+                    .clamp(0.0, 1.0);
+                let decay = ((act.ends - tick - ROW_STEP).seconds()
+                    / (crate::feet::RELEASE_SECONDS - ROW_STEP.seconds())).clamp(0.0, 1.0) as f32;
+                goal.weight *= rise * decay * decay * (3.0 - 2.0 * decay);
+                let goals = walking.entry(goal.limb.clone()).or_insert_with(|| vec![None; count]);
+                goals[row] = Some(goal);
+            }
         }
     }
-    for (name, goals) in walking {
+    for (name, mut goals) in walking {
         let key = |suffix| format!("ik.{name}.{suffix}");
+        let present: Vec<_> = goals.iter().map(|goal| u32::from(goal.is_some())).collect();
+        let mut rest = goals.iter().flatten().next().unwrap().clone();
+        rest.weight = 0.0;
+        // Fill unused cells with a neighbouring target so the boundary has no
+        // spatial jump when its authored weight is zero.
+        for goal in &mut goals {
+            if let Some(goal) = goal {
+                rest = goal.clone();
+                rest.weight = 0.0;
+            } else {
+                *goal = Some(rest.clone());
+            }
+        }
+        let values = || goals.iter().map(|goal| goal.as_ref().unwrap());
         table = table
-            .with(&key("target"), Column::Vec3(goals.iter().map(|g| g.target).collect()))
-            .with(&key("weight"), Column::F32(goals.iter().map(|g| g.weight).collect()))
-            .with(&key("turn"), Column::Turn(goals.iter().map(|g| g.turn.unwrap()).collect()))
-            .with(&key("pole"), Column::Vec3(goals.iter().map(|g| g.pole.unwrap()).collect()));
+            .with(&key("target"), Column::Vec3(values().map(|g| g.target).collect()))
+            .with(&key("weight"), Column::F32(values().map(|g| g.weight).collect()))
+            .with(&key("turn"), Column::Turn(values().map(|g| g.turn.unwrap()).collect()))
+            .with(&key("pole"), Column::Vec3(values().map(|g| g.pole.unwrap()).collect()))
+            .with(&key("present"), Column::U32(present));
     }
 
     let gaze: Vec<_> = acts

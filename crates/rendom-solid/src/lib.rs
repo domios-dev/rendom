@@ -361,6 +361,12 @@ fn world_bounds(space: WorldBox) -> Aabb {
 }
 
 impl Here<'_> {
+    /// Pose of a rigid support in this evaluated world, if it is present.
+    pub fn support_space(&self, id: ObjectId) -> Option<WorldBox> {
+        let row = self.solid.objects.iter().position(|object| object.id == id)?;
+        self.space(row)
+    }
+
     /// Static omissions and rigid objects with unavailable poses at this tick.
     pub fn left_out(&self) -> impl Iterator<Item = &Name> {
         self.solid.left_out.iter().chain(

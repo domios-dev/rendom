@@ -14,39 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+// Increment when a change to the planner, solver or row writer changes the
+// recorded poses or events for existing scene inputs.
+pub(crate) const SOLVER_VERSION: u32 = 2;
+
 fn performer() -> Digest {
     static ID: OnceLock<Digest> = OnceLock::new();
-    *ID.get_or_init(|| {
-        macro_rules! source {
-            ($path:literal) => {
-                ($path, include_bytes!($path).as_slice())
-            };
-        }
-        Digest::of_parts([
-            source!("lib.rs"),
-            source!("feet.rs"),
-            source!("order.rs"),
-            source!("play.rs"),
-            source!("rows.rs"),
-            source!("stored.rs"),
-            source!("walk.rs"),
-            source!("../../rendom-scene/src/performance.rs"),
-            source!("../../rendom-scene/src/rows.rs"),
-            source!("../../rendom-scene/src/state.rs"),
-            source!("../../rendom-scene/src/writers.rs"),
-            source!("../../rendom-solid/src/lib.rs"),
-            source!("../../rendom-solid/src/mesh.rs"),
-            source!("../../rendom-solid/src/sweep.rs"),
-            source!("../../rendom-solid/src/route.rs"),
-            source!("../../rendom-mesh/src/skin.rs"),
-            source!("../../rendom-mesh/src/retarget.rs"),
-            source!("../../rendom-mesh/src/retarget/gait.rs"),
-            source!("../../rendom-motion/src/operator.rs"),
-            source!("../../rendom-core/src/time.rs"),
-            source!("../../rendom-core/src/math.rs"),
-            source!("../../../Cargo.lock"),
-        ])
-    })
+    *ID.get_or_init(|| Digest::of_parts([("rendom performer", SOLVER_VERSION.to_le_bytes().as_slice())]))
 }
 const FORMAT: &str = "rendom.performance/1";
 const MANIFEST: &str = "performance.json";

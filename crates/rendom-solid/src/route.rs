@@ -17,12 +17,13 @@ pub struct RouteBlock {
 pub enum Route {
     Clear(Vec<Vec3>),
     Blocked(RouteBlock),
+    Exhausted(RouteBlock),
     Limit { obstacles: usize },
 }
 
 /// Tries straight travel first. A blocked edge adds the obstacle's four corners, spaced
-/// out by the capsule radius. Search at most twelve obstacles and return the first
-/// obstruction if all routes through the resulting graph are blocked.
+/// out by the capsule radius. Search at most twelve obstacles. An occupied
+/// endpoint proves a block; exhausting the corner graph only ends the search.
 pub fn route(
     from: Vec3,
     to: Vec3,
@@ -32,6 +33,11 @@ pub fn route(
     let Some(first) = sweep(from, to)? else {
         return Ok(Route::Clear(vec![from, to]));
     };
+    for endpoint in [from, to] {
+        if let Some(hit) = sweep(endpoint, endpoint)? {
+            return Ok(Route::Blocked(hit));
+        }
+    }
     let mut points = vec![from, to];
     let mut obstacles = BTreeSet::new();
     let mut edges = BTreeMap::from([((0, 1), Some(first.clone()))]);
@@ -58,7 +64,7 @@ pub fn route(
         }
         match shortest(&points, &obstacles, &mut edges, &mut sweep)? {
             Search::Path(path) => return Ok(Route::Clear(path)),
-            Search::Blocked => return Ok(Route::Blocked(first)),
+            Search::Blocked => return Ok(Route::Exhausted(first)),
             Search::Obstacle(hit) => blocker = hit,
         }
     }
@@ -128,7 +134,10 @@ mod tests {
     #[test]
     fn search_limit_is_distinct_from_a_blocked_path() {
         let mut probes = 0;
-        let found = route([0.0; 3], [3.0, 0.0, 0.0], 0.2, |_, _| {
+        let found = route([0.0; 3], [3.0, 0.0, 0.0], 0.2, |from, to| {
+            if from == to {
+                return Ok(None);
+            }
             probes += 1;
             Ok(Some(RouteBlock {
                 thing: Name::new(&format!("wall_{probes}")).unwrap(),

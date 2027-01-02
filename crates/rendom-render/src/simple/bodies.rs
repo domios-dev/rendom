@@ -99,7 +99,10 @@ fn actor_ik(actor: &SkinnedActor, state: &FrameState, world_box: WorldBox) -> Ve
         };
         let goal = performed
             .iter()
-            .find(|goal| goal.limb.as_str() == entry.name);
+            .find(|goal| {
+                goal.limb.as_str() == entry.name
+                    && (goal.weight > 0.0 || !rendom_scene::is_foot(&goal.limb))
+            });
         let (weight, world) = if let Some(goal) = goal {
             target = goal.target;
             pole = goal.pole;

@@ -207,7 +207,7 @@ impl Performed {
         };
         let base = body_base(table, rows)?;
         let goals = table.goals.iter()
-            .map(|columns| limb(table, rows, columns))
+            .filter_map(|columns| limb(table, rows, columns).transpose())
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Pose { base, goals })
     }
@@ -574,11 +574,14 @@ fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
     }))
 }
 
-fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGoal, Error> {
+fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<Option<LimbGoal>, Error> {
     let GoalColumns { name, target, weight, on, pole, turn } = columns;
     let (a, b) = (rows.a, rows.b);
     let at_a = on.present(table, a)?;
     let at_b = on.present(table, b)?;
+    if !at_a && !at_b {
+        return Ok(None);
+    }
     let wa = if at_a { weight.f32(table, a)? } else { 0.0 };
     let wb = if at_b { weight.f32(table, b)? } else { 0.0 };
     if at_a != at_b && (wa != 0.0 || wb != 0.0) {
@@ -591,7 +594,7 @@ fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGo
     let vec = |slot: &Slot| {
         Ok::<_, Error>(vector(slot.vec3(table, a)?, slot.vec3(table, b)?, rows.mix))
     };
-    Ok(LimbGoal {
+    Ok(Some(LimbGoal {
         limb: name.clone(),
         target: vec(target)?,
         pole: pole.index.map(|_| vec(pole)).transpose()?,
@@ -601,7 +604,7 @@ fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGo
             Ok(turns(a, b, rows.mix))
         }).transpose()?,
         weight: linear(wa, wb, rows.mix),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -791,8 +794,8 @@ mod tests {
             assert_eq!(body.goals[0].name, name);
             limb(&body, Rows { a, b, mix: 0.5 }, &body.goals[0])
         };
-        assert_eq!(evaluate(&table, 1, 2).unwrap().weight, 0.5);
-        assert_eq!(evaluate(&table, 2, 3).unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 1, 2).unwrap().unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 2, 3).unwrap().unwrap().weight, 0.5);
         let bad_goal = table
             .clone()
             .with("ik.gaze.present", Column::U32(vec![0, 0, 1, 0, 0]));

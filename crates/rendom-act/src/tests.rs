@@ -720,6 +720,354 @@ fn traveller_walk_draft(raw: &Value, folder: &Path) -> Draft {
 }
 
 #[test]
+fn a_later_walk_keeps_the_earlier_authored_foot_in_cold_and_cached_shots() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"][0]["build"]["ik"] = json!([{
+        "name":"foot_l","bone":"foot_l","kind":"two_bone","target":[0,0.12,0.13],"weight":0.8
+    }]);
+    let mut later = raw["shots"][0].clone();
+    later["name"] = json!("later");
+    later["from"] = json!(1.0);
+    later["camera"][0]["at"] = json!(1.0);
+    raw["shots"][0]["to"] = json!(1.0);
+    raw["shots"].as_array_mut().unwrap().push(later);
+    let early = Name::new(raw["shots"][0]["name"].as_str().unwrap()).unwrap();
+
+    let mut walk = raw["acts"].as_array_mut().unwrap().pop().unwrap();
+    walk["from"] = json!(1.5);
+    walk["to"][0] = json!(1.6);
+    raw["acts"] = json!([{"name":"marks","who":"tread","do":"stand","from":0,"at":[0.9,0,0.025]}]);
+    let home = tempfile::tempdir().unwrap();
+    let check = |value: &Value| {
+        let draft = traveller_walk_draft(value, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let cold = crate::perform(draft.clone(), &solid).unwrap();
+        let (warm, report) = crate::perform_cached(draft, &solid, home.path()).unwrap();
+        let earlier = |snapshot: &rendom_scene::Snapshot| {
+            let film = snapshot.film();
+            let actor = film.scene.object("body").unwrap();
+            let pose = film.pose_at(actor, Tick::from_seconds(0.5)).unwrap();
+            assert!(pose.goals.is_empty(), "{:?}", pose.goals);
+            serde_json::to_vec(film.rows.unwrap().shots[&early].as_ref()).unwrap()
+        };
+        assert_eq!(earlier(&cold), earlier(&warm));
+        (earlier(&cold), report.reused)
+    };
+    let (before, _) = check(&raw);
+    raw["acts"].as_array_mut().unwrap().push(walk);
+    assert_eq!(check(&raw), (before.clone(), 1));
+    raw["acts"].as_array_mut().unwrap().pop();
+    assert_eq!(check(&raw), (before, 1));
+}
+
+#[test]
+fn landing_uses_terrain_present_at_touchdown() {
+    for (before, after) in [(0, 1), (1, 0)] {
+        let (mut raw, folder) = traveller_walk_scene();
+        raw["objects"][2]["keys"] = json!([
+            {"at":0, "scale":[before,before,before], "ease":"hold"},
+            {"at":0.25, "scale":[after,after,after]}
+        ]);
+        let draft = traveller_walk_draft(&raw, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let snapshot = crate::perform(draft, &solid).unwrap();
+        let tread = snapshot.film().scene.object("tread").unwrap().id();
+        let events = snapshot.events("body.step").unwrap();
+        assert_eq!(events.iter().any(|e| e.ground == Some(tread)), after == 1, "{events:?}");
+    }
+}
+
+#[test]
+fn a_support_cannot_disappear_from_under_a_planted_foot() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"][2]["at"] = json!([0,0,0.025]);
+    raw["objects"][2]["keys"] = json!([
+        {"at":0, "scale":[1,1,1], "ease":"hold"},
+        {"at":0.1, "scale":[0,0,0]}
+    ]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let error = crate::perform(draft, &solid).unwrap_err();
+    assert_eq!(error.code, "act.moving_support");
+    assert!(error.message.contains("tread"));
+}
+
+#[test]
+fn a_narrow_strip_cannot_support_a_whole_sole() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"][1]["at"][2] = json!(-2.0);
+    raw["objects"][2]["at"] = json!([0,0,0.025]);
+    raw["objects"][2]["size"] = json!([0.025,1.2,0.05]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let error = crate::perform(draft, &solid).unwrap_err();
+    assert_eq!(error.code, "act.no_ground");
+}
+
+#[test]
+fn a_walk_refuses_to_reverse_on_planted_feet() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["acts"][0]["by"] = json!([[2.5, 0, 0.9835]]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let error = crate::perform(draft, &solid).unwrap_err();
+    assert_eq!(error.code, "act.turn_required");
+}
+
+#[test]
+fn a_cut_after_the_last_touchdown_can_trim_the_release() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["shots"][0]["to"] = json!(7.4);
+    let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+    let time = FilmTime {
+        end: Tick::from_seconds(7.4),
+        ..draft(&authored()).time().clone()
+    };
+    let source = Draft::new(SceneId::of(0, &scene, &time), scene, time.clone(), &folder).unwrap();
+    let solid = rendom_solid::Solid::prepare_draft(&source).unwrap();
+    let snapshot = crate::perform(source, &solid).unwrap();
+    assert_eq!(snapshot.strike("crosses.ends").unwrap(), time.end);
+    assert!(snapshot.events("body.step").unwrap().last().unwrap().tick < time.end);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
+    use crate::walk::length;
+    use rendom_core::math::{dot, sub, turn_after};
+    use rendom_mesh::{ClipSample, GaitRig, IkConstraint, Mesh, mesh_to_world_point, world_to_mesh_point};
+    use rendom_scene::Foot;
+
+    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
+    let folder = path.parent().unwrap();
+    let mesh = Mesh::read(&path).unwrap();
+    let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&path).unwrap());
+    let size = mesh.size();
+    let height = size[2] * 0.5;
+    let skeleton = mesh.skeleton.as_ref().unwrap();
+    let gait = GaitRig::from_skeleton(skeleton).unwrap();
+    let clip_peak = ["stand", "walk", "run"].into_iter()
+        .filter_map(|name| gait.measure(skeleton, skeleton.clip_index(name)?))
+        .map(|facts| facts.max_joint_speed)
+        .fold(0.0, f32::max);
+    let shoes = gait.legs.each_ref().map(|leg| {
+        let joints: Vec<_> = skeleton.joints.iter().enumerate()
+            .filter(|(_, joint)| joint.node as usize == leg.chain[2] || Some(joint.node as usize) == leg.toe)
+            .map(|(index, _)| index as u16)
+            .collect();
+        let indices: Vec<_> = skeleton.weights.iter().enumerate().filter(|(_, skin)| {
+            skin.joints.iter().zip(skin.weights)
+                .filter(|(index, _)| joints.contains(index))
+                .map(|(_, weight)| weight).sum::<f32>() >= 0.5
+        }).map(|(index, _)| index).collect();
+        assert!(!indices.is_empty());
+        let mut shoe = skeleton.clone();
+        shoe.rest_places = indices.iter().map(|&i| skeleton.rest_places[i]).collect();
+        shoe.rest_normals = indices.iter().map(|&i| skeleton.rest_normals[i]).collect();
+        shoe.weights = indices.iter().map(|&i| skeleton.weights[i]).collect();
+        shoe
+    });
+    let joint = |matrix: &[[f64; 4]; 4]| [matrix[3][0] as f32, matrix[3][1] as f32, matrix[3][2] as f32];
+    let bend = |world: &[[[f64; 4]; 4]], side: usize| {
+        let [hip, knee, ankle] = gait.legs[side].chain.map(|index| joint(&world[index]));
+        let thigh = sub(hip, knee);
+        let shin = sub(ankle, knee);
+        180.0 - (dot(thigh, shin) / (length(thigh) * length(shin))).clamp(-1.0, 1.0).acos().to_degrees()
+    };
+    for (surface, stones) in [
+        ("flat", &[][..]),
+        ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..]),
+        ("stones", &[(0.67, 0.05, 0.025, 0.42, 0.52), (1.2, -0.08, 0.07, 0.42, 0.52),
+            (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..]),
+    ] {
+        let (mut raw, _) = traveller_walk_scene();
+        raw["objects"][0] = json!({"name":"body","class":"free","size_reason":"measured actor",
+            "at":[0,0,height],"yaw":-90,"size":size,"look":"dark_floor",
+            "build":{"kind":"mesh","file":path.file_name().unwrap().to_str().unwrap(),"digest":digest}});
+        let destination = [2.7, 0.0, height];
+        raw["acts"][0]["to"] = json!(destination);
+        raw["acts"][0]["pace"] = json!(0.42);
+        let objects = raw["objects"].as_array_mut().unwrap();
+        objects.truncate(2);
+        for (i, &(x, y, z, width, depth)) in stones.iter().enumerate() {
+            objects.push(json!({"name":format!("stone_{i}"),"class":"block","at":[x,y,z*0.5],
+                "size":[width,depth,z],"look":"dark_floor","build":{"kind":"solid"}}));
+        }
+        let floor = |point: [f32; 3]| stones.iter().filter(|&&(x, y, _, width, depth)| {
+            (point[0] - x).abs() <= width * 0.5 && (point[1] - y).abs() <= depth * 0.5
+        }).map(|&(_, _, z, _, _)| z).fold(0.0, f32::max);
+        let draft = traveller_walk_draft(&raw, folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let snapshot = crate::perform(draft.clone(), &solid).unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        crate::freeze(&snapshot, draft.time(), saved.path()).unwrap();
+        let reopened = crate::open_frozen(draft, saved.path()).unwrap();
+        let film = snapshot.film();
+        let actor = film.scene.object("body").unwrap();
+        let falls = snapshot.events("body.step").unwrap();
+        assert!(falls.len() >= 4, "{surface}: {falls:?}");
+        assert_eq!(falls, reopened.events("body.step").unwrap());
+        if !stones.is_empty() {
+            assert!(falls.windows(2).any(|p| p[0].place[2] - p[1].place[2] > 0.02), "{surface}: no descent");
+        }
+        for event in falls.iter().rev() {
+            let other = reopened.film();
+            let other_actor = other.scene.object("body").unwrap();
+            assert_eq!(film.pose_at(actor, event.tick).unwrap(), other.pose_at(other_actor, event.tick).unwrap());
+        }
+        let ends = snapshot.strike("crosses.ends").unwrap();
+        let arrival = film.pose_at(actor, ends).unwrap().base.unwrap().place;
+        assert!(length(sub(arrival, destination)) <= 0.02, "{surface}: {arrival:?}");
+
+        let mut last_rotations: Vec<[f32; 4]> = Vec::new();
+        let mut last_contact: [Option<(usize, Vec<[f32; 3]>)>; 2] = [None, None];
+        let mut slide = vec![0.0_f32; falls.len()];
+        let mut sole_error = 0.0_f32;
+        let mut sole_at = Tick(0);
+        let mut toe_penetration = [0.0_f32; 2];
+        let mut speed = 0.0_f32;
+        let mut speed_at = Tick(0);
+        let mut knee = [0.0_f32; 2];
+        for time in (0..=ends.0).step_by((rendom_scene::ROW_STEP.0 / 2) as usize) {
+            let tick = Tick(time);
+            let pose = film.pose_at(actor, tick).unwrap();
+            let base = pose.base.unwrap();
+            let samples = base.clips.map(|c| ClipSample { clip: c.clip as usize, time: c.time, weight: c.weight });
+            let (_, uncorrected) = skeleton.mix(&samples, true);
+            let goals = ["foot_l", "foot_r"].map(|name| pose.goals.iter().find(|g| g.limb.as_str() == name));
+            let mesh_point = |p| world_to_mesh_point(p, base.place, base.turn, actor.body(), mesh.middle(), mesh.size());
+            let constraints: Vec<_> = goals.iter().enumerate().filter_map(|(side, goal)| {
+                let goal = goal.as_ref()?;
+                let mut ik = IkConstraint::two_bone(skeleton.nodes[gait.legs[side].chain[2]].name.clone(), mesh_point(goal.target));
+                ik.weight = goal.weight;
+                ik.pole = goal.pole.map(mesh_point);
+                Some(skeleton.resolve_ik(&ik).unwrap())
+            }).collect();
+            let (mut local, mut world) = skeleton.mix_with_ik_and_layers(&samples, true, &constraints, &[]);
+            let inverse = [-base.turn[0], -base.turn[1], -base.turn[2], base.turn[3]];
+            for (side, goal) in goals.into_iter().enumerate() {
+                if let Some(goal) = goal {
+                    skeleton.orient_effector(&mut local, &mut world, gait.legs[side].chain[2],
+                        turn_after(inverse, goal.turn.unwrap()), goal.weight);
+                }
+            }
+            let rotations: Vec<_> = local.iter().map(|matrix| rendom_mesh::bone_rotation(
+                &std::array::from_fn(|r| std::array::from_fn(|c| matrix[c][r] as f32))
+            )).collect();
+            for (&a, &b) in rotations.iter().zip(&last_rotations) {
+                let sign = if (0..4).map(|k| a[k] * b[k]).sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
+                let chord = (0..4).map(|k| (a[k] - sign * b[k]).powi(2)).sum::<f32>().sqrt();
+                let next_speed = 960.0 * (0.5 * chord).min(1.0).asin();
+                if next_speed > speed {
+                    speed_at = tick;
+                    speed = next_speed;
+                }
+            }
+            last_rotations = rotations;
+            let landed = falls.partition_point(|event| event.tick <= tick);
+            let bones = skeleton.worlds_to_skin_bones(&world);
+            for (side, shoe) in shoes.iter().enumerate() {
+                let points: Vec<_> = shoe.skin(&bones).places.into_iter().map(|p| {
+                    mesh_to_world_point(p, base.place, base.turn, actor.body(), mesh.middle(), mesh.size())
+                }).collect();
+                let gap = |p: [f32; 3]| p[2] - floor(p);
+                let foot = if side == 0 { Foot::Left } else { Foot::Right };
+                let next = falls[landed..].iter().find(|e| e.foot == Some(foot));
+                let swinging = next.is_some_and(|e| e.swing_from.is_some_and(|lift| lift < tick));
+                if swinging {
+                    last_contact[side] = None;
+                    for point in points {
+                        let raised = usize::from(floor(point) > 0.0);
+                        toe_penetration[raised] = toe_penetration[raised].max(-gap(point));
+                    }
+                } else {
+                    let start = usize::from(landed <= 1);
+                    knee[start] = knee[start].max(bend(&world, side) - bend(&uncorrected, side));
+                    let sole = points.iter().copied().map(gap).fold(f32::INFINITY, f32::min);
+                    if sole.abs() > sole_error {
+                        sole_error = sole.abs();
+                        sole_at = tick;
+                    }
+                    if let Some(index) = falls[..landed].iter().rposition(|e| e.foot == Some(foot)) {
+                        if let Some((previous, before)) = &last_contact[side]
+                            && *previous == index
+                        {
+                            let drift = before.iter().zip(&points).filter_map(|(&a, &b)| {
+                                (gap(a).abs() <= 0.004 && gap(b).abs() <= 0.004 && floor(a) == floor(b))
+                                    .then(|| length([a[0] - b[0], a[1] - b[1], 0.0]))
+                            }).min_by(f32::total_cmp);
+                            slide[index] += drift.unwrap_or(0.0);
+                        }
+                        last_contact[side] = Some((index, points));
+                    }
+                }
+            }
+        }
+        let drift = slide.iter().copied().fold(0.0, f32::max);
+        let (steady_knee, first_knee) = if stones.is_empty() { (12.0, 20.0) } else { (28.0, 28.0) };
+        eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
+        eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s", sole_at.seconds(), speed_at.seconds());
+        if drift > 0.005 {
+            eprintln!("  contacts: {falls:?}");
+        }
+        // The floor uses the 10 mm sole budget. A raised lip has only 1 mm of
+        // tolerance so sliding the toe through a stair cannot pass the test.
+        assert!(drift <= 0.005 && sole_error <= 0.010 && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001
+            && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee,
+            "{surface}: contact limits exceeded");
+    }
+}
+
+#[test]
+fn solver_version_tracks_the_golden_walk_rows() {
+    let (raw, folder) = traveller_walk_scene();
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let name = Name::new("near").unwrap();
+    let shot = &film.rows.unwrap().shots[&name];
+    let digest = rendom_core::Digest::of(&serde_json::to_vec(shot.as_ref()).unwrap()).to_string();
+    let expected = match crate::stored::SOLVER_VERSION {
+        2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
+        version => panic!("missing golden rows for performer version {version}"),
+    };
+    assert_eq!(digest, expected, "increment the solver version when existing walks change");
+}
+
+#[test]
+#[ignore = "CPU performance measurement; run explicitly in an optimized build"]
+fn one_minute_of_skinned_walking() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["shots"][0]["to"] = json!(60);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["objects"][1]["size"][0] = json!(60.0);
+    raw["acts"][0]["to"][0] = json!(19.2);
+    raw["acts"][0]["pace"] = json!(0.335);
+    let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+    let time = FilmTime {
+        end: Tick::from_seconds(60.0),
+        ..draft(&authored()).time().clone()
+    };
+    let source = Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap();
+    let solid = rendom_solid::Solid::prepare_draft(&source).unwrap();
+    let mut times = Vec::with_capacity(20);
+    for pass in 0..21 {
+        let draft = source.clone();
+        let start = std::time::Instant::now();
+        let snapshot = crate::perform(draft, &solid).unwrap();
+        let elapsed = start.elapsed();
+        let walk = snapshot.strike("crosses.ends").unwrap().seconds();
+        assert!(walk >= 55.0, "walk only lasts {walk:.2} s");
+        if pass > 0 {
+            times.push(elapsed);
+        }
+    }
+    times.sort_unstable();
+    eprintln!("60 s film: median {:?}, p95 {:?}, 20 repeats after warm-up", (times[9] + times[10]) / 2, times[18]);
+}
+
+#[test]
 fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
     let (raw, folder) = traveller_walk_scene();
     let draft = traveller_walk_draft(&raw, &folder);
