@@ -967,11 +967,13 @@ mod tests {
         let mut scene: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
         scene["film"]["rules"] = serde_json::json!(2);
+        assert!(Scene::read("scene.json", &scene.to_string()).is_ok());
+        scene["film"]["rules"] = serde_json::json!(3);
         assert_eq!(
             Scene::read("scene.json", &scene.to_string())
                 .unwrap_err()
                 .code,
-            "scene.not_yet"
+            "scene.film_rules"
         );
     }
 
