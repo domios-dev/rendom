@@ -699,6 +699,11 @@ pub(crate) const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
 };
 
 impl Buffer {
+    #[cfg(feature = "graph-proof")]
+    pub(crate) fn memory(&self) -> Memory {
+        self.0.kind
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
     }

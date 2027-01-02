@@ -1,9 +1,12 @@
 use crate::costs::{Costs, Size, plan};
-use crate::graph::{BufferSize, Graph, Id, Input, Readback, RenderGeometry, Resource, Work};
-use rendom_gpu::backend::{Backend, Command, ConstantBytes, CopyRegion, Draw, Input as BackendInput, Raw, Slot};
+use crate::dependencies::History;
+use crate::graph::{BufferSize, GraphData, Id, Input, NativeResource, Readback, Resource, Use, Work};
+use rendom_gpu::backend::{
+    Allocation, Backend, Command, ConstantBytes, CopyRegion, Draw, GraphBackend,
+    Input as BackendInput, Slot, Thing, Use as GpuUse,
+};
 use rendom_gpu::{
-    Binding, Buffer, BufferRequest, Bytes, ColorAttachment, Commands, DepthAttachment, Device,
-    DrawGeometry, Error, Image, Memory, Result, Speed, Submission,
+    BufferRequest, ColorAttachment, DepthAttachment, Device, Error, Memory, Result, Speed,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -78,22 +81,26 @@ pub struct Report {
 }
 
 /// A frame that has reached its end without an error. Only from here pixels can be had.
-pub struct Finished {
+pub type Finished = FinishedFrame<<Device as Backend>::Readback>;
+
+pub struct FinishedFrame<T> {
     pub report: Report,
     graph: u32,
     /// The memory of each readback, and how many bytes of it were asked for.
-    readbacks: Vec<(Bytes, usize)>,
+    readbacks: Vec<(T, usize)>,
 }
 
 /// A frame that is being drawn.
+pub type Frame = PendingFrame<NativeResource>;
+
 #[must_use = "only Runner::finish says whether the frame is good"]
-pub struct Frame {
+pub struct PendingFrame<R> {
     graph: u32,
     serial: u64,
-    record: Arc<Mutex<Record>>,
+    record: Arc<Mutex<Record<R>>>,
 }
 
-struct Record {
+struct Record<R> {
     /// Why this frame has no picture.
     failed: Option<Error>,
     report: Report,
@@ -101,8 +108,58 @@ struct Record {
     ticks: Option<(u64, u64)>,
     left: usize,
     /// Exact sizes; the number of the frame lies behind, at [`mark_at`].
-    readbacks: Vec<(Buffer, u64)>,
+    /// The frame holds a lease even if the backend's handle is a plain ID.
+    readbacks: Vec<(Arc<R>, u64)>,
     slots: Vec<usize>,
+}
+
+#[cfg(all(test, feature = "graph-proof"))]
+mod tests {
+    use super::*;
+    use crate::graph::{Pass, Resource};
+    use rendom_gpu::backend::Fake;
+    use std::panic::Location;
+
+    #[test]
+    fn equal_sized_readbacks_keep_distinct_leases_in_one_frame() -> Result<()> {
+        let fake = Fake::for_graph();
+        let mut graph = crate::Graph::new("two readbacks");
+        let first = graph.temp_buffer("first", 16);
+        let second = graph.temp_buffer("second", 16);
+        graph.fill(first, 1);
+        graph.fill(second, 2);
+        graph.read_back(first);
+        graph.read_back(second);
+        let graph = GraphData {
+            id: graph.id,
+            name: graph.name,
+            resources: graph.resources.into_iter().map(|resource| match resource {
+                Resource::TempBuffer { name, size } => Resource::TempBuffer { name, size },
+                _ => unreachable!("only temporary buffers"),
+            }).collect(),
+            passes: graph.passes.into_iter().map(|pass| Pass {
+                name: pass.name,
+                work: match pass.work {
+                    Work::Fill { buffer, value } => Work::Fill { buffer, value },
+                    Work::ReadBack { from, index } => Work::ReadBack { from, index },
+                    _ => unreachable!("only fills and readbacks"),
+                },
+                uses: pass.uses,
+                place: Location::caller(),
+            }).collect(),
+            readbacks: graph.readbacks,
+            checkpoints: Vec::new(),
+            error: None,
+        };
+        let mut runner = BackendRunner::new(&fake);
+        let frame = runner.start_graph(graph)?;
+        {
+            let record = lock(&frame.record);
+            assert_ne!(record.readbacks[0].0, record.readbacks[1].0);
+        }
+        runner.finish(frame)?;
+        Ok(())
+    }
 }
 
 /// One piece of a pass inside a submission.
@@ -114,11 +171,11 @@ struct Part {
     slices: Range<usize>,
 }
 
-struct Flight {
-    submission: Arc<Submission>,
+struct Flight<B: GraphBackend> {
+    submission: B::Submitted,
     parts: Vec<Part>,
     planned: f64,
-    record: Arc<Mutex<Record>>,
+    record: Arc<Mutex<Record<B::Raw>>>,
     what: String,
 }
 
@@ -127,54 +184,42 @@ struct Flight {
 pub struct Experience(Costs);
 
 /// Draws graphs on the card, one after the other.
-pub struct Runner {
-    gpu: Device,
+pub type Runner = BackendRunner<Device>;
+
+impl Runner {
+    /// Hands a frame to the card without waiting for its completion.
+    pub fn start(&mut self, g: crate::Graph) -> Result<Frame> {
+        #[cfg(feature = "graph-proof")]
+        crate::proof::observe(&self.gpu, &g);
+        self.start_graph(g)
+    }
+}
+
+pub struct BackendRunner<B: GraphBackend> {
+    gpu: B,
     pace: Pace,
     costs: Costs,
-    flying: VecDeque<Flight>,
-    buffers: Vec<(Buffer, u64)>,
-    images: Vec<(Image, u64)>,
-    readbacks: Vec<(Buffer, u64)>,
+    history: History<B>,
+    flying: VecDeque<Flight<B>>,
+    buffers: Vec<(B::Raw, u64)>,
+    images: Vec<(B::Raw, u64)>,
+    readbacks: Vec<(Arc<B::Raw>, u64)>,
     serial: u64,
     /// When the next submission may start without passing the share.
     free_at: Instant,
 }
 
-/// What a resource of the graph is on the card.
-#[derive(Clone)]
-enum Real {
-    None,
-    Buffer(Buffer),
-    Image(Image),
-    Accel(rendom_gpu::Accel),
-}
-
-enum Bound<'a> {
-    Resource(Raw),
-    Constants(&'a Arc<[u8]>),
-    Sampler(rendom_gpu::Filter),
-}
-
-impl Bound<'_> {
-    fn input(&self) -> BackendInput<'_, Raw> {
-        match self {
-            Self::Resource(resource) => BackendInput::Resource(resource),
-            Self::Constants(bytes) => BackendInput::Constants(ConstantBytes::Shared(bytes)),
-            Self::Sampler(filter) => BackendInput::Sampler(*filter),
-        }
-    }
-}
-
 /// Frames after which unused room is given back.
 const FORGET: u64 = 8;
 
-impl Runner {
+impl<B: GraphBackend> BackendRunner<B> {
     /// Full speed or gentle, as the device was opened.
-    pub fn new(gpu: &Device) -> Runner {
-        Runner {
+    pub fn new(gpu: &B) -> Self {
+        Self {
             gpu: gpu.clone(),
             pace: gpu.speed().into(),
             costs: Costs::default(),
+            history: History::new(),
             flying: VecDeque::new(),
             buffers: vec![],
             images: vec![],
@@ -188,33 +233,6 @@ impl Runner {
         self.pace
     }
 
-    fn bind<'a>(
-        &self,
-        g: &Graph,
-        layout: &rendom_shader::Layout,
-        inputs: &'a [(String, Input)],
-        real: &[Real],
-    ) -> Result<Vec<(Slot, Bound<'a>)>> {
-        layout.params.iter().enumerate().filter_map(|(index, param)| {
-            inputs.iter().find(|(name, _)| *name == param.name)
-                .map(|(_, input)| (Slot::from_index(index), input))
-        }).map(|(slot, input)| {
-            let value = match input {
-                Input::Value(Binding::Buffer(b)) => Bound::Resource(Raw::from(b)),
-                Input::Value(Binding::Image(i)) => Bound::Resource(Raw::from(i)),
-                Input::Value(Binding::Accel(a)) => Bound::Resource(Raw::from(a)),
-                Input::Value(Binding::Constants(bytes)) => Bound::Constants(bytes),
-                Input::Value(Binding::Sampler(filter)) => Bound::Sampler(*filter),
-                Input::Resource(id) => Bound::Resource(match &real[id.index as usize] {
-                    Real::Buffer(b) => Raw::from(b),
-                    Real::Image(i) => Raw::from(i),
-                    Real::Accel(a) => Raw::from(a),
-                    Real::None => return Err(kind_error(g, *id)),
-                }),
-            };
-            Ok((slot, value))
-        }).collect()
-    }
     /// Another way of cutting, from the next frame on.
     pub fn set_pace(&mut self, p: Pace) {
         self.pace = p;
@@ -222,9 +240,13 @@ impl Runner {
 
     /// Room on the card that temporary things share.
     pub fn temporary_bytes(&self) -> u64 {
-        let buffers: u64 = self.buffers.iter().map(|b| b.0.size()).sum();
-        let images: u64 = self.images.iter().map(|i| i.0.desc().bytes()).sum();
-        buffers + images
+        self.buffers.iter().chain(&self.images)
+            .map(|(raw, _)| match self.gpu.allocation(raw) {
+                Allocation::Buffer(size) => size,
+                Allocation::Image(desc) => desc.bytes(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// For how many passes and sizes the runner remembers what they cost. Stays small however long it runs.
@@ -244,14 +266,14 @@ impl Runner {
     }
 
     /// Draws a frame and waits for it.
-    pub fn run(&mut self, g: Graph) -> Result<Finished> {
-        let f = self.start(g)?;
+    pub fn run(&mut self, g: GraphData<B::Raw>) -> Result<FinishedFrame<B::Readback>> {
+        let f = self.start_graph(g)?;
         self.finish(f)
     }
 
     /// Hands a frame to the card. Returns when everything is handed over, not when it is drawn: prepare or start the
     /// next frame meanwhile, and [`Runner::finish`] this one when it is wanted.
-    pub fn start(&mut self, g: Graph) -> Result<Frame> {
+    fn start_graph(&mut self, g: GraphData<B::Raw>) -> Result<PendingFrame<B::Raw>> {
         Ok(self
             .start_with_checkpoints(g, |_| true)?
             .expect("no checkpoint cancelled"))
@@ -261,12 +283,12 @@ impl Runner {
     /// Returning false from the observer discards the remaining work.
     pub fn start_with_checkpoints(
         &mut self,
-        mut g: Graph,
+        mut g: GraphData<B::Raw>,
         mut observe: impl FnMut(usize) -> bool,
-    ) -> Result<Option<Frame>> {
+    ) -> Result<Option<PendingFrame<B::Raw>>> {
         let _phase = crate::start_trace::scope(crate::start_trace::Phase::Recording);
         let start = Instant::now();
-        let live = g.check().map_err(|mut e| {
+        let live = g.check(&self.gpu).map_err(|mut e| {
             e.message = format!("{}: {}", g.name, e.message);
             e
         })?;
@@ -278,7 +300,8 @@ impl Runner {
         self.buffers.retain(|(_, used)| self.serial - used < FORGET);
         self.images.retain(|(_, used)| self.serial - used < FORGET);
         self.readbacks
-            .retain(|(b, used)| b.is_shared() || self.serial - used < FORGET);
+            .retain(|(b, used)| Arc::strong_count(b) > 1 || self.gpu.is_shared(b) || self.serial - used < FORGET);
+        self.history.collect(&self.gpu);
 
         let mut report = Report {
             frame: g.name.clone(),
@@ -337,7 +360,7 @@ impl Runner {
                 e.message = format!("{}: {}", g.name, e.message);
                 e
             })?;
-        Ok(complete.then_some(Frame {
+        Ok(complete.then_some(PendingFrame {
             graph: g.id,
             serial: self.serial,
             record,
@@ -346,7 +369,7 @@ impl Runner {
 
     fn frames_under_way(&self) -> usize {
         let mut n = 0;
-        let mut last: Option<&Arc<Mutex<Record>>> = None;
+        let mut last: Option<&Arc<Mutex<Record<B::Raw>>>> = None;
         for f in &self.flying {
             if !last.is_some_and(|l| Arc::ptr_eq(l, &f.record)) {
                 n += 1;
@@ -357,13 +380,13 @@ impl Runner {
     }
 
     /// Is the frame drawn, so that [`Runner::finish`] will not wait?
-    pub fn is_ready(&mut self, f: &Frame) -> Result<bool> {
+    pub fn is_ready(&mut self, f: &PendingFrame<B::Raw>) -> Result<bool> {
         self.collect(false)?;
         Ok(lock(&f.record).left == 0)
     }
 
     /// Waits for a frame. An error means there is no picture: a lost device, a broken rule, a copy that never arrived.
-    pub fn finish(&mut self, f: Frame) -> Result<Finished> {
+    pub fn finish(&mut self, f: PendingFrame<B::Raw>) -> Result<FinishedFrame<B::Readback>> {
         loop {
             let (left, failed) = {
                 let r = lock(&f.record);
@@ -382,14 +405,14 @@ impl Runner {
         let mut readbacks = vec![];
         for (b, size) in std::mem::take(&mut r.readbacks) {
             // the card writes the number of the frame behind the pixels, after them
-            let bytes = self.gpu.read(&Raw::from(&b))?;
+            let bytes = self.gpu.read(&b)?;
             if bytes[mark_at(size) as usize..][..8] != f.serial.to_le_bytes() {
                 return Err(Error::new(
                     "gpu.frame_incomplete",
                     format!(
                         "{}: the pixels in '{}' are not those of this frame",
                         r.report.frame,
-                        b.name()
+                        self.gpu.name(&b)
                     ),
                     "Draw the frame again. If it happens twice, run with RENDOM_VALIDATION=1 and report it: this must never happen.",
                 ));
@@ -399,7 +422,7 @@ impl Runner {
         if let Some((a, b)) = r.ticks {
             r.report.span_ms = (b - a) as f64 * self.gpu.tick_ms();
         }
-        Ok(Finished {
+        Ok(FinishedFrame {
             report: r.report.clone(),
             graph: f.graph,
             readbacks,
@@ -409,7 +432,7 @@ impl Runner {
     /// Takes in what the card has finished; waits for everything when `all`.
     fn collect(&mut self, all: bool) -> Result<()> {
         while let Some(f) = self.flying.front() {
-            if !all && !self.gpu.is_done(&f.submission)? {
+            if !all && !self.gpu.done()?.includes(self.gpu.ticket(&f.submission)) {
                 break;
             }
             self.settle()?;
@@ -424,7 +447,7 @@ impl Runner {
         };
         let ticks = {
             let _phase = crate::start_trace::scope(crate::start_trace::Phase::CardWait);
-            self.gpu.wait(&f.submission, &f.what)
+            self.gpu.wait_answers(&f.submission, &f.what).map(|a| &a.stamps)
         }.inspect_err(|e| {
             lock(&f.record).failed = Some(e.clone());
         })?;
@@ -452,10 +475,21 @@ impl Runner {
         Ok(())
     }
 
-    fn send(&mut self, list: &mut List, record: &Arc<Mutex<Record>>) -> Result<()> {
+    fn send(&mut self, list: &mut List<B::Encoder>, record: &Arc<Mutex<Record<B::Raw>>>) -> Result<()> {
         let Some(c) = list.commands.take() else {
             return Ok(());
         };
+        let submitted = self.send_list(c, list, record);
+        self.history.submitted(submitted.is_ok());
+        submitted
+    }
+
+    fn send_list(
+        &mut self,
+        c: B::Encoder,
+        list: &mut List<B::Encoder>,
+        record: &Arc<Mutex<Record<B::Raw>>>,
+    ) -> Result<()> {
         while self.flying.len() >= self.pace.depth.max(1) {
             self.settle()?;
         }
@@ -498,34 +532,29 @@ impl Runner {
 
     fn record(
         &mut self,
-        g: &Graph,
+        g: &GraphData<B::Raw>,
         live: &[bool],
-        record: &Arc<Mutex<Record>>,
-        list: &mut List,
+        record: &Arc<Mutex<Record<B::Raw>>>,
+        list: &mut List<B::Encoder>,
         observe: &mut impl FnMut(usize) -> bool,
     ) -> Result<bool> {
         // which pass touches a temporary thing first and last
         let mut span: Vec<Option<(usize, usize)>> = vec![None; g.resources.len()];
         for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
-            for (id, _) in &p.uses {
+            for (id, _, _) in &p.uses {
                 let s = &mut span[id.index as usize];
                 *s = Some((s.map_or(i, |s| s.0), i));
             }
         }
-        let mut real: Vec<Real> = g
-            .resources
-            .iter()
-            .map(|r| match r {
-                Resource::Buffer(b) => Real::Buffer(b.clone()),
-                Resource::Image(i) => Real::Image(i.clone()),
-                Resource::Accel(a) => Real::Accel(a.clone()),
-                _ => Real::None,
-            })
-            .collect();
-        let (mut free_buffers, mut free_images): (Vec<Buffer>, Vec<Image>) = (
-            self.buffers.iter().map(|b| b.0.clone()).collect(),
-            self.images.iter().map(|i| i.0.clone()).collect(),
-        );
+        let mut real: Vec<_> = g.resources.iter().map(|resource| match resource {
+            Resource::Imported(handle) => Some(handle.clone()),
+            _ => None,
+        }).collect();
+        let mut allocations: Vec<_> = real.iter().map(|handle| {
+            handle.as_ref().map_or(usize::MAX, |raw| self.history.locate(&self.gpu, raw))
+        }).collect();
+        let mut free_buffers: Vec<_> = self.buffers.iter().map(|b| b.0.clone()).collect();
+        let mut free_images: Vec<_> = self.images.iter().map(|i| i.0.clone()).collect();
 
         let mut checkpoints = g.checkpoints.iter().enumerate().peekable();
         for (i, p) in g.passes.iter().enumerate() {
@@ -538,37 +567,43 @@ impl Runner {
                         e.at(p.place)
                     }
                 };
-                for (id, _) in &p.uses {
+                for (id, _, _) in &p.uses {
                     let at = id.index as usize;
-                    if span[at].is_some_and(|s| s.0 == i) {
+                    if real[at].is_none() && span[at].is_some_and(|s| s.0 == i) {
                         match &g.resources[at] {
                             Resource::TempBuffer { name, size } => {
-                                real[at] = Real::Buffer(
+                                real[at] = Some(
                                     self.temp_buffer(&mut free_buffers, name, *size)
                                         .map_err(here)?,
                                 )
                             }
                             Resource::TempImage { name, desc } => {
-                                real[at] = Real::Image(
+                                real[at] = Some(
                                     self.temp_image(&mut free_images, name, *desc)
                                         .map_err(here)?,
                                 )
                             }
                             _ => {}
                         }
+                        if allocations[at] == usize::MAX {
+                            if let Some(raw) = &real[at] {
+                                allocations[at] = self.history.locate(&self.gpu, raw);
+                            }
+                        }
                     }
                 }
                 if self.gpu.has_validation() {
-                    self.spoil(g, i, &span, &real, list)?;
+                    self.spoil(g, i, &span, &real, &allocations, list)?;
                 }
-                self.pass(g, i, &real, record, list).map_err(here)?;
-                for (id, _) in &p.uses {
+                self.pass(g, i, &real, &allocations, record, list).map_err(here)?;
+                for (id, _, _) in &p.uses {
                     let at = id.index as usize;
                     if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
-                        match std::mem::replace(&mut real[at], Real::None) {
-                            Real::Buffer(b) => free_buffers.push(b),
-                            Real::Image(i) => free_images.push(i),
-                            _ => {}
+                        let Some(handle) = real[at].take() else { continue };
+                        match g.resources[at] {
+                            Resource::TempBuffer { .. } => free_buffers.push(handle),
+                            Resource::TempImage { .. } => free_images.push(handle),
+                            _ => unreachable!("only temporaries enter the pool"),
                         }
                     }
                 }
@@ -601,17 +636,17 @@ impl Runner {
     }
 
     /// Room of a temporary thing is shared: the barriers know who used it last, also over the border of frames.
-    fn temp_buffer(&mut self, free: &mut Vec<Buffer>, name: &str, size: BufferSize) -> Result<Buffer> {
+    fn temp_buffer(&mut self, free: &mut Vec<B::Raw>, name: &str, size: BufferSize) -> Result<B::Raw> {
         let request = match size {
             BufferSize::Bytes(bytes) => BufferRequest::Bytes(bytes),
             BufferSize::Instances(count) => BufferRequest::Instances(count),
         };
-        let b = match free.iter().position(|b| self.gpu.can_reuse_buffer(b, request)) {
+        let b = match free.iter().position(|b| self.gpu.reuse_buffer(b, request)) {
             Some(i) => free.swap_remove(i),
             None => {
                 let b = match size {
-                    BufferSize::Bytes(bytes) => self.gpu.buffer(name, bytes, Memory::Device)?,
-                    BufferSize::Instances(count) => self.gpu.instance_buffer(name, count)?,
+                    BufferSize::Bytes(size) => self.gpu.make(Thing::Buffer { name, size, memory: Memory::Device })?,
+                    BufferSize::Instances(count) => self.gpu.make(Thing::Instances { name, count })?,
                 };
                 self.buffers.push((b.clone(), 0));
                 b
@@ -619,30 +654,30 @@ impl Runner {
         };
         self.buffers
             .iter_mut()
-            .filter(|(o, _)| o.is(&b))
+            .filter(|(o, _)| B::identity(o) == B::identity(&b))
             .for_each(|o| o.1 = self.serial);
-        b.forget();
+        self.gpu.forget_content(&b);
         Ok(b)
     }
     fn temp_image(
         &mut self,
-        free: &mut Vec<Image>,
+        free: &mut Vec<B::Raw>,
         name: &str,
         desc: rendom_gpu::ImageDesc,
-    ) -> Result<Image> {
-        let i = match free.iter().position(|i| i.desc() == desc) {
+    ) -> Result<B::Raw> {
+        let i = match free.iter().position(|i| self.gpu.allocation(i) == Allocation::Image(desc)) {
             Some(i) => free.swap_remove(i),
             None => {
-                let i = self.gpu.image(name, desc)?;
+                let i = self.gpu.make(Thing::Image { name, desc })?;
                 self.images.push((i.clone(), 0));
                 i
             }
         };
         self.images
             .iter_mut()
-            .filter(|(o, _)| o.is(&i))
+            .filter(|(o, _)| B::identity(o) == B::identity(&i))
             .for_each(|o| o.1 = self.serial);
-        i.forget();
+        self.gpu.forget_content(&i);
         Ok(i)
     }
 
@@ -650,26 +685,32 @@ impl Runner {
     /// up at once, instead of now and then showing what another pass left there.
     fn spoil(
         &mut self,
-        g: &Graph,
+        g: &GraphData<B::Raw>,
         pass: usize,
         span: &[Option<(usize, usize)>],
-        real: &[Real],
-        list: &mut List,
+        real: &[Option<B::Raw>],
+        allocations: &[usize],
+        list: &mut List<B::Encoder>,
     ) -> Result<()> {
-        for (id, _) in &g.passes[pass].uses {
+        for (id, _, _) in &g.passes[pass].uses {
             let at = id.index as usize;
             if !g.resources[at].is_temporary() || span[at].is_none_or(|s| s.0 != pass) {
                 continue;
             }
+            let handle = real[at].as_ref().expect("allocated temporary");
+            let command = match self.gpu.allocation(handle) {
+                Allocation::Buffer(_) => Command::Fill {
+                    to: handle, value: f32::NAN.to_bits(),
+                },
+                Allocation::Image(desc) if desc.can_clear_color() => Command::Clear {
+                    to: handle, color: [f32::NAN; 4],
+                },
+                _ => continue,
+            };
             let c = list.open(&self.gpu)?;
-            match &real[at] {
-                Real::Buffer(b) => self.gpu.record(c, Command::Fill {
-                    to: &Raw::from(b), value: f32::NAN.to_bits(),
-                })?,
-                Real::Image(i) if i.desc().can_clear_color() =>
-                    self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: [f32::NAN; 4] })?,
-                _ => {}
-            }
+            self.history.before(&self.gpu, c, allocations[at], handle, GpuUse::CopyTo, true)?;
+            self.gpu.record(c, command)?;
+            self.history.after(allocations[at], GpuUse::CopyTo, true);
         }
         Ok(())
     }
@@ -677,21 +718,22 @@ impl Runner {
     /// Puts one pass into the lists, cut where the target is reached.
     fn pass(
         &mut self,
-        g: &Graph,
+        g: &GraphData<B::Raw>,
         index: usize,
-        real: &[Real],
-        record: &Arc<Mutex<Record>>,
-        list: &mut List,
+        real: &[Option<B::Raw>],
+        allocations: &[usize],
+        record: &Arc<Mutex<Record<B::Raw>>>,
+        list: &mut List<B::Encoder>,
     ) -> Result<()> {
         let p = &g.passes[index];
         let (key, size) = match &p.work {
             Work::Dispatch {
-                kernel,
+                key,
                 groups,
                 whole,
                 ..
             } => (
-                format!("{} {}", p.name, kernel.hash()),
+                key.clone(),
                 Size {
                     groups: *groups,
                     whole: *whole,
@@ -707,9 +749,13 @@ impl Runner {
         };
         let (axis, units, slices) = (size.axis(), size.units(), size.slices());
         let edge = |s: usize| (s as u64 * units as u64 / slices as u64) as u32;
+        let mut inputs = Vec::new();
+        if let Work::Dispatch { inputs: declared, .. } = &p.work {
+            bind(declared, real, &mut inputs, &self.gpu, g)?;
+        }
         let mut at = 0;
         while at < slices {
-            if list.commands.as_ref().is_some_and(|c| !c.has_stamps(2)) {
+            if list.commands.as_ref().is_some_and(|c| !self.gpu.has_stamps(c, 2)) {
                 self.send(list, record)?;
             }
             let (count, ms, sure) = plan(
@@ -723,24 +769,30 @@ impl Runner {
                 continue;
             }
             let c = list.open(&self.gpu)?;
+            for &(id, access, stage) in &p.uses {
+                self.history.before(
+                    &self.gpu, c, allocations[id.index as usize],
+                    raw(real, id, &self.gpu, g)?, stage, access != Use::Read,
+                )?;
+            }
             match &p.work {
                 Work::Dispatch {
                     kernel,
-                    inputs,
                     groups,
                     whole,
+                    ..
                 } => {
-                    let bound = self.bind(g, kernel.layout(), inputs, real)?;
-                    let kernel = Raw::from(kernel);
-                    let inputs: Vec<_> = bound.iter().map(|(slot, value)| (*slot, value.input())).collect();
                     let (mut from, mut n) = ([0; 3], *groups);
                     if !whole {
                         from[axis] = edge(at);
                         n[axis] = edge(at + count) - edge(at);
                     }
-                    self.gpu.record(c, Command::Dispatch { kernel: &kernel, inputs: &inputs, from, groups: n })?;
+                    self.gpu.record(c, Command::Dispatch { kernel, inputs: &inputs, from, groups: n })?;
                 }
-                work => self.simple(g, work, real, record, c)?,
+                work => self.simple(g, work, real, allocations, record, c)?,
+            }
+            for &(id, access, stage) in &p.uses {
+                self.history.after(allocations[id.index as usize], stage, access != Use::Read);
             }
             self.gpu.record(c, Command::Stamp)?;
             list.parts.push(Part {
@@ -763,181 +815,103 @@ impl Runner {
 
     fn simple(
         &mut self,
-        g: &Graph,
-        work: &Work,
-        real: &[Real],
-        record: &Arc<Mutex<Record>>,
-        c: &mut Commands,
+        g: &GraphData<B::Raw>,
+        work: &Work<B::Raw>,
+        real: &[Option<B::Raw>],
+        allocations: &[usize],
+        record: &Arc<Mutex<Record<B::Raw>>>,
+        c: &mut B::Encoder,
     ) -> Result<()> {
+        let find = |id: Id| raw(real, id, &self.gpu, g);
         let buffer = |id: Id| {
-            if let Real::Buffer(b) = &real[id.index as usize] {
-                Ok(b)
-            } else {
-                Err(kind_error(g, id))
+            let resource = find(id)?;
+            match self.gpu.allocation(resource) {
+                Allocation::Buffer(_) => Ok(resource),
+                _ => Err(kind_error(&self.gpu, g, id)),
             }
         };
         match work {
-            Work::Dispatch { .. } => {}
-            Work::DispatchIndirect {
-                kernel,
-                inputs,
-                indirect_buffer,
-                offset,
-            } => {
-                let bound = self.bind(g, kernel.layout(), inputs, real)?;
-                let kernel = Raw::from(kernel);
-                let inputs: Vec<_> = bound.iter().map(|(slot, value)| (*slot, value.input())).collect();
+            Work::Dispatch { .. } => unreachable!("direct dispatch is sliced separately"),
+            Work::DispatchIndirect { kernel, inputs, indirect_buffer, offset } => {
+                let mut bound = Vec::with_capacity(inputs.len());
+                bind(inputs, real, &mut bound, &self.gpu, g)?;
                 self.gpu.record(c, Command::DispatchIndirect {
-                    kernel: &kernel, inputs: &inputs, arguments: &Raw::from(buffer(*indirect_buffer)?), offset: *offset,
+                    kernel, inputs: &bound, arguments: buffer(*indirect_buffer)?, offset: *offset,
                 })?;
             }
-            Work::Render {
-                width,
-                height,
-                colors,
-                depth,
-                draws,
-            } => {
-                let image = |id: Id| {
-                    if let Real::Image(i) = &real[id.index as usize] {
-                        Ok(Raw::from(i))
-                    } else {
-                        Err(kind_error(g, id))
-                    }
-                };
-                let color_images = colors.iter().map(|c| image(c.image)).collect::<Result<Vec<_>>>()?;
-                let color_atts: Vec<_> = colors.iter().zip(&color_images).map(|(c, image)| {
-                    ColorAttachment { image, clear: c.clear, store: c.store }
-                }).collect();
-                let depth_image = depth.as_ref().map(|d| image(d.image)).transpose()?;
-                let depth_att = depth.as_ref().zip(depth_image.as_ref()).map(|(d, image)| {
-                    DepthAttachment { image, clear: d.clear, store: d.store }
-                });
-                let prepared = draws.iter().map(|d| {
-                        let pipeline = Raw::from(&d.pipeline);
-                        let bound = self.bind(g, d.pipeline.layout(), &d.inputs, real)?;
-                        let geometry = match &d.geometry {
-                            RenderGeometry::Indexed {
-                                index_buffer,
-                                index_offset,
-                                index_count,
-                                vertex_offset,
-                                instance_count,
-                                first_instance,
-                            } => DrawGeometry::Indexed {
-                                index_buffer: Raw::from(buffer(*index_buffer)?),
-                                index_offset: *index_offset,
-                                index_count: *index_count,
-                                vertex_offset: *vertex_offset,
-                                instance_count: *instance_count,
-                                first_instance: *first_instance,
-                            },
-                            RenderGeometry::IndexedIndirect {
-                                index_buffer,
-                                indirect_buffer,
-                                offset,
-                                draw_count,
-                                stride,
-                            } => DrawGeometry::IndexedIndirect {
-                                index_buffer: Raw::from(buffer(*index_buffer)?),
-                                indirect_buffer: Raw::from(buffer(*indirect_buffer)?),
-                                offset: *offset,
-                                draw_count: *draw_count,
-                                stride: *stride,
-                            },
-                            RenderGeometry::Indirect {
-                                indirect_buffer,
-                                offset,
-                                draw_count,
-                                stride,
-                            } => DrawGeometry::Indirect {
-                                indirect_buffer: Raw::from(buffer(*indirect_buffer)?),
-                                offset: *offset,
-                                draw_count: *draw_count,
-                                stride: *stride,
-                            },
-                            RenderGeometry::Direct {
-                                vertex_count,
-                                instance_count,
-                                first_vertex,
-                                first_instance,
-                            } => DrawGeometry::Direct {
-                                vertex_count: *vertex_count,
-                                instance_count: *instance_count,
-                                first_vertex: *first_vertex,
-                                first_instance: *first_instance,
-                            },
-                        };
-                        Ok((pipeline, bound, geometry))
+            Work::Render { width, height, colors, depth, draws } => {
+                let colors = colors.iter().map(|color| Ok(ColorAttachment {
+                    image: find(color.image)?, clear: color.clear, store: color.store,
+                })).collect::<Result<Vec<_>>>()?;
+                let depth = depth.as_ref().map(|depth| Ok(DepthAttachment {
+                    image: find(depth.image)?, clear: depth.clear, store: depth.store,
+                })).transpose()?;
+                let mut bound = Vec::with_capacity(draws.iter().map(|draw| draw.inputs.len()).sum());
+                for draw in draws {
+                    bind(&draw.inputs, real, &mut bound, &self.gpu, g)?;
+                }
+                let mut remaining = bound.as_slice();
+                let draws = draws.iter().map(|draw| {
+                    let (inputs, rest) = remaining.split_at(draw.inputs.len());
+                    remaining = rest;
+                    Ok(Draw {
+                        pipeline: &draw.pipeline,
+                        inputs,
+                        geometry: draw.geometry.try_map(|id| buffer(*id))?,
+                    })
                 }).collect::<Result<Vec<_>>>()?;
-                let inputs: Vec<Vec<_>> = prepared.iter().map(|(_, bound, _)| {
-                    bound.iter().map(|(slot, value)| (*slot, value.input())).collect()
-                }).collect();
-                let draws: Vec<_> = prepared.iter().zip(&inputs).map(|((pipeline, _, geometry), inputs)| {
-                    Draw { pipeline, inputs, geometry }
-                }).collect();
                 self.gpu.record(c, Command::Render {
-                    size: [*width, *height], colors: &color_atts, depth: depth_att.as_ref(), draws: &draws,
+                    size: [*width, *height], colors: &colors, depth: depth.as_ref(), draws: &draws,
                 })?;
             }
-            Work::Build { accel, instances } => {
-                let Real::Accel(a) = &real[accel.index as usize] else {
-                    return Err(kind_error(g, *accel));
-                };
-                let instances = instances
-                    .map(|(b, n)| buffer(b).map(|b| (Raw::from(b), n)))
-                    .transpose()?;
-                self.gpu.record(c, Command::Build {
-                    to: &Raw::from(a),
-                    instances: instances.as_ref().map(|(buffer, count)| (buffer, *count)),
-                })?;
-            }
-            Work::Refit { accel } => {
-                let Real::Accel(a) = &real[accel.index as usize] else {
-                    return Err(kind_error(g, *accel));
-                };
-                self.gpu.record(c, Command::Refit { mesh: &Raw::from(a) })?;
-            }
-            Work::Fill { buffer: b, value } => self.gpu.record(c, Command::Fill {
-                to: &Raw::from(buffer(*b)?), value: *value,
+            Work::Build { accel, instances } => self.gpu.record(c, Command::Build {
+                to: find(*accel)?,
+                instances: instances.map(|(id, count)| Ok((buffer(id)?, count))).transpose()?,
             })?,
-            Work::Clear { image, colour } => {
-                let Real::Image(i) = &real[image.index as usize] else {
-                    return Err(kind_error(g, *image));
-                };
-                self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: *colour })?;
-            }
-            Work::Upload { buffer: b, bytes } => {
+            Work::Refit { accel } => self.gpu.record(c, Command::Refit { mesh: find(*accel)? })?,
+            Work::Fill { buffer: id, value } => self.gpu.record(c, Command::Fill {
+                to: buffer(*id)?, value: *value,
+            })?,
+            Work::Clear { image, colour } => self.gpu.record(c, Command::Clear {
+                to: find(*image)?, color: *colour,
+            })?,
+            Work::Upload { buffer: id, bytes } => {
                 let _phase = crate::start_trace::scope(crate::start_trace::Phase::Upload);
                 self.gpu.record(c, Command::Upload {
-                    to: &Raw::from(buffer(*b)?), offset: 0, bytes,
+                    to: buffer(*id)?, offset: 0, bytes,
                 })?;
             }
             Work::Copy { from, to, region } => {
-                let pair = match (&real[from.index as usize], &real[to.index as usize]) {
-                    (Real::Buffer(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
-                    (Real::Image(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
-                    (Real::Buffer(a), Real::Image(b)) => (Raw::from(a), Raw::from(b)),
-                    _ => return Err(kind_error(g, *to)),
-                };
+                let src = find(*from)?;
+                let dst = find(*to)?;
+                match (self.gpu.allocation(src), self.gpu.allocation(dst)) {
+                    (Allocation::Buffer(_), Allocation::Buffer(_) | Allocation::Image(_))
+                    | (Allocation::Image(_), Allocation::Buffer(_)) => {}
+                    _ => return Err(kind_error(&self.gpu, g, *to)),
+                }
                 self.gpu.record(c, Command::Copy {
-                    from: &pair.0, to: &pair.1, region: *region,
+                    from: src, to: dst, region: *region,
                 })?;
             }
             Work::ReadBack { from, index } => {
-                let (source, size) = match &real[from.index as usize] {
-                    Real::Buffer(b) => (Raw::from(b), b.size()),
-                    Real::Image(i) => (Raw::from(i), i.desc().bytes()),
-                    _ => return Err(kind_error(g, *from)),
+                let source = find(*from)?;
+                let size = match self.gpu.allocation(source) {
+                    Allocation::Buffer(bytes) => bytes,
+                    Allocation::Image(desc) => desc.bytes(),
+                    _ => return Err(kind_error(&self.gpu, g, *from)),
                 };
-                let name = g.resources[from.index as usize].name();
-                let to = self.readback(name, mark_at(size) + 16)?;
-                let raw_to = Raw::from(&to);
+                let name = g.resources[from.index as usize].name(&self.gpu).to_owned();
+                let to = self.readback(&name, mark_at(size) + 16)?;
+                let allocation = self.history.locate(&self.gpu, &to);
+                self.history.before(&self.gpu, c, allocation, &to, GpuUse::CopyTo, true)?;
                 self.gpu.record(c, Command::Copy {
-                    from: &source, to: &raw_to, region: CopyRegion::Whole,
+                    from: source, to: &to, region: CopyRegion::Whole,
                 })?;
+                self.history.after(allocations[from.index as usize], GpuUse::CopyFrom, false);
+                self.history.after(allocation, GpuUse::CopyTo, true);
+                self.history.before(&self.gpu, c, allocation, &to, GpuUse::CopyTo, true)?;
                 self.gpu.record(c, Command::Mark {
-                    to: &raw_to, offset: mark_at(size), value: self.serial,
+                    to: &to, offset: mark_at(size), value: self.serial,
                 })?;
                 let r = &mut lock(record).readbacks;
                 debug_assert_eq!(r.len(), *index as usize);
@@ -948,25 +922,28 @@ impl Runner {
     }
 
     /// A readback buffer nobody holds any more, or a new one.
-    fn readback(&mut self, name: &str, size: u64) -> Result<Buffer> {
+    fn readback(&mut self, name: &str, size: u64) -> Result<Arc<B::Raw>> {
         let serial = self.serial;
         if let Some((b, used)) = self
             .readbacks
             .iter_mut()
-            .find(|(b, _)| b.size() == size && !b.is_shared())
+            .find(|(b, _)| Arc::strong_count(b) == 1
+                && self.gpu.allocation(b) == Allocation::Buffer(size) && !self.gpu.is_shared(b))
         {
             *used = serial;
             return Ok(b.clone());
         }
-        let b = self
-            .gpu
-            .buffer(&format!("{name} (read back)"), size, Memory::Readback)?;
+        let b = Arc::new(self.gpu.make(Thing::Buffer {
+            name: &format!("{name} (read back)"),
+            size,
+            memory: Memory::Readback,
+        })?);
         self.readbacks.push((b.clone(), serial));
         Ok(b)
     }
 }
 
-impl Finished {
+impl<Backing: std::ops::Deref<Target = [u8]>> FinishedFrame<Backing> {
     /// The bytes of one readback. An image has exactly its own ([`rendom_gpu::ImageDesc::bytes`]), row by row from the
     /// top; a buffer has all of its size, which is rounded up to 16.
     pub fn bytes(&self, r: Readback) -> Result<&[u8]> {
@@ -996,16 +973,16 @@ fn mark_at(size: u64) -> u64 {
 }
 
 /// Commands being filled.
-struct List {
-    commands: Option<Commands>,
+struct List<E> {
+    commands: Option<E>,
     parts: Vec<Part>,
     planned: f64,
 }
 
-impl List {
-    fn open(&mut self, gpu: &Device) -> Result<&mut Commands> {
+impl<E> List<E> {
+    fn open(&mut self, gpu: &impl GraphBackend<Encoder = E>) -> Result<&mut E> {
         if self.commands.is_none() {
-            let c = self.commands.insert(gpu.begin()?);
+            let c = self.commands.insert(gpu.begin_graph()?);
             gpu.record(c, Command::Stamp)?;
         }
         Ok(self.commands.as_mut().expect("just opened"))
@@ -1016,12 +993,37 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn kind_error(g: &Graph, id: Id) -> Error {
+fn raw<'a, B: GraphBackend>(
+    real: &'a [Option<B::Raw>], id: Id, gpu: &B, graph: &GraphData<B::Raw>,
+) -> Result<&'a B::Raw> {
+    real[id.index as usize].as_ref().ok_or_else(|| kind_error(gpu, graph, id))
+}
+
+fn bind<'a, B: GraphBackend>(
+    declared: &'a [(Slot, Input)],
+    real: &'a [Option<B::Raw>],
+    bound: &mut Vec<(Slot, BackendInput<'a, B::Raw>)>,
+    gpu: &B,
+    graph: &GraphData<B::Raw>,
+) -> Result<()> {
+    for (slot, input) in declared {
+        let input = match input {
+            Input::Resource(id) => BackendInput::Resource(raw(real, *id, gpu, graph)?),
+            Input::Update(id) => BackendInput::Update(raw(real, *id, gpu, graph)?),
+            Input::Constants(bytes) => BackendInput::Constants(ConstantBytes::Shared(bytes)),
+            Input::Sampler(filter) => BackendInput::Sampler(*filter),
+        };
+        bound.push((*slot, input));
+    }
+    Ok(())
+}
+
+fn kind_error<B: GraphBackend>(gpu: &B, g: &GraphData<B::Raw>, id: Id) -> Error {
     Error::new(
         "graph.kind",
         format!(
             "'{}' is of the wrong kind for this pass",
-            g.resources[id.index as usize].name()
+            g.resources[id.index as usize].name(gpu)
         ),
         "Buffers copy to buffers and images, images to buffers; only buffers and images can be read back.",
     )

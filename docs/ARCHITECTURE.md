@@ -81,7 +81,7 @@ rendom-cli: rendom-core rendom-script rendom-act rendom-sound rendom-speaker ren
 - `rendom-scene` never depends on `rendom-render` (cannot know render quality).
 - One Vulkan `Device` per process; **no global lock restricts the GPU to one process.**
 - Scene preparation uses the compile-time platform implementation of `rendom_gpu::Device` and the same public buffer, image and kernel names on each platform. The backend supplies that interface without per-command dynamic dispatch.
-- The production graph runner records through `Backend`. Its device, command lists, submission and allocation still use Vulkan types, and resource imports and slot resolution use those concrete handles and reflection order. Vulkan tracks dependencies for production graphs. The shared fake backend tests the frame command contract directly. A backend-independent runner and explicit graph waits are the next step.
+- The production graph runner records through a statically selected `Backend`. `GraphBackend` supplies allocation compatibility, lifetime, completion and timing. Pass declarations resolve slots and describe the accesses that drive explicit waits across lists, allocation reuse and frames. The fake checks those waits using the pass list from a production Fast frame.
 - [How to write a backend](backend-guide.md) gives the port order, command contract and Air parity checks.
 
 ## 2. Conventions

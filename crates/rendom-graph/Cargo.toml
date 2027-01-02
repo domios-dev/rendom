@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+graph-proof = ["rendom-gpu/graph-proof"]
+
 [dependencies]
 bytemuck = "1"
 rendom-gpu = { path = "../rendom-gpu" }

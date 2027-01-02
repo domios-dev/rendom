@@ -223,6 +223,13 @@ pub fn frame<B: Backend>(
         from: Use::BuildOutput,
         to: Use::ShaderRead
     })?;
+    for shape in &shapes {
+        record!(Command::Wait {
+            on: shape,
+            from: Use::BuildOutput,
+            to: Use::ShaderRead
+        })?;
+    }
     record!(Command::Dispatch {
         kernel: &trace,
         inputs: &[
@@ -244,7 +251,7 @@ pub fn frame<B: Backend>(
     let draws = [Draw {
         pipeline: &pipeline,
         inputs: &raster_inputs,
-        geometry: &geometry,
+        geometry,
     }];
     let colors = [ColorAttachment { image: &color, clear: Some(ClearColor::Float([0.0; 4])), store: true }];
     let draw = || Command::Render {

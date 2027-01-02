@@ -137,7 +137,7 @@ pub struct DepthAttachment<I = Image> {
 }
 
 /// Indexed, indirect, or non-indexed draw geometry inside a dynamic rendering pass.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum DrawGeometry<B = Buffer> {
     Indexed {
         index_buffer: B,
@@ -169,7 +169,7 @@ pub enum DrawGeometry<B = Buffer> {
 }
 
 impl<B> DrawGeometry<B> {
-    pub(crate) fn try_map<T>(&self, mut map: impl FnMut(&B) -> Result<T>) -> Result<DrawGeometry<T>> {
+    pub fn try_map<T>(&self, mut map: impl FnMut(&B) -> Result<T>) -> Result<DrawGeometry<T>> {
         Ok(match *self {
             Self::Indexed { ref index_buffer, index_offset, index_count, vertex_offset, instance_count, first_instance } =>
                 DrawGeometry::Indexed { index_buffer: map(index_buffer)?, index_offset, index_count, vertex_offset, instance_count, first_instance },
