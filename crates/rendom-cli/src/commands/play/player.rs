@@ -1618,6 +1618,10 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     let _stop = PlayStopGuard::install();
     let software = SoftwareBeat::from_env()?;
     let software_hz = software.as_ref().map(SoftwareBeat::hz);
+    let composition_before = (software.is_none()
+        && std::env::var_os("RENDOM_PLAY_REQUIRE_COMPOSITION").is_some())
+        .then(|| window::check_composition("before"))
+        .transpose()?;
     rendom_scene::keep_tables();
     let (mut together, initial_json) =
         TogetherWorker::start(asked.scene.clone(), asked.time.clone())?;
@@ -4511,6 +4515,13 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
     });
     if let Some(hz) = software_hz {
         data["software_present_hz"] = json!(hz);
+    }
+    if let Some(before) = composition_before {
+        let after = match window::check_composition("after") {
+            Ok(after) => after,
+            Err(error) => super::exit_play(Err(error)),
+        };
+        data["composition_hz"] = json!({ "before": before, "after": after });
     }
     if let Some(sound) = sound_state {
         data["sound"] = sound;
