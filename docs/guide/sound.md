@@ -1,6 +1,6 @@
 # Sound in the film
 
-Place WAV or FLAC cues, duck music under voice, and write a deterministic 48 kHz stereo mix.
+Place WAV or FLAC cues, duck music under voice, and write a deterministic 48 kHz stereo mix. A mix can hold 512 MB of decoded samples and accepts source files up to 256 MB.
 
 ## Example
 
@@ -41,9 +41,7 @@ rendom sound check
 
 ## Picture
 
-Centred mono keeps its recorded level in both channels. Pan balances those channels. Each mix allows 512 MB of decoded samples and 256 MB per source file.
-
-Run `rendom guide sound --picture` to see the sound controls.
+Centred mono keeps its recorded level in both channels. Pan balances those channels. Run `rendom guide sound --picture` to see the controls.
 
 ## Usual mistake
 
