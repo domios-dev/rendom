@@ -1,8 +1,8 @@
 //! A graphics device, the commands recorded for it, and the window images it lends.
 
 use crate::{
-    Answers, ColorAttachment, DepthAttachment, DrawGeometry, Filter, GraphicsPipelineDesc,
-    ImageDesc, Memory, Overlay, Result, ShapeRef, Ticket, Viewport,
+    Answers, BufferRequest, ColorAttachment, DepthAttachment, DrawGeometry, Filter,
+    GraphicsPipelineDesc, ImageDesc, Memory, Overlay, Result, ShapeRef, Speed, Ticket, Viewport,
 };
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Shader, Target};
@@ -10,8 +10,10 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "graph-proof"))]
 mod tests;
+#[cfg(feature = "graph-proof")]
+pub use tests::Fake;
 mod vulkan;
 
 pub use vulkan::Raw;
@@ -83,6 +85,41 @@ pub trait Backend: Send + Sync {
     fn answers<'a>(&self, submitted: &'a Self::Submitted) -> Result<Option<&'a Answers>>;
     fn read(&self, buffer: &Self::Raw) -> Result<Self::Readback>;
     fn screen(&self, window: &dyn HasWindowHandle, size: (u32, u32)) -> Result<Self::Screen>;
+}
+
+/// Allocation and timing operations used by the pass scheduler.
+pub trait GraphBackend: Backend<Raw: Clone> + Clone {
+    type AllocationLife;
+
+    fn begin_graph(&self) -> Result<Self::Encoder> {
+        self.begin()
+    }
+
+    fn speed(&self) -> Speed;
+    fn has_validation(&self) -> bool;
+    fn check(&self) -> Result<()>;
+    fn tick_ms(&self) -> f64;
+    fn has_stamps(&self, encoder: &Self::Encoder, count: u32) -> bool;
+    fn wait_answers<'a>(&self, submitted: &'a Self::Submitted, what: &str) -> Result<&'a Answers>;
+    fn name<'a>(&self, resource: &'a Self::Raw) -> &'a str;
+    fn allocation(&self, resource: &Self::Raw) -> Allocation;
+    fn filled(&self, resource: &Self::Raw) -> bool;
+    fn forget_content(&self, resource: &Self::Raw);
+    fn is_shared(&self, resource: &Self::Raw) -> bool;
+    fn reuse_buffer(&self, resource: &Self::Raw, request: BufferRequest) -> bool;
+    /// An allocation identity. It may be reused after its last handle is dropped.
+    fn identity(resource: &Self::Raw) -> usize;
+    /// A token that checks allocation lifetime without retaining the resource.
+    fn allocation_life(&self, resource: &Self::Raw) -> Self::AllocationLife;
+    fn allocation_alive(&self, life: &Self::AllocationLife) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allocation {
+    Buffer(u64),
+    Image(ImageDesc),
+    Acceleration,
+    Other,
 }
 
 /// Create, lend, resize, show, and drop a screen on the thread that owns its window.
@@ -170,6 +207,8 @@ pub enum Thing<'a, R> {
 
 pub enum Input<'a, R> {
     Resource(&'a R),
+    /// A writable shader resource whose previous contents are also read.
+    Update(&'a R),
     Constants(ConstantBytes<'a>),
     Sampler(Filter),
 }
@@ -219,6 +258,19 @@ pub enum Use {
     Indirect,
     CopyFrom,
     CopyTo,
+    /// A storage binding read and written in one command.
+    ShaderUpdate,
+    /// An attachment loaded before rendering.
+    ColorLoad,
+    DepthLoad,
+    /// An acceleration structure read and written by an in-place refit.
+    BuildUpdate,
+}
+
+impl Use {
+    pub fn reads_before_write(self) -> bool {
+        matches!(self, Self::ShaderUpdate | Self::ColorLoad | Self::DepthLoad | Self::BuildUpdate)
+    }
 }
 
 /// Byte ranges for buffer-to-buffer copies. Image copies use complete images.
@@ -236,7 +288,7 @@ pub enum CopyRegion {
 pub struct Draw<'a, R> {
     pub pipeline: &'a R,
     pub inputs: &'a [(Slot, Input<'a, R>)],
-    pub geometry: &'a DrawGeometry<R>,
+    pub geometry: DrawGeometry<&'a R>,
 }
 
 pub enum Command<'a, R> {

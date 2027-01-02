@@ -83,6 +83,7 @@ pub struct Commands {
     arena_at: (usize, u64),
     pub(crate) keep: Vec<Held>,
     pub(crate) bindings: Vec<Option<Binding>>,
+    pub(crate) graph_dependencies: bool,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     image_uses: HashMap<vk::Image, ImageUse>,
@@ -370,6 +371,7 @@ impl Commands {
                 arena_at: (0, 0),
                 keep: vec![],
                 bindings: vec![],
+                graph_dependencies: false,
                 waits: vec![],
                 images: vec![],
                 image_uses: HashMap::new(),
@@ -418,6 +420,7 @@ impl Commands {
                 .map_err(err)?;
         }
         (self.stamps, self.used_pools, self.arena_at) = (0, 0, (0, 0));
+        self.graph_dependencies = false;
         Ok(())
     }
 
@@ -469,6 +472,10 @@ impl Commands {
         self.keep.push(Held::Accel(a.0.clone()));
     }
 
+    pub(crate) fn add_wait(&mut self, dependency: crate::memory::Barrier) {
+        self.waits.push(dependency);
+    }
+
     pub(crate) fn flush(&mut self) {
         if self.waits.is_empty() && self.images.is_empty() {
             return;
@@ -495,6 +502,7 @@ impl Commands {
     /// Before the end of a list: what was copied or written by a shader to main memory becomes visible there. Waiting
     /// for the semaphore alone does not promise that.
     fn touch_host(&mut self) {
+        self.flush();
         let m = [host_barrier()];
         unsafe {
             self.core
@@ -572,6 +580,7 @@ impl Commands {
                 "Split the work into several submissions.",
             ));
         }
+        self.flush();
         unsafe {
             self.core
                 .dev
