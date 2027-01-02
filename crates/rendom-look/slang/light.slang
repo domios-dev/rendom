@@ -112,18 +112,25 @@ float3 edge_light(Far l, Hit h, Skin k, float3 view, float pixel)
     return far_light(l, h.place) * (l.edges * thin * sum * around * around * saturate(worn) * from_here(k.roughness)) * (0.25 + k.colour);
 }
 
-// Light over a reflection may not be brighter than this: single bright dots go, see `sampling.dots`.
+// Rough or diffuse indirect paths may be capped to suppress isolated bright samples.
 float3 clamp_bright(float3 c, float most)
 {
     float b = max(c.r, max(c.g, c.b));
     return b > most ? c * (most / b) : c;
 }
 
-float3 no_dot(float3 c, float most)
+float3 no_dot(float3 c, float most, bool scattered)
 {
     float b = max(c.r, max(c.g, c.b));
-    return frame.bounce > 0 && b > most ? c * (most / b) : c;
+    return frame.bounce > 0 && scattered && b > most ? c * (most / b) : c;
 }
+
+#if FINAL_RULES_TWO
+float path_pdf(float pdf, bool scattered)
+{
+    return asfloat(asuint(pdf) | (scattered ? 0x80000000u : 0u));
+}
+#endif
 
 void shine_on(uint at, float3 c)
 {
@@ -142,6 +149,13 @@ void main(uint3 id : SV_DispatchThreadID)
     Ray ray = rays[at];
     ray.travelled = abs(ray.travelled);
     Path path = paths[at];
+#if FINAL_RULES_TWO
+    // Keep the flag even across clear transmission, where the PDF is zero.
+    bool scattered = (asuint(path.last) >> 31u) != 0u;
+    path.last = abs(path.last);
+#else
+    const bool scattered = true;
+#endif
     running = runs(path.soft);
     path.soft = abs(path.soft);
     LookStage st = stage[0];
@@ -268,7 +282,7 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         // dull faces also get the light from everywhere, where nothing stands before it
         if (path.last > 0.0) c += (path.carry - path.shine) * st.sky.fill * lerp(1.0, 0.5 + 0.5 * ray.way.z, st.sky.fill_up);
-        shine_on(at, no_dot(c, st.sampling.dots));
+        shine_on(at, no_dot(c, st.sampling.dots, scattered));
         return;
     }
 
@@ -298,7 +312,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint cell = cell_at(h.row, r.anchor_place + rotate(r.anchor_turn, h.pattern_point), r.full_size);
         float3 c = baked[cell];
         if (frame.dawn > 0.0) c = lerp(c, baked[cell + frame.baked], frame.dawn);
-        shine_on(at, no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots));
+        shine_on(at, no_dot(sum + path.carry * c * (k.colour + k.mirror), st.sampling.dots, scattered));
         return;
     }
 
@@ -413,7 +427,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (rim_scale > 0.0)
             sum += path.carry * screenRim(st.rim, h, pixel, hits, s.is_lamp) * rim_scale;
     }
-    shine_on(at, no_dot(sum, st.sampling.dots));
+    shine_on(at, no_dot(sum, st.sampling.dots, scattered));
     if (frame.bounce == 0) share[at] = saturate(arrives / frame.strongest);
     if (frame.softens != 0 && frame.bounce == 0 && k.roughness > 0.3 && no_glow)
     {
@@ -459,6 +473,9 @@ void main(uint3 id : SV_DispatchThreadID)
             }
             float3 carried = path.carry * (t_w / p_trans);
             Path next = { carried, 0.0, carried, running_soft(path.soft) };
+#if FINAL_RULES_TWO
+            next.last = path_pdf(0.0, scattered);
+#endif
             paths[at] = next;
             float travelled = ray.travelled + h.distance + exit_dist;
             rays[at] = { h.place + ray.way * exit_dist, FARTHEST, ray.way, travelled };
@@ -467,7 +484,8 @@ void main(uint3 id : SV_DispatchThreadID)
         fate.x = (fate.x - p_trans) / max(1.0 - p_trans, 1e-5);
         refl_scale = 1.0 / max(1.0 - p_trans, 1e-5);
     }
-    float3 way = chosen_way(k, view, fate.x, even_here(pixel, PAIR_NEXT));
+    bool diffuse;
+    float3 way = chosen_way(k, view, fate.x, even_here(pixel, PAIR_NEXT), diffuse);
     float chance = chance_of(k, way, view);
     if (chance <= 0.0) return;
     float3 whole = surface_light(k, way, view), all = whole / (PI * chance) * refl_scale;
@@ -481,6 +499,10 @@ void main(uint3 id : SV_DispatchThreadID)
         dull[at].w = lerp(diff_w, 1.0, rough_share);
     }
     Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, soft) };
+#if FINAL_RULES_TWO
+    bool diffuse_hop = diffuse && any(k.colour > 0.0);
+    next.last = path_pdf(chance, scattered || diffuse_hop || k.roughness >= A_MIRROR);
+#endif
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);
     if (under <= 0.0) way = normalize(way + h.normal * (0.002 - 2.0 * under));
