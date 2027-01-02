@@ -46,12 +46,16 @@ pub(crate) struct Walker {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct Plant {
+pub(crate) struct Plant {
     ankle: Vec3,
     basis: Turn,
-    sole: Vec3,
-    ground: ObjectId,
-    anchor: Vec3,
+    pub(crate) sole: Vec3,
+    pub(crate) ground: ObjectId,
+    pub(crate) anchor: Vec3,
+    #[serde(skip)]
+    pub(crate) support: WorldBox,
+    #[serde(skip)]
+    pub(crate) footprint: [Vec3; 7],
     chosen_at: Tick,
     level: bool,
     descends: bool,
@@ -690,13 +694,11 @@ impl Walker {
         &self,
         walk: &Walk,
         starts: Tick,
-        film_end: Tick,
         base: Base,
         size: Vec3,
         actor: ObjectId,
         snap_contact: impl Fn(Tick) -> Tick,
         mut world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
-        mut check_support: impl FnMut(ObjectId, Vec3, Vec3, Tick, Tick) -> Result<(), Error>,
     ) -> Result<Footwork, Error> {
         let ends = walk.ends();
         let row_count = (ends - starts).0.div_euclid(ROW_STEP.0) as usize;
@@ -858,13 +860,9 @@ impl Walker {
                 let mut same = centre.as_ref().is_some_and(|hit| hit.up[2] >= MIN_UP);
                 let mut high = centre.clone();
                 let quad = self.shoes[foot].sole_outline.map(world_patch);
-                let interior = (0..5).flat_map(|x| {
-                    (0..7).map(move |y| {
-                        let u = x as f32 / 4.0;
-                        let v = y as f32 / 6.0;
-                        mix(mix(quad[0], quad[2], u), mix(quad[1], quad[3], u), v)
-                    })
-                });
+                let interior = sole_samples(quad);
+                let footprint =
+                    [quad[0], quad[1], quad[2], quad[3], heel, ball, flat].map(position);
                 let mut samples = Vec::with_capacity(35);
                 for patch in [heel, ball].into_iter().chain(interior) {
                     let hit = ground(here, position(patch), 0.30, 0.45)?;
@@ -921,20 +919,25 @@ impl Walker {
                 }
                 if same {
                     if !descending || drop_from.is_some_and(|from| from - high.place[2] > 0.025) {
-                        landing = Some((matches, xy, high, false));
+                        landing = Some((matches, xy, high, false, footprint));
                         break;
                     }
-                    if landing.as_ref().is_none_or(|(_, _, _, level)| *level) {
-                        landing = Some((matches, xy, high, false));
+                    if landing.as_ref().is_none_or(|(_, _, _, level, _)| *level) {
+                        landing = Some((matches, xy, high, false, footprint));
                     }
                 } else if landing
                     .as_ref()
-                    .is_none_or(|(best, _, _, level)| *level && matches > *best)
+                    .is_none_or(|(best, _, _, level, _)| *level && matches > *best)
                 {
-                    landing = Some((matches, xy, high, true));
+                    landing = Some((matches, xy, high, true, footprint));
                 }
             }
-            let (_, flat, hit, level) = landing.ok_or_else(|| missed(flat))?;
+            let (_, flat, hit, level, footprint) = landing.ok_or_else(|| missed(flat))?;
+            let footprint = footprint.map(|[x, y, _]| {
+                let z = hit.place[2]
+                    - (hit.up[0] * (x - hit.place[0]) + hit.up[1] * (y - hit.place[1])) / hit.up[2];
+                [x, y, z]
+            });
             let axis = cross([0.0, 0.0, 1.0], hit.up);
             let slope = if dot(axis, axis) > 1e-10 {
                 turn_around(normalize(axis), hit.up[2].clamp(0.0, 1.0).acos())
@@ -957,6 +960,8 @@ impl Walker {
                 sole: hit.place,
                 ground: hit.thing,
                 anchor,
+                support,
+                footprint,
                 chosen_at,
                 level,
                 descends: !level && drop_from.is_some_and(|from| from - hit.place[2] > 0.025),
@@ -1192,20 +1197,6 @@ impl Walker {
                 strength: (speed / self.speed).clamp(0.12, 1.0),
             });
         }
-        let owned_end = contacts
-            .iter()
-            .map(|steps| steps.last().unwrap().land)
-            .max()
-            .unwrap()
-            .max(ends);
-        let owned_end = settled_end(owned_end, film_end);
-        for steps in &contacts {
-            for (index, step) in steps.iter().enumerate() {
-                let at = &step.at;
-                let until = steps.get(index + 1).map_or(owned_end, |next| next.lift);
-                check_support(at.ground, at.anchor, at.sole, at.chosen_at, until)?;
-            }
-        }
         let first = contacts[self.first_foot].get(1);
         let first_lift = first.map_or(starts, |step| step.lift);
         let first_land = first.map_or(starts, |step| step.land);
@@ -1279,6 +1270,15 @@ impl Walker {
 }
 
 impl Footwork {
+    pub(crate) fn plants(&self, end: Tick) -> impl Iterator<Item = (Tick, Tick, &Plant)> {
+        self.legs.iter().flat_map(move |(_, steps)| {
+            steps.iter().enumerate().map(move |(index, step)| {
+                let lift = steps.get(index + 1).map_or(end, |next| next.lift);
+                (step.land, lift, &step.at)
+            })
+        })
+    }
+
     pub fn speed_ratio(&self) -> f32 {
         self.speed_ratio
     }
@@ -1566,7 +1566,7 @@ impl Footwork {
             let fade = if inclined {
                 1.0
             } else {
-                ease((at - self.starts).seconds() as f32 / 0.14)
+                ease((at - self.starts).seconds() as f32 / 0.10)
             };
             LimbGoal {
                 limb: name.clone(),
@@ -1599,6 +1599,16 @@ impl Footwork {
                 })
             })
     }
+}
+
+pub(crate) fn sole_samples(quad: [Vec3; 4]) -> impl Iterator<Item = Vec3> {
+    (0..5).flat_map(move |x| {
+        (0..7).map(move |y| {
+            let u = x as f32 / 4.0;
+            let v = y as f32 / 6.0;
+            mix(mix(quad[0], quad[2], u), mix(quad[1], quad[3], u), v)
+        })
+    })
 }
 
 fn shoe_contact(shoe: &Shoe, ratio: Vec3, plant: &Plant, phase: f32) -> (Vec3, Turn) {

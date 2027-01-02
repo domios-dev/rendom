@@ -16,7 +16,7 @@ use std::time::Duration;
 
 // Increment when a change to the planner, solver or row writer changes the
 // recorded poses or events for existing scene inputs.
-pub(crate) const SOLVER_VERSION: u32 = 2;
+pub(crate) const SOLVER_VERSION: u32 = 3;
 
 fn performer() -> Digest {
     static ID: OnceLock<Digest> = OnceLock::new();
@@ -271,7 +271,7 @@ fn shot_key(play: &Play<'_>, grid: &ShotGrid) -> Result<Digest, Error> {
         .values()
         .flatten()
         .filter(|act| act.starts < grid.end)
-        .map(|act| (&act.act, act.starts, act.ends, &act.movement))
+        .map(|act| (&act.act, act.starts, act.ends, play.foot_end(act), &act.movement))
         .collect();
     let channels: Vec<_> = play
         .channels

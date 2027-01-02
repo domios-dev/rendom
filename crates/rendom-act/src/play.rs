@@ -1,4 +1,4 @@
-use crate::feet::{Footwork, Walker};
+use crate::feet::{Footwork, Plant, Walker, sole_samples};
 use crate::order::{Order, located, refused};
 use crate::rows::{ShotGrid, body_rows, event_rows, too_large};
 use crate::walk::{Walk, length, rounded};
@@ -39,6 +39,13 @@ pub(crate) enum Movement {
 }
 
 impl Action {
+    pub(crate) fn arrival(&self) -> Tick {
+        match &self.movement {
+            Movement::Walk { walk, feet: Some(feet), .. } => walk.ends().max(feet.ends()),
+            _ => self.ends,
+        }
+    }
+
     pub(crate) fn base(&self, tick: Tick) -> Option<Base> {
         match &self.movement {
             Movement::Stand(base) => Some(*base),
@@ -65,7 +72,7 @@ impl Action {
         WriterSpan {
             who: self.act.who.clone(),
             layer: self.writer.clone(),
-            ticks: self.starts..self.ends.max(self.starts + Tick(1)),
+            ticks: self.starts..self.arrival().max(self.starts + Tick(1)),
             writer: self.act.name.clone(),
             place: Some(self.place.clone()),
         }
@@ -77,7 +84,6 @@ struct Read {
     tick: Tick,
     answer: WorldBox,
     place: Place,
-    planted_until: Option<Tick>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +185,7 @@ pub struct Play<'s> {
     pub(crate) held: BTreeSet<Name>,
     pub(crate) route_warnings: BTreeSet<String>,
     pub(crate) channel_places: BTreeMap<Name, Place>,
+    foot_ends: BTreeMap<Name, Tick>,
 }
 
 impl<'s> Play<'s> {
@@ -239,6 +246,7 @@ impl<'s> Play<'s> {
             held: BTreeSet::new(),
             route_warnings: BTreeSet::new(),
             channel_places: BTreeMap::new(),
+            foot_ends: BTreeMap::new(),
         };
         while let Some((act, place)) = order.next(&play.draft, &play.strikes)? {
             play.declare(act, &place, Some(&order))
@@ -444,6 +452,13 @@ impl<'s> Play<'s> {
                     }
                 }
                 if let Some(walker) = &walker {
+                    while points.len() > 2 {
+                        let last = points.len() - 1;
+                        if length(sub(points[last], points[last - 1])) > 0.002 {
+                            break;
+                        }
+                        points.remove(last - 1);
+                    }
                     walker.check_turns(&points, base.turn)?;
                 }
                 let sharp = rounded(&points, 0.0);
@@ -483,9 +498,6 @@ impl<'s> Play<'s> {
                         }).collect::<Result<Vec<_>, _>>()?;
                         self.solid.at_draft(&self.draft, &nearby)
                     };
-                    let mut check_support = |id, anchor, point, from, until| {
-                        self.check_foot_support(id, anchor, point, from, until, place, &mut read)
-                    };
                     let mut origins: Vec<_> = self.draft.scene().shots.iter()
                         .filter_map(|shot| shot.from.resolve(&self.strikes).ok())
                         .collect();
@@ -497,14 +509,14 @@ impl<'s> Play<'s> {
                         let row = origin + Tick(((at - origin).0 + step / 2).div_euclid(step) * step);
                         origins.get(n).map_or(row, |&next| row.min(next))
                     };
-                    let mut feet = walker.plan(&walk, starts, end, base, space.size, subject.id(),
-                        snap, &mut world, &mut check_support)?;
+                    let mut feet = walker.plan(&walk, starts, base, space.size, subject.id(),
+                        snap, &mut world)?;
                     for _ in 0..3 {
                         if feet.speed_ratio() <= 1.0 { break; }
                         pace /= feet.speed_ratio() * 1.02;
                         walk = Walk::along(departure, &route, pace)?;
-                        feet = walker.plan(&walk, starts, end, base, space.size, subject.id(),
-                            snap, &mut world, &mut check_support)?;
+                        feet = walker.plan(&walk, starts, base, space.size, subject.id(),
+                            snap, &mut world)?;
                     }
                     if feet.speed_ratio() > 1.0 {
                         return Err(refused(
@@ -677,26 +689,8 @@ impl<'s> Play<'s> {
         for read in self
             .reads
             .iter()
-            .filter(|read| {
-                read.who == subject.name
-                    && (read.tick >= newer.starts
-                        || read.planted_until.is_some_and(|until| newer.starts < until))
-            })
+            .filter(|read| read.who == subject.name && read.tick >= newer.starts)
         {
-            if let Some(until) = read.planted_until
-                && matches!(newer.movement, Movement::Walk { .. })
-                && newer.starts < until
-                && read.tick < newer.ends
-            {
-                return Err(refused(
-                    "act.moving_support",
-                    format!("{} would walk away while a foot is planted on {}", newer.act.name, read.who),
-                    "move the support after lift-off, or use a different landing",
-                ));
-            }
-            if read.tick < newer.starts {
-                continue;
-            }
             if self
                 .action_at(&subject.name, read.tick)
                 .is_some_and(|old| old.starts > newer.starts)
@@ -790,49 +784,6 @@ impl<'s> Play<'s> {
                 route.place.clone(),
             ));
             return Err(error);
-        }
-        Ok(())
-    }
-
-    fn check_foot_support(
-        &self, id: rendom_core::ObjectId, anchor: Vec3, point: Vec3, from: Tick, until: Tick,
-        place: &Place, reads: &mut Vec<Read>,
-    ) -> Result<(), Error> {
-        let support = self.draft.scene().objects.iter().find(|object| object.id() == id)
-            .expect("foot support has a scene object");
-        let changed = || refused(
-            "act.moving_support",
-            format!("{} moves, turns or disappears while a foot is planted", support.name),
-            "keep that support still until lift-off, or use a different landing",
-        );
-        let last = (until - Tick(1)).max(from);
-        let rest = self.box_at(support, from).map_err(|_| changed())?;
-        let mut cuts = vec![from, last];
-        for key in &support.keys {
-            let tick = key.at.resolve(&self.strikes).map_err(|_| changed())?;
-            if from < tick && tick < last {
-                cuts.push(tick);
-            }
-        }
-        if let Some(actions) = self.actions.get(&support.name) {
-            cuts.extend(actions.iter().flat_map(|action| [action.starts, action.ends])
-                .filter(|&tick| from < tick && tick < last));
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let middle = cuts.windows(2).map(|p| p[0] + Tick((p[1] - p[0]).0 / 2));
-        for tick in cuts.iter().copied().chain(middle) {
-            let space = self.box_at(support, tick).map_err(|_| changed())?;
-            let planted = rendom_mesh::mesh_to_world_point(
-                anchor, space.middle, space.turn, space.size, [0.0; 3], [1.0; 3],
-            );
-            if space != rest || space.size.contains(&0.0) || length(sub(planted, point)) > 0.0005 {
-                return Err(changed());
-            }
-            reads.push(Read {
-                who: support.name.clone(), tick, answer: space, place: place.clone(),
-                planted_until: (tick == from).then_some(until),
-            });
         }
         Ok(())
     }
@@ -1006,7 +957,6 @@ impl<'s> Play<'s> {
                     tick,
                     answer,
                     place: place.clone(),
-                    planted_until: None,
                 });
                 Ok(answer.middle)
             }
@@ -1158,7 +1108,6 @@ impl<'s> Play<'s> {
             tick: at,
             answer,
             place: place.clone(),
-            planted_until: None,
         });
         Ok(answer)
     }
@@ -1309,11 +1258,12 @@ impl<'s> Play<'s> {
                             .and_modify(|step: &mut BaseStep| step.after = after)
                             .or_insert(BaseStep { before, after });
                     }
+                    let end = self.foot_end(action);
                     if matches!(action.movement, Movement::Walk { .. })
-                        && (grid.first..grid.end).contains(&action.ends)
-                        && let Some(at) = action.base(action.ends)
+                        && (grid.first..grid.end).contains(&end)
+                        && let Some(at) = action.base(end)
                     {
-                        changes.entry(action.ends).or_insert(BaseStep {
+                        changes.entry(end).or_insert(BaseStep {
                             before: at,
                             after: at,
                         });
@@ -1336,13 +1286,145 @@ impl<'s> Play<'s> {
         .with_base_steps(steps))
     }
 
-    pub(crate) fn validate(&self) -> Result<Vec<ShotGrid>, Error> {
+    pub(crate) fn foot_end(&self, action: &Action) -> Tick {
+        self.foot_ends.get(&action.act.name).copied().unwrap_or(action.ends)
+    }
+
+    fn foot_problem(
+        &self, actor: &Object, plant: &Plant, tick: Tick,
+    ) -> Result<Option<Error>, Error> {
+        let bodies = self.draft.scene().objects.iter().map(|object| {
+            let base = self.action_at(&object.name, tick).and_then(|action| action.base(tick));
+            self.draft.body_at(object, &self.strikes, tick, base)
+        }).collect::<Result<Vec<_>, _>>()?;
+        let world = self.solid.at_draft(&self.draft, &bodies)?;
+        let name_of = |id| {
+            &self.draft.scene().objects.iter().find(|object| object.id() == id)
+                .expect("rigid geometry belongs to a scene object").name
+        };
+        let still_supports = world.support_space(plant.ground).is_some_and(|space| {
+            let anchor = rendom_mesh::mesh_to_world_point(
+                plant.anchor, space.middle, space.turn, space.size, [0.0; 3], [1.0; 3],
+            );
+            space == plant.support && length(sub(anchor, plant.sole)) <= 0.0005
+        });
+        if !still_supports {
+            return Ok(Some(refused(
+                "act.moving_support",
+                format!("{} moves, turns or disappears while a foot is planted", name_of(plant.ground)),
+                "keep that support still until lift-off, or use a different landing",
+            )));
+        }
+        let [a, b, c, d, heel, ball, centre] = plant.footprint;
+        for point in [heel, ball, centre].into_iter().chain(sole_samples([a, b, c, d])) {
+            let above = world.ground_below(add(point, [0.0, 0.0, 0.30]), 0.31, actor.id())?
+                .filter(|hit| hit.place[2] > point[2] + 0.008)
+                .map(|hit| hit.thing);
+            let intruder = if above.is_some() {
+                above
+            } else {
+                // A taller object can enclose the start of the downward ray.
+                let at = add(point, [0.0, 0.0, 0.010]);
+                let probe = Capsule { radius: 0.001, height: 0.002 };
+                world.sweep_ignoring(probe, at, at, actor.id())?.map(|hit| hit.touch.thing)
+            };
+            if let Some(id) = intruder {
+                return Ok(Some(refused(
+                    "act.support_intrusion",
+                    format!("{} rises into a planted foot at {:.3} s", name_of(id), tick.seconds()),
+                    "keep that surface below the sole until lift-off, or use a different landing",
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn check_plants(&self) -> Result<BTreeMap<Name, Tick>, Error> {
+        let mut releases = BTreeMap::new();
+        for (name, actions) in &self.actions {
+            let actor = self.object(name)?;
+            if !actions.iter().any(|a| matches!(a.movement, Movement::Walk { feet: Some(_), .. })) {
+                continue;
+            }
+            // Validate after authored and scripted strikes resolve. A key after
+            // a held stance leaves it still. A newly resolved interpolation can
+            // change what was held provisionally during landing selection.
+            let mut cuts = BTreeSet::new();
+            let mut moving = Vec::new();
+            for (row, object) in self.draft.scene().objects.iter().enumerate() {
+                if object.id() == actor.id() || self.unsupported[row] {
+                    continue;
+                }
+                let keys = object.keys.iter().map(|key| {
+                    Ok((key.at.resolve(&self.strikes)?, key.ease))
+                }).collect::<Result<Vec<_>, Error>>()?;
+                cuts.extend(keys.iter().map(|&(tick, _)| tick));
+                moving.extend(keys.windows(2).filter_map(|pair| {
+                    (pair[0].1 != Ease::Hold).then_some(pair[0].0..pair[1].0)
+                }));
+                for action in self.actions.get(&object.name).into_iter().flatten() {
+                    if action.writer == Layer::Base {
+                        cuts.insert(action.starts);
+                        if matches!(action.movement, Movement::Walk { .. }) {
+                            cuts.insert(action.arrival());
+                            moving.push(action.starts..action.arrival());
+                        }
+                    }
+                }
+                if keys.is_empty() && self.resting[row].is_none() {
+                    moving.push(Tick(0)..self.end());
+                }
+            }
+            for (index, action) in actions.iter().enumerate() {
+                let Movement::Walk { feet: Some(feet), .. } = &action.movement else { continue };
+                let arrival = action.arrival();
+                let mut release = actions[index + 1..].iter().find(|next| next.writer == Layer::Base)
+                    .map_or(action.ends, |next| action.ends.min(next.starts));
+                if !cuts.is_empty() || !moving.is_empty() {
+                    for (from, lift, plant) in feet.plants(release) {
+                        let until = lift.min(release);
+                        if from >= until {
+                            continue;
+                        }
+                        let mut samples = BTreeSet::from([from]);
+                        samples.extend(cuts.range(from..until).copied());
+                        for span in &moving {
+                            let start = span.start.max(from);
+                            let end = span.end.min(until);
+                            if start < end {
+                                samples.extend((start.0..end.0).step_by(rendom_scene::ROW_STEP.0 as usize).map(Tick));
+                                samples.insert(end - Tick(1));
+                            }
+                        }
+                        for tick in samples {
+                            if let Some(fault) = self.foot_problem(actor, plant, tick)? {
+                                if tick < arrival || tick == from {
+                                    return Err(located(fault, action.place.clone()));
+                                }
+                                // The extra release is optional after the last
+                                // touchdown. Hand control back before terrain moves.
+                                release = release.min(tick);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if release != action.ends {
+                    releases.insert(action.act.name.clone(), release);
+                }
+            }
+        }
+        Ok(releases)
+    }
+
+    pub(crate) fn validate(&mut self) -> Result<Vec<ShotGrid>, Error> {
         if !self.draft.scene().scripts.is_empty() {
             Order::new(&self.draft)?.check_terminal(&self.draft, &self.strikes, false)?;
         }
         let grids = self.grids()?;
         let spans = self.writer_spans();
         self.draft.check_writers(Some(&self.strikes), &spans)?;
+        self.foot_ends = self.check_plants()?;
         let mut bytes = 0usize;
         for grid in &grids {
             let body_bytes = self

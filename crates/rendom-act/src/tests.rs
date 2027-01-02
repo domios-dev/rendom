@@ -713,7 +713,7 @@ fn traveller_walk_scene() -> (Value, std::path::PathBuf) {
 fn traveller_walk_draft(raw: &Value, folder: &Path) -> Draft {
     let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
     let time = FilmTime {
-        end: Tick::from_seconds(8.0),
+        end: Tick::from_seconds(raw["shots"].as_array().unwrap().last().unwrap()["to"].as_f64().unwrap()),
         ..draft(&authored()).time().clone()
     };
     Draft::new(SceneId::of(0, &scene, &time), scene, time, folder).unwrap()
@@ -793,15 +793,126 @@ fn a_support_cannot_disappear_from_under_a_planted_foot() {
 }
 
 #[test]
-fn a_narrow_strip_cannot_support_a_whole_sole() {
+fn a_key_at_the_walk_end_is_verified_after_its_strike_resolves() {
+    for (ease, expected) in [("hold", None), ("line", Some("act.moving_support"))] {
+        let (mut raw, folder) = traveller_walk_scene();
+        raw["objects"][1]["keys"] = json!([
+            {"at":0, "pos":[1.5,0,-0.1], "ease":ease},
+            {"at":"crosses.ends", "pos":[1.5,0,-0.5]}
+        ]);
+        let draft = traveller_walk_draft(&raw, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let result = crate::perform(draft, &solid);
+        if let Some(code) = expected {
+            assert_eq!(result.unwrap_err().code, code);
+        } else {
+            let snapshot = result.unwrap();
+            let end = snapshot.strike("crosses.ends").unwrap();
+            let film = snapshot.film();
+            let floor = film.state_at(end).unwrap();
+            assert_eq!(floor.object("floor").unwrap().space().unwrap().middle[2], -0.5);
+        }
+    }
+}
+
+#[test]
+fn a_new_tread_cannot_rise_through_feet_on_an_unchanged_floor() {
     let (mut raw, folder) = traveller_walk_scene();
-    raw["objects"][1]["at"][2] = json!(-2.0);
+    raw["shots"][0]["to"] = json!(30.0);
     raw["objects"][2]["at"] = json!([0,0,0.025]);
-    raw["objects"][2]["size"] = json!([0.025,1.2,0.05]);
+    raw["objects"][2]["keys"] = json!([
+        {"at":0, "scale":[0,0,0], "ease":"hold"},
+        {"at":0.1, "scale":[1,1,1]}
+    ]);
     let draft = traveller_walk_draft(&raw, &folder);
     let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
     let error = crate::perform(draft, &solid).unwrap_err();
+    assert_eq!(error.code, "act.support_intrusion", "{error:?}");
+    assert!(error.message.contains("tread"));
+}
+
+#[test]
+fn a_handoff_can_shorten_the_release_after_touchdown() {
+    for give_to_another_act in [false, true] {
+        let (mut raw, folder) = traveller_walk_scene();
+        let draft = traveller_walk_draft(&raw, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let baseline = crate::perform(draft, &solid).unwrap();
+        let touchdown = baseline.events("body.step").unwrap().last().unwrap().tick;
+        let handoff = touchdown + Tick::from_seconds(0.10);
+        if give_to_another_act {
+            raw["acts"].as_array_mut().unwrap().push(json!({
+                "name":"rests", "who":"body", "do":"stand", "from":handoff.seconds()
+            }));
+        } else {
+            raw["objects"][1]["keys"] = json!([
+                {"at":0, "pos":[1.5,0,-0.1], "ease":"hold"},
+                {"at":handoff.seconds(), "pos":[1.5,0,-0.5]}
+            ]);
+        }
+        let draft = traveller_walk_draft(&raw, &folder);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let snapshot = crate::perform(draft, &solid).unwrap();
+        let film = snapshot.film();
+        let actor = film.scene.object("body").unwrap();
+        let contact = film.pose_at(actor, touchdown).unwrap();
+        assert_eq!(contact.goals.len(), 2);
+        assert!(contact.goals.iter().all(|goal| goal.weight == 1.0), "{:?}", contact.goals);
+        let pose = film.pose_at(actor, handoff + rendom_scene::ROW_STEP).unwrap();
+        assert!(pose.goals.iter().all(|goal| goal.weight == 0.0), "{:?}", pose.goals);
+    }
+}
+
+#[test]
+fn a_narrow_strip_cannot_support_a_whole_sole() {
+    reject_support_without_a_legal_sole_plane([0.006, 1.2, 0.05], 0.0, 0.025);
+}
+
+#[test]
+fn a_steep_face_cannot_support_a_sole() {
+    reject_support_without_a_legal_sole_plane([0.16, 1.2, 0.008], 60.0, 0.055);
+}
+
+fn reject_support_without_a_legal_sole_plane(size: [f32; 3], roll: f32, height: f32) {
+    let (mut raw, folder) = traveller_walk_scene();
+    let obstacle = raw["objects"].as_array_mut().unwrap().pop().unwrap();
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let play = crate::Play::new(draft, &solid).unwrap();
+    let action = &play.actions[&Name::new("body").unwrap()][0];
+    let crate::play::Movement::Walk { feet: Some(feet), .. } = &action.movement else {
+        panic!("traveller must have feet");
+    };
+    let (_, _, plant) = feet.plants(action.ends).next().unwrap();
+    let [x, y, _] = plant.footprint[6];
+    raw["objects"].as_array_mut().unwrap().push(obstacle);
+    raw["objects"][2]["at"] = json!([x,y,height]);
+    raw["objects"][2]["size"] = json!(size);
+    raw["objects"][2]["roll"] = json!(roll);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let error = crate::perform(draft, &solid).err().expect("invalid tread won over the ordinary floor");
     assert_eq!(error.code, "act.no_ground");
+}
+
+#[test]
+fn a_millimetre_tail_keeps_the_arrival_and_heading() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["acts"][0]["by"] = json!([[2.4, 0, 0.9835]]);
+    raw["acts"][0]["to"][1] = json!(0.001);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let end = snapshot.strike("crosses.ends").unwrap();
+    let pose = film.pose_at(actor, end).unwrap().base.unwrap();
+    assert!((pose.place[1] - 0.001).abs() < 0.0001);
+    let before = film.pose_at(actor, end - Tick::from_seconds(0.5)).unwrap().base.unwrap();
+    assert!(rendom_core::math::dot(
+        [pose.turn[0], pose.turn[1], pose.turn[2]],
+        [before.turn[0], before.turn[1], before.turn[2]],
+    ) + pose.turn[3] * before.turn[3] > 0.999);
 }
 
 #[test]
@@ -828,6 +939,51 @@ fn a_cut_after_the_last_touchdown_can_trim_the_release() {
     let snapshot = crate::perform(source, &solid).unwrap();
     assert_eq!(snapshot.strike("crosses.ends").unwrap(), time.end);
     assert!(snapshot.events("body.step").unwrap().last().unwrap().tick < time.end);
+}
+
+#[derive(Debug, Default, Clone)]
+struct PlantDrift {
+    metres: f32,
+    measured: usize,
+    intervals: usize,
+}
+
+impl PlantDrift {
+    fn sample(&mut self, before: &[[f32; 3]], after: &[[f32; 3]], floor: impl Fn([f32; 3]) -> f32) {
+        self.intervals += 1;
+        // Use the entire legal sole-height band. Track matching material
+        // vertices so a pitched shoe can change its contact point without
+        // counting rotation about a fixed contact as translation.
+        let slide = before.iter().zip(after).filter_map(|(&a, &b)| {
+            let ground = floor(a);
+            (ground == floor(b) && (a[2] - ground).abs() <= 0.010 && (b[2] - ground).abs() <= 0.010)
+                .then(|| crate::walk::length([a[0] - b[0], a[1] - b[1], 0.0]))
+        }).min_by(f32::total_cmp);
+        if let Some(slide) = slide {
+            self.measured += 1;
+            self.metres += slide;
+        }
+    }
+
+    fn passes(&self) -> bool {
+        self.measured > 0 && self.measured == self.intervals && self.metres <= 0.005
+    }
+}
+
+#[test]
+fn slide_measurement_catches_a_sliding_sole_and_requires_coverage() {
+    let sole = [[0.0, 0.0, 0.006], [0.0, 0.08, 0.006], [0.22, 0.0, 0.006], [0.22, 0.08, 0.006]];
+    let mut slide = PlantDrift::default();
+    assert!(!slide.passes());
+    slide.sample(&sole, &sole.map(|[x, y, z]| [x + 0.02, y, z]), |_| 0.0);
+    assert_eq!(slide.measured, 1);
+    assert!((slide.metres - 0.02).abs() < 0.00001);
+    assert!(!slide.passes());
+    let mut uncovered = PlantDrift::default();
+    uncovered.sample(&[[0.0, 0.0, 0.006]], &[[0.0, 0.0, 0.006]], |_| 0.0);
+    assert!(uncovered.passes());
+    uncovered.sample(&[[0.0, 0.0, 0.020]], &[[0.0, 0.0, 0.020]], |_| 0.0);
+    assert!(!uncovered.passes());
 }
 
 #[test]
@@ -921,7 +1077,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
 
         let mut last_rotations: Vec<[f32; 4]> = Vec::new();
         let mut last_contact: [Option<(usize, Vec<[f32; 3]>)>; 2] = [None, None];
-        let mut slide = vec![0.0_f32; falls.len()];
+        let mut slide = vec![PlantDrift::default(); 2 + falls.len()];
         let mut sole_error = 0.0_f32;
         let mut sole_at = Tick(0);
         let mut toe_penetration = [0.0_f32; 2];
@@ -988,31 +1144,27 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
                         sole_error = sole.abs();
                         sole_at = tick;
                     }
-                    if let Some(index) = falls[..landed].iter().rposition(|e| e.foot == Some(foot)) {
-                        if let Some((previous, before)) = &last_contact[side]
-                            && *previous == index
-                        {
-                            let drift = before.iter().zip(&points).filter_map(|(&a, &b)| {
-                                (gap(a).abs() <= 0.004 && gap(b).abs() <= 0.004 && floor(a) == floor(b))
-                                    .then(|| length([a[0] - b[0], a[1] - b[1], 0.0]))
-                            }).min_by(f32::total_cmp);
-                            slide[index] += drift.unwrap_or(0.0);
-                        }
-                        last_contact[side] = Some((index, points));
+                    let index = falls[..landed].iter().rposition(|e| e.foot == Some(foot))
+                        .map_or(side, |step| step + 2);
+                    if let Some((previous, before)) = &last_contact[side]
+                        && *previous == index
+                    {
+                        slide[index].sample(before, &points, floor);
                     }
+                    last_contact[side] = Some((index, points));
                 }
             }
         }
-        let drift = slide.iter().copied().fold(0.0, f32::max);
+        let drift = slide.iter().map(|plant| plant.metres).fold(0.0, f32::max);
         let (steady_knee, first_knee) = if stones.is_empty() { (12.0, 20.0) } else { (28.0, 28.0) };
         eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
         eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s", sole_at.seconds(), speed_at.seconds());
-        if drift > 0.005 {
+        if slide.iter().any(|plant| !plant.passes()) {
             eprintln!("  contacts: {falls:?}");
         }
         // The floor uses the 10 mm sole budget. A raised lip has only 1 mm of
         // tolerance so sliding the toe through a stair cannot pass the test.
-        assert!(drift <= 0.005 && sole_error <= 0.010 && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001
+        assert!(slide.iter().all(PlantDrift::passes) && sole_error <= 0.010 && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001
             && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee,
             "{surface}: contact limits exceeded");
     }
@@ -1030,9 +1182,27 @@ fn solver_version_tracks_the_golden_walk_rows() {
     let digest = rendom_core::Digest::of(&serde_json::to_vec(shot.as_ref()).unwrap()).to_string();
     let expected = match crate::stored::SOLVER_VERSION {
         2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
+        3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
+}
+
+#[test]
+fn a_frozen_manifest_from_the_previous_solver_is_refused() {
+    let draft = draft(&authored());
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft.clone(), &solid).unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    crate::freeze(&snapshot, draft.time(), saved.path()).unwrap();
+    let file = saved.path().join("performance.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let previous = crate::stored::SOLVER_VERSION - 1;
+    manifest["performer"] = json!(rendom_core::Digest::of_parts([(
+        "rendom performer", previous.to_le_bytes().as_slice(),
+    )]));
+    std::fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(crate::open_frozen(draft, saved.path()).unwrap_err().code, "perform.wrong_snapshot");
 }
 
 #[test]

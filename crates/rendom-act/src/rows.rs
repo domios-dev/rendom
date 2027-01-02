@@ -132,20 +132,23 @@ pub(crate) fn body_rows(
     }
 
     let walks = base_acts.iter().filter_map(|act| match &act.movement {
-        Movement::Walk { feet: Some(feet), .. } if act.ends > grid.first && act.starts < grid.end => Some((*act, feet)),
+        Movement::Walk { feet: Some(feet), .. }
+            if play.foot_end(act) > grid.first && act.starts < grid.end =>
+            Some((*act, feet, play.foot_end(act))),
         _ => None,
     });
     let mut walking: BTreeMap<Name, Vec<_>> = BTreeMap::new();
-    for (act, feet) in walks {
+    for (act, feet, end) in walks {
+        let release_seconds = crate::feet::RELEASE_SECONDS.min((end - act.arrival()).seconds());
+        let fade_seconds = (release_seconds - ROW_STEP.seconds()).max(ROW_STEP.seconds());
         for (row, tick) in grid.ticks().enumerate() {
-            if tick < act.starts || tick > act.ends {
+            if tick < act.starts || tick > end {
                 continue;
             }
             for mut goal in feet.goals(tick) {
                 let rise = ((tick - act.starts - ROW_STEP).0 as f32 / ROW_STEP.0 as f32)
                     .clamp(0.0, 1.0);
-                let decay = ((act.ends - tick - ROW_STEP).seconds()
-                    / (crate::feet::RELEASE_SECONDS - ROW_STEP.seconds())).clamp(0.0, 1.0) as f32;
+                let decay = ((end - tick - ROW_STEP).seconds() / fade_seconds).clamp(0.0, 1.0) as f32;
                 goal.weight *= rise * decay * decay * (3.0 - 2.0 * decay);
                 let goals = walking.entry(goal.limb.clone()).or_insert_with(|| vec![None; count]);
                 goals[row] = Some(goal);
