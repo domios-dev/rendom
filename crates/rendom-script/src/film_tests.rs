@@ -101,8 +101,15 @@ fn film_look_at_writes_the_same_gaze_rows_as_an_authored_act() {
     let (a, b) = (scripted.film(), authored.film());
     assert_eq!(a.time.strikes, b.time.strikes);
     assert_eq!(a.rows.unwrap().shots, b.rows.unwrap().shots);
-    let state = a.state_at(Tick::from_seconds(0.75)).unwrap();
-    assert_eq!(state.object("box").unwrap().pose.goals[0].weight, 0.7);
+    let weight = |seconds| {
+        let state = a.state_at(Tick::from_seconds(seconds)).unwrap();
+        state.object("box").unwrap().pose.goals[0].weight
+    };
+    assert_eq!(weight(0.25), 0.0);
+    assert!((0.2..0.4).contains(&weight(0.35)));
+    assert_eq!(weight(0.75), 0.7);
+    assert!((0.2..0.4).contains(&weight(1.15)));
+    assert_eq!(weight(1.25), 0.0);
 }
 
 #[test]

@@ -131,12 +131,17 @@ pub(crate) fn body_rows(
             let Movement::Gaze { target, share } = &current.movement else {
                 unreachable!()
             };
-            let fade = |ticks: Tick| (ticks.0 as f32 / ROW_STEP.0 as f32).clamp(0.0, 1.0);
+            let fade_length = Tick((current.ends - current.starts).0 / 2)
+                .min(Tick::from_seconds(0.2))
+                .max(ROW_STEP);
+            let fade = |ticks: Tick| {
+                let elapsed = (ticks - ROW_STEP).0 as f32 / fade_length.0 as f32;
+                let u = elapsed.clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            };
             let weight = share * fade(tick - current.starts) * fade(current.ends - tick);
-            let birth = tick >= current.starts && tick < current.starts + ROW_STEP;
-            let death = tick >= current.ends - ROW_STEP && tick < current.ends;
             targets.push(play.gaze_target(target, tick)?);
-            weights.push(if birth || death { 0.0 } else { weight });
+            weights.push(weight);
             present.push(u32::from(tick >= current.starts));
         }
         if count == 1 {

@@ -441,7 +441,8 @@ impl<'s> Play<'s> {
             }
             Deed::LookAt { at, lasts, share } => {
                 let limb = Name::new("gaze").unwrap();
-                if !matches!(&subject.build, Build::Mesh { ik, .. } if ik.iter().any(|goal| goal.name == limb))
+                if !matches!(&subject.build, Build::Mesh { ik, .. }
+                    if ik.iter().any(|goal| goal.name == limb && goal.kind == rendom_scene::IkKind::LookAt))
                 {
                     return Err(not_yet("look_at on a thing without a gaze limb"));
                 }

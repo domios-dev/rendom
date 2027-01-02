@@ -139,14 +139,21 @@ impl GaitRig {
             }
 
             let band = (0.1 * (high - low)).clamp(0.012, 0.035);
-            let low_sample = |i: usize| points[i % count][2] <= low + band;
+            let supporting = |i: usize| {
+                let p = points[i % count];
+                let next = points[(i + 1) % count];
+                // At heel strike the ankle can already be low while the foot is still
+                // reaching forward. An in-place stance starts when that reach reverses.
+                p[2] <= low + band
+                    && (translating || dot(sub(next, p), self.forward) < -0.005 * dt)
+            };
             let mut contacts = Vec::new();
             for i in 0..count {
-                if !low_sample(i) || low_sample(i + count - 1) {
+                if !supporting(i) || supporting(i + count - 1) {
                     continue;
                 }
                 let mut end = i + 1;
-                while low_sample(end) {
+                while supporting(end) {
                     end += 1;
                 }
                 if end - i < (0.06 / dt).ceil() as usize {

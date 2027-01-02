@@ -1630,7 +1630,47 @@ pub fn solve_two_rig_hand_link_locals(
         }
     }
 
+    let [target_a_w, target_b_w] = reach_link_hands(
+        skel_a, locals_a, worlds_a, xf_a, chain_a,
+        skel_b, locals_b, worlds_b, xf_b, chain_b,
+        meet, len_a, len_b, up_a, up_b, dir_ab,
+    );
+    align_link_wrists(
+        skel_a, locals_a, worlds_a, xf_a, chain_a,
+        skel_b, locals_b, worlds_b, xf_b, chain_b,
+        target_a_w, target_b_w,
+    );
+
+    if !fk_a.is_empty() {
+        blend_chain_locals(&skel_a.nodes, &fk_a, locals_a, worlds_a, weight);
+    }
+    if !fk_b.is_empty() {
+        blend_chain_locals(&skel_b.nodes, &fk_b, locals_b, worlds_b, weight);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reach_link_hands(
+    skel_a: &Skeleton,
+    locals_a: &mut [Mat4d],
+    worlds_a: &mut [Mat4d],
+    xf_a: &RigTransform,
+    chain_a: HandLinkChain,
+    skel_b: &Skeleton,
+    locals_b: &mut [Mat4d],
+    worlds_b: &mut [Mat4d],
+    xf_b: &RigTransform,
+    chain_b: HandLinkChain,
+    meet: V3,
+    len_a: f64,
+    len_b: f64,
+    up_a: V3,
+    up_b: V3,
+    dir_ab: V3,
+) -> [V3; 2] {
     // Recompute shoulders after pull and clamp meeting point strictly inside both updated reach spheres.
+    let [ua_a, fa_a, _] = chain_a.arm.map(|i| i as usize);
+    let [ua_b, fa_b, _] = chain_b.arm.map(|i| i as usize);
     let sh_a2 = xf_a.to_world(pos_of(&worlds_a[ua_a]));
     let el_a2 = xf_a.to_world(pos_of(&worlds_a[fa_a]));
     let ch_a2 = chain_a
@@ -1642,7 +1682,7 @@ pub fn solve_two_rig_hand_link_locals(
         .chest
         .map_or(sh_b2, |c| xf_b.to_world(pos_of(&worlds_b[c as usize])));
 
-    meet = clamp_point_to_two_balls(meet, sh_a2, 0.965 * len_a, sh_b2, 0.965 * len_b);
+    let meet = clamp_point_to_two_balls(meet, sh_a2, 0.965 * len_a, sh_b2, 0.965 * len_b);
     let grip_axis = v_norm(v_sub(sh_b2, sh_a2)).unwrap_or(dir_ab);
     // Offset by half-palm thickness (1 cm) so palms press cleanly together instead of wrists overlapping.
     let palm_half = v_scale(grip_axis, 0.010);
@@ -1673,7 +1713,27 @@ pub fn solve_two_rig_hand_link_locals(
         0.995,
     );
 
+    [target_a_w, target_b_w]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_link_wrists(
+    skel_a: &Skeleton,
+    locals_a: &mut [Mat4d],
+    worlds_a: &mut [Mat4d],
+    xf_a: &RigTransform,
+    chain_a: HandLinkChain,
+    skel_b: &Skeleton,
+    locals_b: &mut [Mat4d],
+    worlds_b: &mut [Mat4d],
+    xf_b: &RigTransform,
+    chain_b: HandLinkChain,
+    target_a_w: V3,
+    target_b_w: V3,
+) {
     // Align each hand along its forearm-to-grip axis so palms meet naturally without wrist overlap.
+    let [_, fa_a, ha_a] = chain_a.arm.map(|i| i as usize);
+    let [_, fa_b, ha_b] = chain_b.arm.map(|i| i as usize);
     for (nodes, locals, worlds, xf, fa, ha, toward_w) in [
         (&skel_a.nodes, &mut *locals_a, &mut *worlds_a, xf_a, fa_a, ha_a, target_b_w),
         (&skel_b.nodes, &mut *locals_b, &mut *worlds_b, xf_b, fa_b, ha_b, target_a_w),
@@ -1694,12 +1754,5 @@ pub fn solve_two_rig_hand_link_locals(
             let dq = q_from_two_vecs(cur_h, des, None);
             apply_world_rotation(nodes, locals, worlds, ha, q_slerp(Q_ID, dq, 0.85));
         }
-    }
-
-    if !fk_a.is_empty() {
-        blend_chain_locals(&skel_a.nodes, &fk_a, locals_a, worlds_a, weight);
-    }
-    if !fk_b.is_empty() {
-        blend_chain_locals(&skel_b.nodes, &fk_b, locals_b, worlds_b, weight);
     }
 }
