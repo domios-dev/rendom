@@ -18,7 +18,7 @@ rendom model check stool.glb --size 1024
 ## Five values
 
 - `model make` / `model part add`: build bevelled star-free parts (`board`, `post`, `turned`, `swept`, `ball`, `fluted_shaft`, `leaf`, `volute`, `relief`, `mesh`).
-- Hard shapes in JSON: `ball` (panelled football), `fluted_shaft` (entasis + flutes), `leaf` and `volute` (with `repeat: ring`), `mesh` (imported GLB).
+- A bevelled board in JSON: `{"name":"b","primitive":{"kind":"board","size_m":[0.5,0.4,0.08]},"at_m":[0,0,0],"bevel_mm":14,"bevel_segments":2}`. Hard shapes: `ball` (panelled football), `fluted_shaft` (entasis + flutes), `leaf` and `volute` (with `repeat: ring`), `mesh` (imported GLB).
 - `model relief`: turn `--models`, 16-bit `--height`, or `--from-normal` into a silhouette-aligned bas-relief on a `plate`, `cylinder`, or `mesh`.
 - Bevels and wear: round every hard edge (`--bevel 3-6mm` wood, `8-20mm` stone, `1-3` segments) and add seeded `--wear` chips.
 - `model check`: reports triangles, per-part closedness, stars, razor edges, coplanar face fights, UV overlap and texel density.

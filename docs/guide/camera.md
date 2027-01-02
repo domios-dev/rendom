@@ -24,7 +24,7 @@ rendom frame --scene scene.json --at 0f
 - `s1.camera.vfov`: vertical lens angle in degrees (required on wish cameras; `24` telephoto, `34` natural, `55` wide).
 - `s1.shutter` (default `0`): motion-blur share per frame (`0` sharp freeze, `0.5` filmic blur).
 
-For keyframe cameras, put `set s1.camera [{"at":0,"pos":[0,-12,4],"target":[0,0,2],"vfov":34}]` in a file and run `rendom scene apply cam.txt --by anna` instead of quoting JSON inline. Keep camera `pos` above terrain height so the lens clears sculpted land (`rendom probe` checks obstructions). Check where wishes land: `rendom camera solve s1`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
+For keyframe cameras, put `set s1.camera [{"at":0,"pos":[0,-12,4],"target":[0,0,2],"vfov":34}]` in a file and run `rendom scene apply cam.txt --by anna` instead of quoting JSON inline. Keep camera `pos` above terrain height so the lens clears sculpted land (`rendom probe` checks obstructions). Check where wishes land: `rendom camera solve s1`. `ease` shapes the stretch after its key: to stand and then move, repeat the first key where the move begins and give it `"ease":"smooth"`. Keyframes (`pos`, `target`, `ease`, `focus`, `aperture`, `shift`, `from`, `to`): `rendom help camera solve`.
 
 ## Picture
 
