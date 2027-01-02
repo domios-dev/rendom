@@ -456,6 +456,94 @@ struct Named {
     mesh: u32,
 }
 
+type NamedRow<'a> = (Named, &'a Name);
+
+struct PreparedNamed {
+    rows: Vec<Named>,
+    changing: Vec<(usize, Name)>,
+    buffer: Option<Buffer>,
+    submitted: bool,
+}
+
+impl PreparedNamed {
+    fn new(
+        gpu: &rendom_gpu::Device,
+        label: &str,
+        entries: Vec<NamedRow<'_>>,
+        is_changing: impl Fn(&Name) -> bool,
+    ) -> Result<Self, Error> {
+        let changing: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, look))| is_changing(look))
+            .map(|(index, (_, look))| (index, (*look).clone()))
+            .collect();
+        let rows: Vec<_> = entries.into_iter().map(|(row, _)| row).collect();
+        let buffer = if changing.is_empty() {
+            let bytes = (rows.len().max(1) * size_of::<Named>()) as u64;
+            Some(gpu.buffer(label, bytes, rendom_gpu::Memory::Device).map_err(|error| {
+                Error::new(Failure::Engine, error.code, error.message, error.next_step)
+            })?)
+        } else {
+            None
+        };
+        Ok(Self { rows, changing, buffer, submitted: false })
+    }
+
+    fn record(&self, g: &mut Graph, name: &str, snow: &BTreeMap<&Name, f32>) -> BufferId {
+        if let Some(buffer) = &self.buffer {
+            let id = g.buffer(buffer);
+            if !self.submitted {
+                if self.rows.is_empty() {
+                    g.upload(id, &[Named::zeroed()]);
+                } else {
+                    g.upload(id, &self.rows);
+                }
+            }
+            return id;
+        }
+        let mut rows = self.rows.clone();
+        for (index, look) in &self.changing {
+            rows[*index].snow = snow.get(look).copied().unwrap_or(0.0);
+        }
+        list(g, name, &rows)
+    }
+
+    fn submitted(&mut self) {
+        self.submitted = self.buffer.as_ref().is_some_and(Buffer::is_filled);
+    }
+}
+
+struct PreparedMaterials<'a> {
+    blocks: BTreeMap<&'a Name, Block>,
+    named: PreparedNamed,
+    parts: PreparedNamed,
+}
+
+fn material_slot(kind: &str) -> Option<usize> {
+    Some(match kind {
+        "material.plain" => 0,
+        "material.slate" | "material.honey" | "material.rock" => 1,
+        "material.water" => 2,
+        "material.pane" => 3,
+        "material.metal" => 4,
+        rendom_scene::OWN_COLOURS => 5,
+        _ => return None,
+    })
+}
+
+fn material_snow(kind: &str, own: &Own) -> f32 {
+    match kind {
+        "material.slate" => own.slate.snow,
+        "material.honey" => own.honey.snow,
+        "material.rock" => own.rock.snow,
+        "material.metal" => own.metal.snow,
+        "material.plain" => own.plain.snow,
+        rendom_scene::OWN_COLOURS => own.mesh.snow,
+        _ => 0.0,
+    }
+}
+
 /// The colours of the files of triangles, as `mesh_skin.slang` reads them.
 #[derive(Clone, Default)]
 pub struct MeshSkins {
@@ -957,6 +1045,7 @@ pub struct Look<'a> {
     fog_wind: Option<(FogAir, Kernel, GroundCarrier<'a>)>,
     copies: Option<Buffer>,
     meshes: MeshSkins,
+    prepared_materials: Option<PreparedMaterials<'a>>,
 }
 
 pub(crate) fn is_fog(kind: &str) -> bool {
@@ -1445,6 +1534,7 @@ impl<'a> Look<'a> {
             fog_wind,
             copies: None,
             meshes: MeshSkins::default(),
+            prepared_materials: None,
         })
     }
 
@@ -1564,13 +1654,125 @@ impl<'a> Look<'a> {
     /// What the files of its meshes say of their colours, for a film that [`asks_for_skins`].
     pub fn with_meshes(mut self, meshes: MeshSkins) -> Self {
         self.meshes = meshes;
+        self.prepared_materials = None;
         self
     }
 
-    fn blocks(&self, state: &FrameState) -> Result<BTreeMap<&'a Name, Block>, Error> {
+    /// Prepares the material rows of the resolved Fast film after applying the mesh skin metadata.
+    pub fn with_prepared_materials(mut self, gpu: &rendom_gpu::Device) -> Result<Self, Error> {
+        let Some(film) = self.film.resolved else { return Ok(self) };
+        let scene = self.film.scene;
+        let mut slots = BTreeMap::new();
+        let mut next_slot = [0; 6];
+        let mut blocks = BTreeMap::new();
+        let mut snow = BTreeMap::new();
+        let carried: std::collections::BTreeSet<_> = scene.objects.iter().chain(scene.model_objects())
+            .filter_map(|object| match &object.build {
+                rendom_scene::Build::Mesh { hang: Some(hang), .. } => hang.light.as_ref().map(|light| &light.look),
+                _ => None,
+            })
+            .collect();
+        let no_tracks = BTreeMap::new();
+
+        for (name, look) in &scene.looks {
+            let kind = look.kind.as_str();
+            let Some(group) = material_slot(kind) else { continue };
+            slots.insert(name, next_slot[group]);
+            next_slot[group] += 1;
+            let prefix = format!("{name}.");
+            if look.surface.is_none() && look.lights.is_none() && look.behind.is_none()
+                && !carried.contains(name)
+                && !film.has_track_matching(|track| track.as_str().starts_with(&prefix))
+            {
+                let block = kinds::block(name, look, &no_tracks)?;
+                snow.insert(name, material_snow(kind, &block.own));
+                blocks.insert(name, block);
+            }
+        }
+        let (named, parts) = self.named_rows(&slots, &snow);
+        let is_changing = |name: &Name| !blocks.contains_key(name)
+            && scene.looks.get(name).is_some_and(|look| {
+                matches!(look.kind.as_str(),
+                    "material.slate" | "material.honey" | "material.rock" |
+                    "material.metal" | "material.plain" | rendom_scene::OWN_COLOURS)
+            });
+        let named = PreparedNamed::new(gpu, "named", named, is_changing)?;
+        let parts = PreparedNamed::new(gpu, "named parts", parts, is_changing)?;
+        self.prepared_materials = Some(PreparedMaterials { blocks, named, parts });
+        Ok(self)
+    }
+
+    /// The graph that initializes the immutable material buffers has been submitted.
+    pub fn material_rows_submitted(&mut self) {
+        if let Some(prepared) = &mut self.prepared_materials {
+            prepared.named.submitted();
+            prepared.parts.submitted();
+        }
+    }
+
+    fn named_rows(
+        &self,
+        slots: &BTreeMap<&Name, u32>,
+        snow: &BTreeMap<&Name, f32>,
+    ) -> (Vec<NamedRow<'_>>, Vec<NamedRow<'_>>) {
+        let scene = self.film.scene;
+        // a body in a copy that light does not notice runs with the time like any such thing
+        let small = |o: &Object| !o.casts && matches!(o.build, rendom_scene::Build::Copies { .. });
+        let unlit_copies = scene.objects.iter().any(small);
+        let mut part_named: Vec<NamedRow<'_>> = Vec::new();
+        let mut parts: BTreeMap<&Name, u32> = BTreeMap::new();
+        for object in scene.objects.iter().chain(scene.model_objects()) {
+            let Some(own) = self.meshes.parts.get(&object.name) else {
+                continue;
+            };
+            parts.insert(&object.name, part_named.len() as u32 + 1);
+            for part in own {
+                let look = part.as_ref().unwrap_or(&object.look);
+                part_named.push((Named {
+                    object: object.id().0,
+                    family: self.families.get(look).map_or(NONE, |family| family.number()),
+                    slot: slots.get(look).copied().unwrap_or(0),
+                    snow: snow.get(look).copied().unwrap_or(0.0),
+                    unlit: u32::from(!object.casts || unlit_copies),
+                    parts: 0,
+                    mesh: 1,
+                }, look));
+            }
+        }
+        let mut named: Vec<NamedRow<'_>> = scene
+            .objects
+            .iter()
+            .map(|o| (o, !o.casts && o.pieces().is_some()))
+            .chain(scene.model_objects().map(|o| (o, unlit_copies)))
+            .filter_map(|(o, unlit)| {
+                Some((Named {
+                    object: o.id().0,
+                    family: self.families.get(&o.look)?.number(),
+                    // each thing has a screen of its own size, so they are counted by things
+                    slot: match self.screens.iter().position(|s| s.object == o.name) {
+                        Some(screen) => screen as u32,
+                        None => slots.get(&o.look).copied().unwrap_or(0),
+                    },
+                    snow: snow.get(&o.look).copied().unwrap_or(0.0),
+                    unlit: u32::from(unlit),
+                    parts: parts.get(&o.name).copied().unwrap_or(0),
+                    mesh: u32::from(matches!(&o.build, rendom_scene::Build::Mesh { .. })),
+                }, &o.look))
+            })
+            .collect();
+        named.sort_by_key(|(row, _)| row.object);
+        (named, part_named)
+    }
+
+    fn blocks(
+        &self,
+        state: &FrameState,
+        prepared: Option<&BTreeMap<&Name, Block>>,
+    ) -> Result<BTreeMap<&'a Name, Block>, Error> {
         let aimed = crate::aim::aimed(self.film.scene, state)?;
         let looks = self.film.scene.looks.iter();
         looks
+            .filter(|(name, _)| !prepared.is_some_and(|blocks| blocks.contains_key(name)))
             .map(|(name, look)| {
                 let mut block = kinds::block(name, look, &state.values)?;
                 if let Some(aimed) = aimed.get(name) {
@@ -1585,7 +1787,7 @@ impl<'a> Look<'a> {
     /// shutter samples and the grain lighting can reuse the resulting image.
     pub fn fog_grid(&self, g: &mut Graph, state: &FrameState, tick: Tick) -> Result<Option<FogGrid>, Error> {
         let Some((air, kernel, carrier)) = &self.fog_wind else { return Ok(None) };
-        let blocks = self.blocks(state)?;
+        let blocks = self.blocks(state, None)?;
         let fog = blocks
             .iter()
             .rev()
@@ -1596,7 +1798,11 @@ impl<'a> Look<'a> {
     }
 
     fn values(&self, g: &mut Graph, m: &Moment, fog_wind: Option<FogGrid>) -> Result<Buffers, Error> {
-        let blocks = self.blocks(m.state)?;
+        let prepared = self.prepared_materials.as_ref().map(|prepared| &prepared.blocks);
+        let dynamic = self.blocks(m.state, prepared)?;
+        let block_at = |name: &Name| {
+            prepared.and_then(|blocks| blocks.get(name)).unwrap_or_else(|| &dynamic[name])
+        };
         let scene = self.film.scene;
         let mut set = LookStage {
             sampling: self.finish_values(m.state)?.1,
@@ -1611,25 +1817,22 @@ impl<'a> Look<'a> {
         let mut places = Vec::new();
         let mut lamp_looks: Vec<Name> = Vec::new();
         let mut lights = 2;
-        for (name, block) in &blocks {
+        for (name, look) in &scene.looks {
+            let kind = look.kind.as_str();
+            let block = block_at(name);
             let (own, shading) = (&block.own, &block.shading);
             macro_rules! slot {
                 ($list:ident, $value:expr) => {{
-                    slots.insert(*name, $list.len() as u32);
+                    if prepared.is_none() || kind == "material.pane" {
+                        slots.insert(name, $list.len() as u32);
+                    }
                     $list.push($value);
                 }};
             }
-            let own_snow = match scene.looks[*name].kind.as_str() {
-                "material.slate" => own.slate.snow,
-                "material.honey" => own.honey.snow,
-                "material.rock" => own.rock.snow,
-                "material.metal" => own.metal.snow,
-                "material.plain" => own.plain.snow,
-                rendom_scene::OWN_COLOURS => own.mesh.snow,
-                _ => 0.0,
-            };
-            snow.insert(*name, own_snow);
-            match scene.looks[*name].kind.as_str() {
+            if !prepared.is_some_and(|blocks| blocks.contains_key(name)) {
+                snow.insert(name, material_snow(kind, own));
+            }
+            match kind {
                 "material.slate" => slot!(stones, shading.slate),
                 "material.honey" => slot!(stones, shading.honey),
                 "material.rock" => slot!(stones, shading.rock),
@@ -1653,15 +1856,15 @@ impl<'a> Look<'a> {
                 _ => {}
             }
         }
-        for (name, block) in &blocks {
-            if scene.looks[*name].kind.as_str() == "light.small" {
-                let s = block.own.small;
-                let carried = m.hanging_lights.and_then(|lights| lights.get(*name)).copied();
+        for (name, look) in &scene.looks {
+            if look.kind.as_str() == "light.small" {
+                let s = block_at(name).own.small;
+                let carried = m.hanging_lights.and_then(|lights| lights.get(name)).copied();
                 let carrier = carried
                     .and_then(|_| {
                         scene.objects.iter().find(|object| {
                             matches!(&object.build, rendom_scene::Build::Mesh { hang: Some(hang), .. }
-                                if hang.light.as_ref().is_some_and(|light| &light.look == *name))
+                                if hang.light.as_ref().is_some_and(|light| &light.look == name))
                         })
                     })
                     .map_or(0, |object| object.id().0);
@@ -1678,12 +1881,12 @@ impl<'a> Look<'a> {
                     soft_radius: carried.map_or(0.0, |_| s.size),
                     carrier,
                 });
-                lamp_looks.push((*name).clone());
+                lamp_looks.push(name.clone());
                 lights += 1;
             }
         }
         for panes in &self.panes {
-            let block = &blocks[&panes.look];
+            let block = block_at(&panes.look);
             let cast = block.own.pane.cast;
             if cast <= 0.0 || block.shading.pane.glow <= 0.0 {
                 continue;
@@ -1723,7 +1926,7 @@ impl<'a> Look<'a> {
             lights += panes.rest.len() as u32;
         }
         for (number, screen) in self.screens.iter().enumerate() {
-            let block = &blocks[&screen.look];
+            let block = block_at(&screen.look);
             let own = &block.own.screen;
             let dark = !m.pictures.shown.iter().any(|(look, _)| *look == screen.look);
             if dark || own.cast <= 0.0 || own.bright <= 0.0 || screen.cells.is_empty() {
@@ -1790,54 +1993,21 @@ impl<'a> Look<'a> {
             let pictures = m.pictures.shown.iter();
             let picture = pictures.clone().find(|(look, _)| *look == screen.look);
             let lead = crate::screen::Lead::from_state(scene, m.state, &screen.object);
-            screen.at(&blocks[&screen.look].own.screen, &post, picture.map(|(_, at)| *at), lead)
+            screen.at(&block_at(&screen.look).own.screen, &post, picture.map(|(_, at)| *at), lead)
         });
         let shown: Vec<_> = shown.collect();
-        // a body in a copy that light does not notice runs with the time like any such thing
-        let small = |o: &Object| !o.casts && matches!(o.build, rendom_scene::Build::Copies { .. });
-        let unlit_copies = scene.objects.iter().any(small);
-        let mut part_named: Vec<Named> = Vec::new();
-        let mut parts: BTreeMap<&Name, u32> = BTreeMap::new();
-        for object in scene.objects.iter().chain(scene.model_objects()) {
-            let Some(own) = self.meshes.parts.get(&object.name) else {
-                continue;
-            };
-            parts.insert(&object.name, part_named.len() as u32 + 1);
-            for part in own {
-                let look = part.as_ref().unwrap_or(&object.look);
-                part_named.push(Named {
-                    object: object.id().0,
-                    family: self.families.get(look).map_or(NONE, |family| family.number()),
-                    slot: slots.get(look).copied().unwrap_or(0),
-                    snow: snow.get(look).copied().unwrap_or(0.0),
-                    unlit: u32::from(!object.casts || unlit_copies),
-                    parts: 0,
-                    mesh: 1,
-                });
-            }
-        }
-        let mut named: Vec<Named> = scene
-            .objects
-            .iter()
-            .map(|o| (o, !o.casts && o.pieces().is_some()))
-            .chain(scene.model_objects().map(|o| (o, unlit_copies)))
-            .filter_map(|(o, unlit)| {
-                Some(Named {
-                    object: o.id().0,
-                    family: self.families.get(&o.look)?.number(),
-                    // each thing has a screen of its own size, so they are counted by things
-                    slot: match self.screens.iter().position(|s| s.object == o.name) {
-                        Some(screen) => screen as u32,
-                        None => slots.get(&o.look).copied().unwrap_or(0),
-                    },
-                    snow: snow.get(&o.look).copied().unwrap_or(0.0),
-                    unlit: u32::from(unlit),
-                    parts: parts.get(&o.name).copied().unwrap_or(0),
-                    mesh: u32::from(matches!(&o.build, rendom_scene::Build::Mesh { .. })),
-                })
-            })
-            .collect();
-        named.sort_by_key(|n| n.object);
+        let (objects, named, part_named) = if let Some(prepared) = &self.prepared_materials {
+            (
+                prepared.named.rows.len() as u32,
+                prepared.named.record(g, "named", &snow),
+                prepared.parts.record(g, "named parts", &snow),
+            )
+        } else {
+            let (named, parts) = self.named_rows(&slots, &snow);
+            let named: Vec<_> = named.into_iter().map(|(row, _)| row).collect();
+            let parts: Vec<_> = parts.into_iter().map(|(row, _)| row).collect();
+            (named.len() as u32, list(g, "named", &named), list(g, "named parts", &parts))
+        };
         let film_looks = self.film_looks.iter().map(|name| &scene.looks[name]);
         // each shader has its own places; a look that nothing is made of has no shader
         let film: BTreeMap<u32, BufferId> = (0..)
@@ -1855,9 +2025,9 @@ impl<'a> Look<'a> {
         Ok(Buffers {
             fog_wind,
             stage: list(g, "stage", &[set]),
-            objects: named.len() as u32,
-            named: list(g, "named", &named),
-            part_named: list(g, "named parts", &part_named),
+            objects,
+            named,
+            part_named,
             mesh_looks: list(g, "looks of meshes", &mesh_looks),
             slots: BTreeMap::from([
                 (0, list(g, "plains", &plains)),

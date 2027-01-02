@@ -1276,6 +1276,64 @@ fn prepared_copy_rows_reload_replaced_table() {
     assert!(reloaded == gather_pixels(&mut fresh, 12));
 }
 
+#[test]
+fn prepared_material_rows_follow_a_performed_snow_channel() {
+    use rendom_core::{Name, Table, Tick};
+    use rendom_scene::{Channel, Performance, Performed, SceneId};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let text = json!({
+        "schema": "rendom.scene/1", "name": "performed_snow", "frame": [160, 90], "seed": 1,
+        "objects": [
+            {"name": "slab", "class": "free", "at": [0, 0, -0.5], "size": [6, 6, 1], "look": "soil"},
+            {"name": "marker", "class": "free", "at": [-1, 0, 0.4], "size": [0.4, 0.4, 0.8], "look": "paint"}
+        ],
+        "looks": {
+            "soil": {"kind": "material.plain", "values": {"colour": [0.1, 0.07, 0.04]}},
+            "paint": {"kind": "material.plain", "values": {"colour": [0.7, 0.2, 0.1]}},
+            "key": {"kind": "light.key", "values": {"direction": [-0.5, -0.5, 0.7], "strength": 2}},
+            "finish": {"kind": "picture.finish", "values": {"grain": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0, -5, 4], "target": [0, 0, 0], "vfov": 34}
+        ]}]
+    })
+    .to_string();
+    let scene = Scene::read("scene.json", &text).unwrap();
+    let time = gather_birth_time();
+    let folder = tempfile::tempdir().unwrap();
+    let quality = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
+    let snow = Channel {
+        values: (0..121).map(|row| if row < 60 { 0.0 } else { 1.0 }).collect(),
+        steps: true,
+    };
+    let shot = Performed::new(
+        Tick(0),
+        Tick(47_999),
+        Some(Tick(48_000)),
+        BTreeMap::new(),
+        BTreeMap::from([(Name::new("soil.snow").unwrap(), snow)]),
+        Table::default(),
+        Tick(0),
+    );
+    let rows = Performance {
+        of: SceneId { rev: 1, digest: Digest::of(text.as_bytes()) },
+        shots: BTreeMap::from([(Name::new("main").unwrap(), Arc::new(shot))]),
+    };
+    let mut still = Renderer::new(&GPU, film, &quality).unwrap();
+    let performed = Film { rows: Some(&rows), ..film };
+    let mut used = Renderer::new(&GPU, performed, &quality).unwrap();
+    let bare = gather_pixels(&mut used, 0);
+    assert!(bare == gather_pixels(&mut still, 0));
+    let snow = gather_pixels(&mut used, 12);
+    assert!(snow != gather_pixels(&mut still, 12));
+    assert!(bare == gather_pixels(&mut used, 0));
+    let mut fresh = Renderer::new(&GPU, performed, &quality).unwrap();
+    assert!(snow == gather_pixels(&mut fresh, 12));
+    GPU.check().unwrap();
+}
+
 /// Hardware-instanced `Build::Copies` of a multi-part `.glb` mesh (with rotation, scale, and lean)
 /// must render the actual mesh outline and per-part materials in `Way::Fast` — never bounding boxes —
 /// and match `Way::Full` (`final`) in silhouette and colour.
