@@ -29,6 +29,8 @@ The graphics card may be busy; a cold first render takes about 15 s (printing `c
 
 Fast runs `film.picture` looks (including `gouache`) and volumetric air. Under `"film": {"rules": 2}`, its mirrors can see geometry beyond the camera and objects marked to appear only in reflections. New scenes started with `scene new --name` use rules 2. A scene without `film.rules` uses the original Fast shading. Use `final` for surface depth of field, multiple light bounces, and full distance-field rendering.
 
+For interiors lit by their own lamps, add a `light_zones` entry for the room and run `rendom bake light`. The zone gives directly seen and reflected surfaces the same baked room light and reduces mottling from live diffuse bounce.
+
 ## Picture
 
 Run `rendom guide rendering --picture` to write `rendering.png` from the example above (the first draft frame rendered by `rendom render draft`).
