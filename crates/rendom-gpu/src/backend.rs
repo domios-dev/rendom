@@ -87,6 +87,8 @@ pub trait Backend: Send + Sync {
 
 /// Allocation and timing operations used by the pass scheduler.
 pub trait GraphBackend: Backend<Raw: Clone> + Clone {
+    type AllocationLife;
+
     fn speed(&self) -> Speed;
     fn has_validation(&self) -> bool;
     fn check(&self) -> Result<()>;
@@ -101,6 +103,9 @@ pub trait GraphBackend: Backend<Raw: Clone> + Clone {
     fn reuse_buffer(&self, resource: &Self::Raw, request: BufferRequest) -> bool;
     /// An allocation identity. It may be reused after its last handle is dropped.
     fn identity(resource: &Self::Raw) -> usize;
+    /// A token that checks allocation lifetime without retaining the resource.
+    fn allocation_life(&self, resource: &Self::Raw) -> Self::AllocationLife;
+    fn allocation_alive(&self, life: &Self::AllocationLife) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

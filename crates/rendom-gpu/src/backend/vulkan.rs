@@ -12,7 +12,7 @@ use ash::vk;
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Layout, ParamKind, Target};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// An opaque resource held by the commands that use it until their ticket completes.
@@ -64,6 +64,22 @@ enum Resource {
 }
 
 impl Raw {
+    /// Resources read by a build in addition to its explicit instance input.
+    pub fn build_inputs(&self) -> impl Iterator<Item = Raw> + '_ {
+        let (mesh, shapes) = match &self.0 {
+            Resource::Accel(accel) => match &accel.0.kind {
+                Kind::Mesh(mesh) | Kind::DynamicMesh(mesh) | Kind::Packing(mesh) =>
+                    (Some(mesh), &[][..]),
+                Kind::Instances { shapes, .. } => (None, shapes.as_slice()),
+                Kind::Packed => (None, &[][..]),
+            },
+            _ => (None, &[][..]),
+        };
+        mesh.into_iter()
+            .flat_map(|mesh| [Raw::from(&mesh.corners), Raw::from(&mesh.indices)])
+            .chain(shapes.iter().map(Raw::from))
+    }
+
     /// Resolve a named input while building a pass declaration.
     pub fn slot(&self, name: &str) -> Result<Slot> {
         let (program, layout) = match &self.0 {
@@ -527,18 +543,7 @@ impl Backend for Device {
                 }
                 let (src_stage, src_access) = from.vk();
                 let (dst_stage, dst_access) = to.vk();
-                let barriers = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(src_stage)
-                    .src_access_mask(src_access)
-                    .dst_stage_mask(dst_stage)
-                    .dst_access_mask(dst_access)];
-                encoder.flush();
-                unsafe {
-                    encoder.core.dev.cmd_pipeline_barrier2(
-                        encoder.cb,
-                        &vk::DependencyInfo::default().memory_barriers(&barriers),
-                    );
-                }
+                encoder.add_wait((src_stage, src_access, dst_stage, dst_access));
                 Ok(())
             }
             Command::Stamp => encoder.encode_stamp().map(|_| ()),
@@ -570,7 +575,18 @@ impl Backend for Device {
     }
 }
 
+pub struct AllocationLife(Life);
+
+enum Life {
+    Buffer(Weak<crate::memory::BufferInner>),
+    Image(Weak<crate::memory::ImageInner>),
+    Acceleration(Weak<crate::accel::AccelInner>),
+    Other,
+}
+
 impl GraphBackend for Device {
+    type AllocationLife = AllocationLife;
+
     fn speed(&self) -> Speed { Device::speed(self) }
 
     fn has_validation(&self) -> bool { Device::has_validation(self) }
@@ -640,6 +656,25 @@ impl GraphBackend for Device {
             Resource::Accel(a) => Arc::as_ptr(&a.0) as usize,
             Resource::Kernel(k) => Arc::as_ptr(&k.0) as usize,
             Resource::Pipeline(p) => Arc::as_ptr(&p.0) as usize,
+        }
+    }
+
+    fn allocation_life(&self, resource: &Raw) -> AllocationLife {
+        AllocationLife(match &resource.0 {
+            Resource::Buffer(b) | Resource::Instances(b, _) => Life::Buffer(Arc::downgrade(&b.0)),
+            Resource::ShapeTable(table) => Life::Buffer(Arc::downgrade(&table.buffer().0)),
+            Resource::Image(i) => Life::Image(Arc::downgrade(&i.0)),
+            Resource::Accel(a) => Life::Acceleration(Arc::downgrade(&a.0)),
+            _ => Life::Other,
+        })
+    }
+
+    fn allocation_alive(&self, life: &AllocationLife) -> bool {
+        match &life.0 {
+            Life::Buffer(b) => b.strong_count() != 0,
+            Life::Image(i) => i.strong_count() != 0,
+            Life::Acceleration(a) => a.strong_count() != 0,
+            Life::Other => false,
         }
     }
 }

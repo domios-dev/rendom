@@ -2,7 +2,7 @@ use rendom_gpu::{
     Accel, Buffer, ClearColor, Device, DrawGeometry, Error, Filter, GraphicsPipeline, Image, ImageDesc, Kernel,
     Result,
 };
-use rendom_gpu::backend::{Backend, GraphBackend, Slot};
+use rendom_gpu::backend::{Backend, GraphBackend, Slot, Use as GpuUse};
 use rendom_shader::ParamKind;
 use std::panic::Location;
 use std::sync::Arc;
@@ -89,6 +89,8 @@ pub(crate) enum Use {
     Update,
 }
 
+pub(crate) type Access = (Id, Use, GpuUse);
+
 pub(crate) enum Input {
     Resource(Id),
     Constants(Arc<[u8]>),
@@ -168,7 +170,7 @@ pub(crate) enum Work<R> {
 pub(crate) struct Pass<R> {
     pub name: String,
     pub work: Work<R>,
-    pub uses: Vec<(Id, Use)>,
+    pub uses: Vec<Access>,
     pub place: &'static Location<'static>,
 }
 
@@ -194,7 +196,7 @@ pub struct PassBuilder<'g> {
     name: String,
     kernel: Kernel,
     inputs: Vec<(String, Input)>,
-    uses: Vec<(Id, Use)>,
+    uses: Vec<Access>,
     whole: bool,
     place: &'static Location<'static>,
 }
@@ -209,7 +211,7 @@ pub struct RenderPassBuilder<'g> {
     colors: Vec<RenderColor>,
     depth: Option<RenderDepth>,
     draws: Vec<RenderDraw<NativeResource>>,
-    uses: Vec<(Id, Use)>,
+    uses: Vec<Access>,
     place: &'static Location<'static>,
 }
 
@@ -252,13 +254,13 @@ impl DrawBuilder {
 }
 
 impl<'g> RenderPassBuilder<'g> {
-    fn add_use(&mut self, id: Id, u: Use) {
-        if let Some(existing) = self.uses.iter_mut().find(|(o, _)| *o == id) {
+    fn add_use(&mut self, id: Id, u: Use, stage: GpuUse) {
+        if let Some(existing) = self.uses.iter_mut().find(|(o, _, access)| *o == id && *access == stage) {
             if u != Use::Read {
                 existing.1 = u;
             }
         } else {
-            self.uses.push((id, u));
+            self.uses.push((id, u, stage));
         }
     }
 
@@ -268,7 +270,7 @@ impl<'g> RenderPassBuilder<'g> {
             clear: Some(clear),
             store: true,
         });
-        self.add_use(image.0, Use::Write);
+        self.add_use(image.0, Use::Write, GpuUse::Color);
         self
     }
 
@@ -278,7 +280,7 @@ impl<'g> RenderPassBuilder<'g> {
             clear: None,
             store: true,
         });
-        self.add_use(image.0, Use::Update);
+        self.add_use(image.0, Use::Update, GpuUse::Color);
         self
     }
 
@@ -288,7 +290,7 @@ impl<'g> RenderPassBuilder<'g> {
             clear: Some(clear),
             store: true,
         });
-        self.add_use(image.0, Use::Write);
+        self.add_use(image.0, Use::Write, GpuUse::Depth);
         self
     }
 
@@ -300,7 +302,7 @@ impl<'g> RenderPassBuilder<'g> {
             clear: Some(clear),
             store: false,
         });
-        self.add_use(image.0, Use::Write);
+        self.add_use(image.0, Use::Write, GpuUse::Depth);
         self
     }
 
@@ -316,9 +318,9 @@ impl<'g> RenderPassBuilder<'g> {
         first_instance: u32,
     ) -> Self {
         for id in draw.reads {
-            self.add_use(id, Use::Read);
+            self.add_use(id, Use::Read, GpuUse::ShaderRead);
         }
-        self.add_use(index_buffer.0, Use::Read);
+        self.add_use(index_buffer.0, Use::Read, GpuUse::Index);
         let pipeline = NativeResource::from(&draw.pipeline);
         let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
@@ -346,10 +348,10 @@ impl<'g> RenderPassBuilder<'g> {
         stride: u32,
     ) -> Self {
         for id in draw.reads {
-            self.add_use(id, Use::Read);
+            self.add_use(id, Use::Read, GpuUse::ShaderRead);
         }
-        self.add_use(index_buffer.0, Use::Read);
-        self.add_use(indirect_buffer.0, Use::Read);
+        self.add_use(index_buffer.0, Use::Read, GpuUse::Index);
+        self.add_use(indirect_buffer.0, Use::Read, GpuUse::Indirect);
         let pipeline = NativeResource::from(&draw.pipeline);
         let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
@@ -375,9 +377,9 @@ impl<'g> RenderPassBuilder<'g> {
         stride: u32,
     ) -> Self {
         for id in draw.reads {
-            self.add_use(id, Use::Read);
+            self.add_use(id, Use::Read, GpuUse::ShaderRead);
         }
-        self.add_use(indirect_buffer.0, Use::Read);
+        self.add_use(indirect_buffer.0, Use::Read, GpuUse::Indirect);
         let pipeline = NativeResource::from(&draw.pipeline);
         let inputs = resolve_inputs(&pipeline, draw.inputs);
         self.draws.push(RenderDraw {
@@ -402,7 +404,7 @@ impl<'g> RenderPassBuilder<'g> {
         first_instance: u32,
     ) -> Self {
         for id in draw.reads {
-            self.add_use(id, Use::Read);
+            self.add_use(id, Use::Read, GpuUse::ShaderRead);
         }
         let pipeline = NativeResource::from(&draw.pipeline);
         let inputs = resolve_inputs(&pipeline, draw.inputs);
@@ -557,39 +559,59 @@ impl Graph {
     /// Builds the scene structure from `count` target instance records in a buffer.
     #[track_caller]
     pub fn build_scene(&mut self, name: &str, accel: AccelId, instances: BufferId, count: u32) {
+        let mut uses = self.build_uses(accel, Use::Write);
+        uses.push((instances.0, Use::Read, GpuUse::BuildInput));
         self.push(
             name,
             Work::Build {
                 accel: accel.0,
                 instances: Some((instances.0, count)),
             },
-            vec![(instances.0, Use::Read), (accel.0, Use::Write)],
+            uses,
             Location::caller(),
         );
     }
     /// Builds a mesh structure again, after its corners have changed.
     #[track_caller]
     pub fn build_mesh(&mut self, name: &str, accel: AccelId) {
+        let uses = self.build_uses(accel, Use::Write);
         self.push(
             name,
             Work::Build {
                 accel: accel.0,
                 instances: None,
             },
-            vec![(accel.0, Use::Write)],
+            uses,
             Location::caller(),
         );
     }
     /// Refits a dynamic mesh structure in-place after its corners moved with unchanged topology.
     #[track_caller]
     pub fn refit_mesh(&mut self, name: &str, accel: AccelId) {
+        let uses = self.build_uses(accel, Use::Update);
         self.push(
             name,
             Work::Refit { accel: accel.0 },
-            vec![(accel.0, Use::Update)],
+            uses,
             Location::caller(),
         );
     }
+    fn build_uses(&mut self, accel: AccelId, access: Use) -> Vec<Access> {
+        let mut uses = vec![(accel.0, access, GpuUse::BuildOutput)];
+        if accel.0.graph == self.id {
+            if let Resource::Imported(handle) = &self.resources[accel.0.index as usize] {
+                let handle = handle.clone();
+                for input in handle.build_inputs() {
+                    let id = self.import(input);
+                    if !uses.iter().any(|(existing, _, _)| *existing == id) {
+                        uses.push((id, Use::Read, GpuUse::BuildInput));
+                    }
+                }
+            }
+        }
+        uses
+    }
+
     /// Fills a buffer with one 32 bit pattern.
     #[track_caller]
     pub fn fill(&mut self, buffer: BufferId, value: u32) {
@@ -599,7 +621,7 @@ impl Graph {
                 buffer: buffer.0,
                 value,
             },
-            vec![(buffer.0, Use::Write)],
+            vec![(buffer.0, Use::Write, GpuUse::CopyTo)],
             Location::caller(),
         );
     }
@@ -612,7 +634,7 @@ impl Graph {
                 image: image.0,
                 colour,
             },
-            vec![(image.0, Use::Write)],
+            vec![(image.0, Use::Write, GpuUse::CopyTo)],
             Location::caller(),
         );
     }
@@ -627,7 +649,7 @@ impl Graph {
                 buffer: buffer.0,
                 bytes,
             },
-            vec![(buffer.0, Use::Write)],
+            vec![(buffer.0, Use::Write, GpuUse::Upload)],
             Location::caller(),
         );
     }
@@ -638,7 +660,7 @@ impl Graph {
         self.push(
             "copy",
             Work::Copy { from, to },
-            vec![(from, Use::Read), (to, Use::Write)],
+            vec![(from, Use::Read, GpuUse::CopyFrom), (to, Use::Write, GpuUse::CopyTo)],
             Location::caller(),
         );
     }
@@ -650,7 +672,7 @@ impl Graph {
         self.push(
             "read back",
             Work::ReadBack { from, index },
-            vec![(from, Use::Read)],
+            vec![(from, Use::Read, GpuUse::CopyFrom)],
             Location::caller(),
         );
         Readback {
@@ -663,7 +685,7 @@ impl Graph {
         &mut self,
         name: &str,
         work: Work<NativeResource>,
-        uses: Vec<(Id, Use)>,
+        uses: Vec<Access>,
         place: &'static Location<'static>,
     ) {
         self.passes.push(Pass {
@@ -687,14 +709,14 @@ impl<R: Clone> GraphData<R> {
             return Err(e);
         }
         for p in &self.passes {
-            for (i, (id, u)) in p.uses.iter().enumerate() {
+            for (i, (id, u, _)) in p.uses.iter().enumerate() {
                 if id.graph != self.id {
                     return Err(Error::new("graph.foreign_id", format!("Pass '{}' uses something that belongs to another graph", p.name), "Temporary things live in one graph. Declare it again, or make a lasting buffer or image with the device.").at(p.place));
                 }
                 let r = &self.resources[id.index as usize];
                 if p.uses[..i]
                     .iter()
-                    .any(|(o, w)| o == id && (*w != Use::Read || *u != Use::Read))
+                    .any(|(o, w, _)| o == id && (*w != Use::Read || *u != Use::Read))
                 {
                     return Err(Error::new("graph.alias", format!("Pass '{}' uses '{}' under two names and writes it", p.name, r.name(gpu)), "Bind it once with .update(...), or write into another image and swap them.").at(p.place));
                 }
@@ -708,9 +730,9 @@ impl<R: Clone> GraphData<R> {
                 needed[id.index as usize] || !self.resources[id.index as usize].is_temporary()
             };
             live[i] = matches!(p.work, Work::ReadBack { .. })
-                || p.uses.iter().any(|(id, u)| *u != Use::Read && writes(id));
+                || p.uses.iter().any(|(id, u, _)| *u != Use::Read && writes(id));
             if live[i] {
-                for (id, u) in &p.uses {
+                for (id, u, _) in &p.uses {
                     needed[id.index as usize] = *u != Use::Write;
                 }
             }
@@ -718,7 +740,7 @@ impl<R: Clone> GraphData<R> {
         // from the start: nobody reads what was never written
         let mut filled: Vec<bool> = self.resources.iter().map(|r| r.is_filled(gpu)).collect();
         for (p, _) in self.passes.iter().zip(&live).filter(|(_, l)| **l) {
-            for (id, u) in &p.uses {
+            for (id, u, _) in &p.uses {
                 let i = id.index as usize;
                 if *u != Use::Write && !filled[i] {
                     let r = &self.resources[i];
@@ -741,7 +763,8 @@ impl<R: Clone> GraphData<R> {
 impl<'g> PassBuilder<'g> {
     fn bind(mut self, param: &str, id: Id, u: Use) -> Self {
         self.inputs.push((param.into(), Input::Resource(id)));
-        self.uses.push((id, u));
+        let stage = if u == Use::Read { GpuUse::ShaderRead } else { GpuUse::ShaderWrite };
+        self.uses.push((id, u, stage));
         self
     }
 
@@ -910,7 +933,7 @@ impl<'g> PassBuilder<'g> {
     /// Dispatches the compute kernel using `[x, y, z]` group counts stored in `indirect_buffer` at byte `offset`.
     pub fn dispatch_indirect(mut self, indirect_buffer: BufferId, offset: u64) {
         self.validate_bindings();
-        self.uses.push((indirect_buffer.0, Use::Read));
+        self.uses.push((indirect_buffer.0, Use::Read, GpuUse::Indirect));
         let PassBuilder {
             graph,
             name,

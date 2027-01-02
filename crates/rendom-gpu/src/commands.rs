@@ -469,6 +469,10 @@ impl Commands {
         self.keep.push(Held::Accel(a.0.clone()));
     }
 
+    pub(crate) fn add_wait(&mut self, dependency: crate::memory::Barrier) {
+        self.waits.push(dependency);
+    }
+
     pub(crate) fn flush(&mut self) {
         if self.waits.is_empty() && self.images.is_empty() {
             return;
@@ -495,6 +499,7 @@ impl Commands {
     /// Before the end of a list: what was copied or written by a shader to main memory becomes visible there. Waiting
     /// for the semaphore alone does not promise that.
     fn touch_host(&mut self) {
+        self.flush();
         let m = [host_barrier()];
         unsafe {
             self.core
@@ -572,6 +577,7 @@ impl Commands {
                 "Split the work into several submissions.",
             ));
         }
+        self.flush();
         unsafe {
             self.core
                 .dev

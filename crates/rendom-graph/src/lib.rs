@@ -27,6 +27,7 @@
 //!   card has signed with the number of the frame after copying them.
 //! - **Reload.** [`Kernels`] keeps the last good version of every shader and follows the files.
 mod costs;
+mod dependencies;
 mod graph;
 mod kernels;
 mod runner;

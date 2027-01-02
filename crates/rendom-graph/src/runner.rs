@@ -1,8 +1,9 @@
 use crate::costs::{Costs, Size, plan};
-use crate::graph::{BufferSize, GraphData, Id, Input, NativeResource, Readback, Resource, Work};
+use crate::dependencies::History;
+use crate::graph::{BufferSize, GraphData, Id, Input, NativeResource, Readback, Resource, Use, Work};
 use rendom_gpu::backend::{
     Allocation, Backend, Command, ConstantBytes, CopyRegion, Draw, GraphBackend,
-    Input as BackendInput, Slot, Thing,
+    Input as BackendInput, Slot, Thing, Use as GpuUse,
 };
 use rendom_gpu::{
     BufferRequest, ColorAttachment, DepthAttachment, Device, Error, Memory, Result, Speed,
@@ -139,6 +140,7 @@ pub struct BackendRunner<B: GraphBackend> {
     gpu: B,
     pace: Pace,
     costs: Costs,
+    history: History<B>,
     flying: VecDeque<Flight<B>>,
     buffers: Vec<(B::Raw, u64)>,
     images: Vec<(B::Raw, u64)>,
@@ -158,6 +160,7 @@ impl<B: GraphBackend> BackendRunner<B> {
             gpu: gpu.clone(),
             pace: gpu.speed().into(),
             costs: Costs::default(),
+            history: History::new(),
             flying: VecDeque::new(),
             buffers: vec![],
             images: vec![],
@@ -239,6 +242,7 @@ impl<B: GraphBackend> BackendRunner<B> {
         self.images.retain(|(_, used)| self.serial - used < FORGET);
         self.readbacks
             .retain(|(b, used)| self.gpu.is_shared(b) || self.serial - used < FORGET);
+        self.history.collect(&self.gpu);
 
         let mut report = Report {
             frame: g.name.clone(),
@@ -416,6 +420,17 @@ impl<B: GraphBackend> BackendRunner<B> {
         let Some(c) = list.commands.take() else {
             return Ok(());
         };
+        let submitted = self.send_list(c, list, record);
+        self.history.submitted(submitted.is_ok());
+        submitted
+    }
+
+    fn send_list(
+        &mut self,
+        c: B::Encoder,
+        list: &mut List<B::Encoder>,
+        record: &Arc<Mutex<Record<B::Raw>>>,
+    ) -> Result<()> {
         while self.flying.len() >= self.pace.depth.max(1) {
             self.settle()?;
         }
@@ -467,7 +482,7 @@ impl<B: GraphBackend> BackendRunner<B> {
         // which pass touches a temporary thing first and last
         let mut span: Vec<Option<(usize, usize)>> = vec![None; g.resources.len()];
         for (i, p) in g.passes.iter().enumerate().filter(|(i, _)| live[*i]) {
-            for (id, _) in &p.uses {
+            for (id, _, _) in &p.uses {
                 let s = &mut span[id.index as usize];
                 *s = Some((s.map_or(i, |s| s.0), i));
             }
@@ -475,6 +490,9 @@ impl<B: GraphBackend> BackendRunner<B> {
         let mut real: Vec<_> = g.resources.iter().map(|resource| match resource {
             Resource::Imported(handle) => Some(handle.clone()),
             _ => None,
+        }).collect();
+        let mut allocations: Vec<_> = real.iter().map(|handle| {
+            handle.as_ref().map_or(usize::MAX, |raw| self.history.locate(&self.gpu, raw))
         }).collect();
         let mut free_buffers: Vec<_> = self.buffers.iter().map(|b| b.0.clone()).collect();
         let mut free_images: Vec<_> = self.images.iter().map(|i| i.0.clone()).collect();
@@ -490,9 +508,9 @@ impl<B: GraphBackend> BackendRunner<B> {
                         e.at(p.place)
                     }
                 };
-                for (id, _) in &p.uses {
+                for (id, _, _) in &p.uses {
                     let at = id.index as usize;
-                    if span[at].is_some_and(|s| s.0 == i) {
+                    if real[at].is_none() && span[at].is_some_and(|s| s.0 == i) {
                         match &g.resources[at] {
                             Resource::TempBuffer { name, size } => {
                                 real[at] = Some(
@@ -508,16 +526,21 @@ impl<B: GraphBackend> BackendRunner<B> {
                             }
                             _ => {}
                         }
+                        if allocations[at] == usize::MAX {
+                            if let Some(raw) = &real[at] {
+                                allocations[at] = self.history.locate(&self.gpu, raw);
+                            }
+                        }
                     }
                 }
                 if self.gpu.has_validation() {
-                    self.spoil(g, i, &span, &real, list)?;
+                    self.spoil(g, i, &span, &real, &allocations, list)?;
                 }
-                self.pass(g, i, &real, record, list).map_err(here)?;
-                for (id, _) in &p.uses {
+                self.pass(g, i, &real, &allocations, record, list).map_err(here)?;
+                for (id, _, _) in &p.uses {
                     let at = id.index as usize;
                     if g.resources[at].is_temporary() && span[at].is_some_and(|s| s.1 == i) {
-                        let handle = real[at].take().expect("allocated temporary");
+                        let Some(handle) = real[at].take() else { continue };
                         match g.resources[at] {
                             Resource::TempBuffer { .. } => free_buffers.push(handle),
                             Resource::TempImage { .. } => free_images.push(handle),
@@ -607,9 +630,10 @@ impl<B: GraphBackend> BackendRunner<B> {
         pass: usize,
         span: &[Option<(usize, usize)>],
         real: &[Option<B::Raw>],
+        allocations: &[usize],
         list: &mut List<B::Encoder>,
     ) -> Result<()> {
-        for (id, _) in &g.passes[pass].uses {
+        for (id, _, _) in &g.passes[pass].uses {
             let at = id.index as usize;
             if !g.resources[at].is_temporary() || span[at].is_none_or(|s| s.0 != pass) {
                 continue;
@@ -625,7 +649,9 @@ impl<B: GraphBackend> BackendRunner<B> {
                 _ => continue,
             };
             let c = list.open(&self.gpu)?;
+            self.history.before(&self.gpu, c, allocations[at], handle, GpuUse::CopyTo, true)?;
             self.gpu.record(c, command)?;
+            self.history.after(allocations[at], GpuUse::CopyTo, true);
         }
         Ok(())
     }
@@ -636,6 +662,7 @@ impl<B: GraphBackend> BackendRunner<B> {
         g: &GraphData<B::Raw>,
         index: usize,
         real: &[Option<B::Raw>],
+        allocations: &[usize],
         record: &Arc<Mutex<Record<B::Raw>>>,
         list: &mut List<B::Encoder>,
     ) -> Result<()> {
@@ -683,6 +710,12 @@ impl<B: GraphBackend> BackendRunner<B> {
                 continue;
             }
             let c = list.open(&self.gpu)?;
+            for &(id, access, stage) in &p.uses {
+                self.history.before(
+                    &self.gpu, c, allocations[id.index as usize],
+                    raw(real, id, &self.gpu, g)?, stage, access != Use::Read,
+                )?;
+            }
             match &p.work {
                 Work::Dispatch {
                     kernel,
@@ -697,7 +730,10 @@ impl<B: GraphBackend> BackendRunner<B> {
                     }
                     self.gpu.record(c, Command::Dispatch { kernel, inputs: &inputs, from, groups: n })?;
                 }
-                work => self.simple(g, work, real, record, c)?,
+                work => self.simple(g, work, real, allocations, record, c)?,
+            }
+            for &(id, access, stage) in &p.uses {
+                self.history.after(allocations[id.index as usize], stage, access != Use::Read);
             }
             self.gpu.record(c, Command::Stamp)?;
             list.parts.push(Part {
@@ -723,6 +759,7 @@ impl<B: GraphBackend> BackendRunner<B> {
         g: &GraphData<B::Raw>,
         work: &Work<B::Raw>,
         real: &[Option<B::Raw>],
+        allocations: &[usize],
         record: &Arc<Mutex<Record<B::Raw>>>,
         c: &mut B::Encoder,
     ) -> Result<()> {
@@ -806,9 +843,14 @@ impl<B: GraphBackend> BackendRunner<B> {
                 };
                 let name = g.resources[from.index as usize].name(&self.gpu).to_owned();
                 let to = self.readback(&name, mark_at(size) + 16)?;
+                let allocation = self.history.locate(&self.gpu, &to);
+                self.history.before(&self.gpu, c, allocation, &to, GpuUse::CopyTo, true)?;
                 self.gpu.record(c, Command::Copy {
                     from: source, to: &to, region: CopyRegion::Whole,
                 })?;
+                self.history.after(allocations[from.index as usize], GpuUse::CopyFrom, false);
+                self.history.after(allocation, GpuUse::CopyTo, true);
+                self.history.before(&self.gpu, c, allocation, &to, GpuUse::CopyTo, true)?;
                 self.gpu.record(c, Command::Mark {
                     to: &to, offset: mark_at(size), value: self.serial,
                 })?;
