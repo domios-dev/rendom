@@ -218,6 +218,9 @@ fn run_rendom(args: &[&str], cwd: Option<&Path>) -> RunOut {
     };
     let mut cmd = Command::new(program);
     cmd.args(args).env("RENDOM_SOUND_NULL", "1").stdin(Stdio::null());
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        cmd.env("RAYON_NUM_THREADS", "4");
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -1860,19 +1863,35 @@ fn minimal_rigged_retarget_glb() -> Vec<u8> {
     file
 }
 
+fn is_heavy_cmd_text(text: &str) -> bool {
+    ["model ", "retarget ", "bake", "paint ", "plant", "compose ", "cloth ", "faster"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
 #[test]
 fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
     let topic_filter = env_name_filter("GUIDE_TOPICS");
     let help_filter = env_name_filter("GUIDE_HELP_COMMANDS");
 
-    // 1. Non-GPU examples from every selected docs/guide/*.md file (parallel, bounded).
-    struct ShBlockJob {
-        path: PathBuf,
-        blocks: Vec<CodeBlock>,
-        index: usize,
-        expected_code: i32,
+    // Combine guide `sh`/`sh fail=` blocks and non-GPU help commands into one bounded queue
+    // (heavy jobs first) so there is no idle barrier between the two sets.
+    enum NonGpuJob {
+        GuideBlock {
+            path: PathBuf,
+            blocks: Vec<CodeBlock>,
+            index: usize,
+            expected_code: i32,
+            heavy: bool,
+        },
+        HelpCmd {
+            name: String,
+            line: String,
+            heavy: bool,
+        },
     }
-    let mut sh_jobs = Vec::new();
+
+    let mut jobs = Vec::new();
     let mut md_paths: Vec<PathBuf> = std::fs::read_dir(guide_dir())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1897,65 +1916,18 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             } else {
                 continue;
             };
-            sh_jobs.push(ShBlockJob {
+            let heavy = is_heavy_cmd_text(&blocks[i].body);
+            jobs.push(NonGpuJob::GuideBlock {
                 path: path.clone(),
                 blocks: parse_code_blocks(&raw),
                 index: i,
                 expected_code,
+                heavy,
             });
         }
     }
 
-    let sh_failures = run_bounded(&sh_jobs, |job| {
-        let block = &job.blocks[job.index];
-        // Several lines are one after the other in one folder; the answer is that of the last.
-        let mut lines: Vec<&str> = block
-            .body
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        let cmd_line = lines.pop().ok_or_else(|| format!("{}: sh block has no command line", job.path.display()))?;
-        let args = split_cmd(cmd_line);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let temp = tempfile::tempdir().unwrap();
-        let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
-        seed_guide_block_dir(temp.path(), &job.blocks, job.index, &all_lines, false);
-        for line in lines {
-            let step = split_cmd(line);
-            let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
-            let out = run_rendom(&step_refs, Some(temp.path()));
-            if out.code != 0 {
-                return Err(format!("{}: `{line}` exited {}\n{}", job.path.display(), out.code, out.stdout));
-            }
-        }
-        let out = run_rendom(&arg_refs, Some(temp.path()));
-        if out.code != job.expected_code {
-            return Err(format!(
-                "{}: `{cmd_line}` exited {} (expected {})\nstdout: {}\nstderr: {}",
-                job.path.display(),
-                out.code,
-                job.expected_code,
-                out.stdout,
-                out.stderr
-            ));
-        }
-        if let Some(next) = job.blocks.get(job.index + 1)
-            && next.tag == "json expect"
-        {
-            let actual = parse_envelope(&out);
-            let expected: Value = serde_json::from_str(&next.body).map_err(|e| {
-                format!("{}: invalid json expect block: {e}", job.path.display())
-            })?;
-            matches_json_shape(&actual, &expected, &format!("{}:{cmd_line}", job.path.display()))?;
-        }
-        Ok(())
-    });
-    assert!(sh_failures.is_empty(), "non-GPU guide examples failed:\n{}", sh_failures.join("\n"));
-
-    // 2. Non-GPU examples from `rendom guide list commands --json` (parallel, bounded).
     let cmds_env = parse_envelope(&run_rendom(&["guide", "list", "commands", "--json"], None));
-    let mut help_jobs: Vec<(String, String)> = Vec::new();
     for cmd in cmds_env["data"]["items"].as_array().unwrap() {
         let name = cmd["name"].as_str().unwrap();
         if cmd["example"]["needs_gpu"] == Value::Bool(true)
@@ -1972,104 +1944,173 @@ fn every_non_gpu_example_in_guide_and_help_runs_and_matches_form() {
             continue;
         }
         let line = cmd["example"]["command"].as_str().unwrap().to_owned();
-        help_jobs.push((name.to_owned(), line));
+        let heavy = is_heavy_cmd_text(&line) || is_heavy_cmd_text(name);
+        jobs.push(NonGpuJob::HelpCmd {
+            name: name.to_owned(),
+            line,
+            heavy,
+        });
     }
 
-    let failed = run_bounded(&help_jobs, |(name, line)| {
-        let name = name.as_str();
-        let args = split_cmd(line);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        // A film folder, as the reader of the help stands in one.
-        let film = tempfile::tempdir().unwrap();
-        if matches!(
-            name,
-            "scene act add" | "scene act set" | "scene act rm" | "scene act list" | "act show" | "act keep"
-        ) {
-            // Build the exact scene a reader creates from `docs/guide/acts.md`.
-            let mut setup = vec![
-                "rendom scene new --name arrival --by anna",
-                "rendom scene add box class=block size=[0.6,0.6,0.6] on=ground at=[0,0] --by anna",
-                "rendom scene add lamp class=block size=[0.24,0.24,0.9] on=ground at=[2.2,0] --by anna",
-            ];
-            if name != "scene act add" {
-                setup.push("rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna");
-            }
-            for step in setup {
-                let words = split_cmd(step);
-                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-                let res = run_rendom(&refs, Some(film.path()));
-                if res.code != 0 {
-                    return Err(format!("{name} setup `{step}` failed: {}", res.stdout));
+    // Schedule heavy CPU jobs first to avoid single-thread tail stalls.
+    jobs.sort_by_key(|job| match job {
+        NonGpuJob::GuideBlock { heavy, .. } | NonGpuJob::HelpCmd { heavy, .. } => !*heavy,
+    });
+
+    let failures = run_bounded(&jobs, |job| match job {
+        NonGpuJob::GuideBlock {
+            path,
+            blocks,
+            index,
+            expected_code,
+            ..
+        } => {
+            let block = &blocks[*index];
+            // Several lines are one after the other in one folder; the answer is that of the last.
+            let mut lines: Vec<&str> = block
+                .body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            let cmd_line = lines
+                .pop()
+                .ok_or_else(|| format!("{}: sh block has no command line", path.display()))?;
+            let args = split_cmd(cmd_line);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let temp = tempfile::tempdir().unwrap();
+            let all_lines: Vec<&str> = lines.iter().copied().chain(std::iter::once(cmd_line)).collect();
+            seed_guide_block_dir(temp.path(), blocks, *index, &all_lines, false);
+            for line in lines {
+                let step = split_cmd(line);
+                let step_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+                let out = run_rendom(&step_refs, Some(temp.path()));
+                if out.code != 0 {
+                    return Err(format!("{}: `{line}` exited {}\n{}", path.display(), out.code, out.stdout));
                 }
             }
-        } else {
-            let fixture = repo_root().join("tests/fixtures/first");
-            for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
-                std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+            let out = run_rendom(&arg_refs, Some(temp.path()));
+            if out.code != *expected_code {
+                return Err(format!(
+                    "{}: `{cmd_line}` exited {} (expected {})\nstdout: {}\nstderr: {}",
+                    path.display(),
+                    out.code,
+                    expected_code,
+                    out.stdout,
+                    out.stderr
+                ));
             }
-            seed_voice_and_history(film.path(), name);
+            if let Some(next) = blocks.get(*index + 1)
+                && next.tag == "json expect"
+            {
+                let actual = parse_envelope(&out);
+                let expected: Value = serde_json::from_str(&next.body).map_err(|e| {
+                    format!("{}: invalid json expect block: {e}", path.display())
+                })?;
+                matches_json_shape(&actual, &expected, &format!("{}:{cmd_line}", path.display()))?;
+            }
+            Ok(())
         }
-        if matches!(name, "script run" | "script check") {
-            let guide = include_str!("../../../docs/guide/script.md");
-            let blocks = parse_code_blocks(guide);
-            let source = blocks.iter().find(|block| block.tag == "text lamps.luau").unwrap();
-            std::fs::write(film.path().join("lamps.luau"), &source.body).unwrap();
-        }
-        if matches!(name, "scene script add" | "scene script rm") {
-            std::fs::write(film.path().join("arrival.luau"), "-- place for directions").unwrap();
-            if name == "scene script rm" {
+        NonGpuJob::HelpCmd { name, line, .. } => {
+            let name = name.as_str();
+            let args = split_cmd(line);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            // A film folder, as the reader of the help stands in one.
+            let film = tempfile::tempdir().unwrap();
+            if matches!(
+                name,
+                "scene act add" | "scene act set" | "scene act rm" | "scene act list" | "act show" | "act keep"
+            ) {
+                // Build the exact scene a reader creates from `docs/guide/acts.md`.
+                let mut setup = vec![
+                    "rendom scene new --name arrival --by anna",
+                    "rendom scene add box class=block size=[0.6,0.6,0.6] on=ground at=[0,0] --by anna",
+                    "rendom scene add lamp class=block size=[0.24,0.24,0.9] on=ground at=[2.2,0] --by anna",
+                ];
+                if name != "scene act add" {
+                    setup.push("rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna");
+                }
+                for step in setup {
+                    let words = split_cmd(step);
+                    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let res = run_rendom(&refs, Some(film.path()));
+                    if res.code != 0 {
+                        return Err(format!("{name} setup `{step}` failed: {}", res.stdout));
+                    }
+                }
+            } else {
+                let fixture = repo_root().join("tests/fixtures/first");
+                for file in std::fs::read_dir(fixture).unwrap().map(|file| file.unwrap().path()) {
+                    std::fs::copy(&file, film.path().join(file.file_name().unwrap())).unwrap();
+                }
+                seed_voice_and_history(film.path(), name);
+            }
+            if matches!(name, "script run" | "script check") {
+                let guide = include_str!("../../../docs/guide/script.md");
+                let blocks = parse_code_blocks(guide);
+                let source = blocks.iter().find(|block| block.tag == "text lamps.luau").unwrap();
+                std::fs::write(film.path().join("lamps.luau"), &source.body).unwrap();
+            }
+            if matches!(name, "scene script add" | "scene script rm") {
+                std::fs::write(film.path().join("arrival.luau"), "-- place for directions").unwrap();
+                if name == "scene script rm" {
+                    let added = run_rendom(
+                        &["scene", "script", "add", "night", "arrival.luau", "--by", "anna"],
+                        Some(film.path()),
+                    );
+                    if added.code != 0 {
+                        return Err(format!("{name} setup failed: {}", added.stdout));
+                    }
+                }
+            }
+            if matches!(name, "scene sound set" | "scene sound rm") {
                 let added = run_rendom(
-                    &["scene", "script", "add", "night", "arrival.luau", "--by", "anna"],
+                    &["scene", "sound", "add", "theme", "theme.flac", "bus=music", "--by", "demo"],
                     Some(film.path()),
                 );
                 if added.code != 0 {
                     return Err(format!("{name} setup failed: {}", added.stdout));
                 }
             }
-        }
-        if matches!(name, "scene sound set" | "scene sound rm") {
-            let added = run_rendom(
-                &["scene", "sound", "add", "theme", "theme.flac", "bus=music", "--by", "demo"],
-                Some(film.path()),
-            );
-            if added.code != 0 {
-                return Err(format!("{name} setup failed: {}", added.stdout));
-            }
-        }
-        if name == "scene letters set" {
-            // the film of the tests has no words yet
-            let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";
-            let out = run_rendom(&words.split(' ').collect::<Vec<_>>(), Some(film.path()));
-            if out.code != 0 {
-                return Err(format!("{name} setup failed: {}", out.stdout));
-            }
-        }
-        if name == "shot paint auto" {
-            // Seed a tiny rendered look frame so the help example runs end-to-end without GPU.
-            let mut rgba = vec![0u8; 64 * 48 * 4];
-            for y in 0..48usize {
-                for x in 0..64usize {
-                    let p = (y * 64 + x) * 4;
-                    if y < 20 {
-                        rgba[p..p + 4].copy_from_slice(&[190, 210, 232, 255]);
-                    } else if x < 42 {
-                        rgba[p..p + 4].copy_from_slice(&[218, 134, 82, 255]);
-                    } else {
-                        rgba[p..p + 4].copy_from_slice(&[92, 62, 48, 255]);
-                    }
+            if name == "scene letters set" {
+                // the film of the tests has no words yet
+                let words = "scene letters add title text=AUTUMN height=0.8 at=[0,-9,20] hangs=air --by anna";
+                let out = run_rendom(&words.split(' ').collect::<Vec<_>>(), Some(film.path()));
+                if out.code != 0 {
+                    return Err(format!("{name} setup failed: {}", out.stdout));
                 }
             }
-            rendom_brush::write_rgba_png(&film.path().join("look.png"), 64, 48, &rgba).unwrap();
+            if name == "shot paint auto" {
+                // Seed a tiny rendered look frame so the help example runs end-to-end without GPU.
+                let mut rgba = vec![0u8; 64 * 48 * 4];
+                for y in 0..48usize {
+                    for x in 0..64usize {
+                        let p = (y * 64 + x) * 4;
+                        if y < 20 {
+                            rgba[p..p + 4].copy_from_slice(&[190, 210, 232, 255]);
+                        } else if x < 42 {
+                            rgba[p..p + 4].copy_from_slice(&[218, 134, 82, 255]);
+                        } else {
+                            rgba[p..p + 4].copy_from_slice(&[92, 62, 48, 255]);
+                        }
+                    }
+                }
+                rendom_brush::write_rgba_png(&film.path().join("look.png"), 64, 48, &rgba).unwrap();
+            }
+            let out = run_rendom(&arg_refs, Some(film.path()));
+            if out.code != 0 {
+                return Err(format!("`{line}`: {}", out.stdout));
+            }
+            Ok(())
         }
-        let out = run_rendom(&arg_refs, Some(film.path()));
-        if out.code != 0 {
-            return Err(format!("`{line}`: {}", out.stdout));
-        }
-        Ok(())
     });
-    assert!(failed.is_empty(), "help examples failed:\n{}", failed.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "non-GPU guide and help examples failed:\n{}",
+        failures.join("\n")
+    );
 
-    let ran_count = sh_jobs.len() + help_jobs.len();
+    let ran_count = jobs.len();
     if topic_filter.is_none() && help_filter.is_none() {
         assert!(ran_count >= 10, "expected at least 10 non-GPU examples, ran {ran_count}");
     }
@@ -3663,11 +3704,15 @@ fn run_blocks_in_powershell(blocks: &[(PathBuf, Vec<String>, i32)]) -> Result<()
     }
     script.push_str("exit 0\n");
 
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("PATH", shell_path_with_rendom())
         .env("RENDOM_SOUND_NULL", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        cmd.env("RAYON_NUM_THREADS", "4");
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("failed to launch powershell.exe: {e}"))?;
     if out.status.code() == Some(0) {
@@ -3706,11 +3751,15 @@ fn run_blocks_in_posix_sh(sh: &Path, blocks: &[(PathBuf, Vec<String>, i32)]) -> 
         }
     }
 
-    let out = Command::new(sh)
-        .args(["-c", &script])
+    let mut cmd = Command::new(sh);
+    cmd.args(["-c", &script])
         .env("PATH", shell_path_with_rendom())
         .env("RENDOM_SOUND_NULL", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        cmd.env("RAYON_NUM_THREADS", "4");
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("failed to launch sh: {e}"))?;
     if out.status.code() == Some(0) {
@@ -3733,14 +3782,21 @@ fn every_sh_example_runs_in_powershell_and_sh() {
     let sh_path = find_posix_sh().expect("POSIX sh (Git sh.exe or /bin/sh) must be available");
     let topic_filter = env_name_filter("GUIDE_TOPICS");
 
-    struct TopicShellJob {
+    #[derive(Clone, Copy)]
+    enum ShellKind {
+        PowerShell,
+        PosixSh,
+    }
+
+    struct TopicShellData {
         topic: String,
         blocks: Vec<CodeBlock>,
         /// `(block_index, lines, expected_last_exit)` for each shell block in this topic.
         runs: Vec<(usize, Vec<String>, i32)>,
+        heavy: bool,
     }
 
-    let mut jobs = Vec::new();
+    let mut topic_data = Vec::new();
     let mut checked = 0usize;
     for topic in all_topic_names() {
         if let Some(filter) = &topic_filter
@@ -3798,35 +3854,39 @@ fn every_sh_example_runs_in_powershell_and_sh() {
             runs.push((i, lines, expected_last));
         }
         if !runs.is_empty() {
-            jobs.push(TopicShellJob { topic, blocks, runs });
+            let heavy = runs
+                .iter()
+                .any(|(_, lines, _)| lines.iter().any(|l| is_heavy_cmd_text(l)));
+            topic_data.push(TopicShellData { topic, blocks, runs, heavy });
         }
     }
 
-    let failures = run_bounded(&jobs, |job| {
-        let ps_root = tempfile::tempdir().unwrap();
-        let sh_root = tempfile::tempdir().unwrap();
-        let mut ps_blocks = Vec::with_capacity(job.runs.len());
-        let mut sh_blocks = Vec::with_capacity(job.runs.len());
+    // Schedule PowerShell and POSIX sh as independent jobs (heavy topics first) so a heavy topic
+    // runs both shells concurrently instead of doubling its critical path.
+    let mut shell_jobs: Vec<(usize, ShellKind)> = Vec::with_capacity(topic_data.len() * 2);
+    for idx in 0..topic_data.len() {
+        shell_jobs.push((idx, ShellKind::PowerShell));
+        shell_jobs.push((idx, ShellKind::PosixSh));
+    }
+    shell_jobs.sort_by_key(|(idx, _)| !topic_data[*idx].heavy);
 
+    let failures = run_bounded(&shell_jobs, |(idx, kind)| {
+        let job = &topic_data[*idx];
+        let root = tempfile::tempdir().unwrap();
+        let mut prepared = Vec::with_capacity(job.runs.len());
         for (slot, (block_idx, lines, expected_last)) in job.runs.iter().enumerate() {
             let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let ps_dir = ps_root.path().join(format!("b{slot}"));
-            let sh_dir = sh_root.path().join(format!("b{slot}"));
-            std::fs::create_dir(&ps_dir).unwrap();
-            std::fs::create_dir(&sh_dir).unwrap();
-            seed_guide_block_dir(&ps_dir, &job.blocks, *block_idx, &line_refs, true);
-            seed_guide_block_dir(&sh_dir, &job.blocks, *block_idx, &line_refs, true);
-            ps_blocks.push((ps_dir, lines.clone(), *expected_last));
-            sh_blocks.push((sh_dir, lines.clone(), *expected_last));
+            let dir = root.path().join(format!("b{slot}"));
+            std::fs::create_dir(&dir).unwrap();
+            seed_guide_block_dir(&dir, &job.blocks, *block_idx, &line_refs, true);
+            prepared.push((dir, lines.clone(), *expected_last));
         }
-
-        if let Err(err) = run_blocks_in_powershell(&ps_blocks) {
-            return Err(format!("docs/guide/{}.md failed in PowerShell:\n{err}", job.topic));
+        match kind {
+            ShellKind::PowerShell => run_blocks_in_powershell(&prepared)
+                .map_err(|err| format!("docs/guide/{}.md failed in PowerShell:\n{err}", job.topic)),
+            ShellKind::PosixSh => run_blocks_in_posix_sh(&sh_path, &prepared)
+                .map_err(|err| format!("docs/guide/{}.md failed in POSIX sh:\n{err}", job.topic)),
         }
-        if let Err(err) = run_blocks_in_posix_sh(&sh_path, &sh_blocks) {
-            return Err(format!("docs/guide/{}.md failed in POSIX sh:\n{err}", job.topic));
-        }
-        Ok(())
     });
     assert!(
         failures.is_empty(),

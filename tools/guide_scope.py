@@ -51,6 +51,17 @@ FULL_TRIGGER_PREFIXES = (
 
 RENDER_QUALITIES = ("clay", "raw", "draft", "look", "final", "fast", "fast_half")
 
+# Pipeline help commands that run inside `every_gpu_example_in_guide_and_help_runs_on_card_and_matches_form`
+# even though their own `needs_gpu` flag is false.
+GPU_PIPELINE_COMMANDS = {
+    "job status",
+    "film check",
+    "export clip",
+    "shot paint look",
+    "shot paint put",
+    "compose choose",
+}
+
 
 def git_changed_files(base: str) -> list[str]:
     files: set[str] = set()
@@ -81,39 +92,52 @@ def git_changed_files(base: str) -> list[str]:
     return sorted(files)
 
 
-def parse_commands_in_file(path: pathlib.Path) -> tuple[set[str], set[str]]:
-    """Return `(command_names, topic_names)` declared in a command Rust source file."""
+def parse_commands_in_file(path: pathlib.Path) -> tuple[set[str], set[str], set[str]]:
+    """Return `(all_commands, gpu_or_pipeline_commands, topic_names)` declared in a command file."""
     if not path.is_file():
-        return set(), set()
+        return set(), set(), set()
     txt = path.read_text(encoding="utf-8", errors="ignore")
     cmds: set[str] = set()
+    gpu_cmds: set[str] = set()
     topics: set[str] = set()
 
-    for m in re.findall(r"path:\s*&\[([^\]]+)\]", txt):
-        lits = re.findall(r'"([^"]+)"', m)
-        if lits == ["render"] and "Quality::" in m:
-            for q in RENDER_QUALITIES:
-                cmds.add(f"render {q}")
+    # Scan each `path: &[...]` and check whether its owning Command block has `needs_gpu: true`.
+    matches = list(re.finditer(r"path:\s*&\[([^\]]+)\]", txt))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
+        chunk = txt[m.start():end]
+        is_gpu = re.search(r"needs_gpu:\s*true", chunk) is not None
+        lits = re.findall(r'"([^"]+)"', m.group(1))
+        names: list[str] = []
+        if lits == ["render"] and "Quality::" in m.group(1):
+            names = [f"render {q}" for q in RENDER_QUALITIES]
         elif lits:
-            cmds.add(" ".join(lits))
+            names = [" ".join(lits)]
+        for name in names:
+            cmds.add(name)
+            if is_gpu or name in GPU_PIPELINE_COMMANDS:
+                gpu_cmds.add(name)
 
     for m in re.findall(r"command!\s*\(\s*\[([^\]]+)\]", txt):
         lits = re.findall(r'"([^"]+)"', m)
         if lits:
-            cmds.add(" ".join(lits))
+            name = " ".join(lits)
+            cmds.add(name)
+            if name in GPU_PIPELINE_COMMANDS:
+                gpu_cmds.add(name)
 
     for t in re.findall(r'topic:\s*"([^"]+)"', txt):
         topics.add(t)
 
-    return cmds, topics
+    return cmds, gpu_cmds, topics
 
 
-def commands_for_source(rel: str) -> tuple[set[str], set[str], bool]:
-    """Map a changed file under `crates/rendom-cli/src/commands/` to `(cmds, topics, fallback_full)`."""
+def commands_for_source(rel: str) -> tuple[set[str], set[str], set[str], bool]:
+    """Map a changed file under `crates/rendom-cli/src/commands/` to `(cmds, gpu_cmds, topics, fallback_full)`."""
     p = ROOT / rel
-    cmds, topics = parse_commands_in_file(p)
+    cmds, gpu_cmds, topics = parse_commands_in_file(p)
     if cmds:
-        return cmds, topics, False
+        return cmds, gpu_cmds, topics, False
 
     parts = pathlib.PurePosixPath(rel).parts
     # crates / rendom-cli / src / commands / <sub...>
@@ -121,7 +145,7 @@ def commands_for_source(rel: str) -> tuple[set[str], set[str], bool]:
         sub = parts[4]
         stem = pathlib.PurePosixPath(rel).stem
         if sub == "scene":
-            scene_cmds, _ = parse_commands_in_file(COMMANDS_DIR / "scene" / "mod.rs")
+            scene_cmds, scene_gpu_cmds, _ = parse_commands_in_file(COMMANDS_DIR / "scene" / "mod.rs")
             prefix_map = {
                 "cloth": ("scene cloth",),
                 "edges": ("scene check",),
@@ -137,18 +161,19 @@ def commands_for_source(rel: str) -> tuple[set[str], set[str], bool]:
             }
             prefixes = prefix_map.get(stem, (f"scene {stem}",))
             matched = {c for c in scene_cmds if any(c == pre or c.startswith(pre + " ") for pre in prefixes)}
+            matched_gpu = matched & scene_gpu_cmds
             if matched:
-                return matched, {stem} if (GUIDE_DIR / f"{stem}.md").is_file() else set(), False
+                return matched, matched_gpu, {stem} if (GUIDE_DIR / f"{stem}.md").is_file() else set(), False
         if sub == "frame_cache":
-            p_cmds, p_topics = parse_commands_in_file(COMMANDS_DIR / "play.rs")
-            c_cmds, c_topics = parse_commands_in_file(COMMANDS_DIR / "cache.rs")
-            return p_cmds | c_cmds, p_topics | c_topics, False
+            p_cmds, p_gpu, p_topics = parse_commands_in_file(COMMANDS_DIR / "play.rs")
+            c_cmds, c_gpu, c_topics = parse_commands_in_file(COMMANDS_DIR / "cache.rs")
+            return p_cmds | c_cmds, p_gpu | c_gpu, p_topics | c_topics, False
         for parent in (COMMANDS_DIR / f"{sub}.rs", COMMANDS_DIR / sub / "mod.rs"):
-            p_cmds, p_topics = parse_commands_in_file(parent)
+            p_cmds, p_gpu, p_topics = parse_commands_in_file(parent)
             if p_cmds:
-                return p_cmds, p_topics, False
+                return p_cmds, p_gpu, p_topics, False
 
-    return set(), set(), True
+    return set(), set(), set(), True
 
 
 def guide_gpu_topics() -> dict[str, str]:
@@ -229,9 +254,10 @@ def main() -> int:
     # Command files and/or guide UI files changed: run all pages without the card, and run
     # GPU examples only for pages/help that name the changed commands (plus any changed pages).
     all_cmds: set[str] = set()
+    all_gpu_cmds: set[str] = set()
     all_topics: set[str] = set(changed_pages)
     for f in changed_cmd_files:
-        cmds, topics, fallback = commands_for_source(f)
+        cmds, gpu_cmds, topics, fallback = commands_for_source(f)
         if fallback:
             print("MODE=full")
             print("CPU_TOPICS=all")
@@ -241,6 +267,7 @@ def main() -> int:
             print(f"MATCHED={' '.join(matched_files[:5])}")
             return 0
         all_cmds |= cmds
+        all_gpu_cmds |= gpu_cmds
         all_topics |= topics
 
     matched_gpu_topics: set[str] = {t for t in all_topics if t in gpu_pages}
@@ -249,7 +276,7 @@ def main() -> int:
             matched_gpu_topics.add(topic)
 
     gpu_topics_csv = ",".join(sorted(matched_gpu_topics)) or "none"
-    gpu_help_csv = ",".join(sorted(all_cmds)) or "none"
+    gpu_help_csv = ",".join(sorted(all_gpu_cmds)) or "none"
 
     print("MODE=commands")
     print("CPU_TOPICS=all")
