@@ -145,11 +145,14 @@ mod tests {
                     _ => unreachable!("only fills and readbacks"),
                 },
                 uses: pass.uses,
+                scene_reads: pass.scene_reads,
                 place: Location::caller(),
             }).collect(),
             readbacks: graph.readbacks,
             checkpoints: Vec::new(),
             error: None,
+            imports: Default::default(),
+            scene_dependencies: Default::default(),
         };
         let mut runner = BackendRunner::new(&fake);
         let frame = runner.start_graph(graph)?;
@@ -769,7 +772,7 @@ impl<B: GraphBackend> BackendRunner<B> {
                 continue;
             }
             let c = list.open(&self.gpu)?;
-            for &(id, access, stage) in &p.uses {
+            for &(id, access, stage) in p.accesses() {
                 self.history.before(
                     &self.gpu, c, allocations[id.index as usize],
                     raw(real, id, &self.gpu, g)?, stage, access != Use::Read,
@@ -791,7 +794,7 @@ impl<B: GraphBackend> BackendRunner<B> {
                 }
                 work => self.simple(g, work, real, allocations, record, c)?,
             }
-            for &(id, access, stage) in &p.uses {
+            for &(id, access, stage) in p.accesses() {
                 self.history.after(allocations[id.index as usize], stage, access != Use::Read);
             }
             self.gpu.record(c, Command::Stamp)?;
