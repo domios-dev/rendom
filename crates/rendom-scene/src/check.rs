@@ -282,13 +282,22 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
-    for (used, word) in [
-        (!scene.sounds.is_empty(), "sounds"),
-        (!scene.buses.is_empty(), "buses"),
-        (!scene.rooms.is_empty(), "rooms"),
-    ] {
-        if used {
-            errors.push(locate(not_yet(word), &format!("/{word}"), ""));
+    if !scene.rooms.is_empty() {
+        errors.push(locate(not_yet("rooms"), "/rooms", ""));
+    }
+    for (index, cue) in scene.sounds.iter().enumerate() {
+        let path = format!("/sounds/{index}");
+        if cue.at.is_some() || cue.world.is_some() || cue.near.is_some() || cue.far.is_some() {
+            errors.push(locate(not_yet("sound from a place"), &path, "/sounds"));
+        }
+        for file in &cue.files {
+            if let Some(fault) = path_fault(file) {
+                errors.push(locate(refused(
+                    "scene.path",
+                    format!("sound path {file:?} {fault}"),
+                    "write a WAV or FLAC path relative to the scene folder",
+                ), &path, "/sounds"));
+            }
         }
     }
     if let Some(rules) = scene.film.rules
