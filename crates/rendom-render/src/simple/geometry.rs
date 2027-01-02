@@ -1661,7 +1661,7 @@ impl Geometry {
                 continue;
             };
             let track = |knob: &Knob| format!("{}.{}", object.name, knob.name);
-            let known = |name: String| scene.tracks.keys().any(|track| track.as_str() == name);
+            let known = |name: String| state.values.keys().any(|track| track.as_str() == name);
             moved |= shape.values.iter().map(track).any(known);
             all.extend(now);
         }

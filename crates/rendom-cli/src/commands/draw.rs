@@ -92,11 +92,19 @@ pub fn render_frames(
     quality: &Quality,
     frames: &[u32],
 ) -> Result<Vec<Frame>, Error> {
-    if let Some(err) = Error::all(scene.check_time(time)) {
-        return Err(err);
-    }
     let snapshot = crate::load::snapshot(scene, time, folder, None)?;
-    let film = snapshot.film();
+    render_ready_frames(gpu, snapshot.film(), scene_path, quality, frames)
+}
+
+/// Draws a set of frames from the snapshot that resolved their moments.
+pub fn render_ready_frames(
+    gpu: &Device,
+    film: rendom_scene::Film<'_>,
+    scene_path: &Path,
+    quality: &Quality,
+    frames: &[u32],
+) -> Result<Vec<Frame>, Error> {
+    let (scene, time, folder) = (film.scene, film.time, film.folder);
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;
     for note in renderer.notes() {

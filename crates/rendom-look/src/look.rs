@@ -56,6 +56,17 @@ pub struct Film<'a> {
     pub resolved: Option<rendom_scene::Film<'a>>,
 }
 
+pub(crate) fn has_track(scene: &Scene, film: Option<rendom_scene::Film<'_>>, name: &str) -> bool {
+    let matches = |key: &Name| key.as_str() == name;
+    film.map_or_else(|| scene.tracks.keys().any(matches), |film| film.has_track_matching(matches))
+}
+
+impl Film<'_> {
+    fn has_track(&self, name: &str) -> bool {
+        has_track(self.scene, self.resolved, name)
+    }
+}
+
 /// Who answers rays. The buffers hold the records of `rendom-core`.
 pub trait Rays {
     /// One `Hit` for each `Ray` of a picture, row by row. `mirror`: the rays come from a mirror,
@@ -962,7 +973,7 @@ pub fn uses_fog_grid(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> boo
 /// True when the scene opts into the unified volumetric froxel / cloud pipeline.
 /// Existing scenes without `Build::Volume` objects or `fog.froxel > 0` return `false`
 /// and stay bit-for-bit identical on the legacy path.
-pub fn uses_volumetric_air(scene: &Scene) -> bool {
+pub fn uses_volumetric_air(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> bool {
     if scene.objects.iter().any(|o| !o.hidden && o.is_volume()) {
         return true;
     }
@@ -972,7 +983,7 @@ pub fn uses_volumetric_air(scene: &Scene) -> bool {
                 .values
                 .iter()
                 .any(|(k, v)| k.as_str() == "froxel" && v.iter().any(|x| *x > 0.5))
-                || scene.tracks.keys().any(|t| t.as_str() == format!("{name}.froxel")))
+                || has_track(scene, film, &format!("{name}.froxel")))
     })
 }
 
@@ -987,13 +998,13 @@ fn uses_cold_fog(scene: &Scene) -> bool {
 
 /// May things throw shafts through the fog in this film? The scene says so, not the moment, so that all samples of a
 /// frame agree.
-pub fn has_shafts(scene: &Scene) -> bool {
+pub fn has_shafts(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> bool {
     let fog = scene.looks.iter().find(|l| is_fog(l.1.kind.as_str()));
     fog.is_some_and(|(name, look)| {
         let value = look.values.iter().find(|v| v.0.as_str() == "shafts");
         let track = format!("{name}.shafts");
         value.is_some_and(|v| v.1.iter().any(|v| *v > 0.0))
-            || scene.tracks.keys().any(|t| t.as_str() == track)
+            || has_track(scene, film, &track)
     })
 }
 
@@ -1256,7 +1267,7 @@ impl<'a> Look<'a> {
         let faces = crate::shapes::faces(film.scene)?;
         let shapes = u32::from(!faces.all.is_empty());
         let skins = asks_for_skins(film.scene);
-        let screens = screens(film.scene, film.strikes)?;
+        let screens = screens(film.scene, film.strikes, film.resolved)?;
         let shines = u32::from(screens.iter().any(|screen| !screen.cells.is_empty()));
         let films = &film.scene.film;
 
@@ -1341,12 +1352,12 @@ impl<'a> Look<'a> {
             };
             let (air, air_numbers) = with("air", "film_air.slang", "FILM_AIR", &films.air)?;
             let air = air
-                .define("SHAFTS", u32::from(has_shafts(film.scene)))
+                .define("SHAFTS", u32::from(has_shafts(film.scene, film.resolved)))
                 .define("SCREENS", shines);
             let (light, light_numbers) = with("light", "film_light.slang", "FILM_LIGHT", &films.light)?;
             let light = light
                 .define("SHAPES", shapes)
-                .define("SHAFTS", u32::from(has_shafts(film.scene)));
+                .define("SHAFTS", u32::from(has_shafts(film.scene, film.resolved)));
             // First the list, so that they are compiled beside each other; then map each index to its compiled kernel.
             let our_indices = OurKernels::list(
                 &source,
@@ -1508,7 +1519,10 @@ impl<'a> Look<'a> {
                 && (look.values.iter().any(|(key, value)| {
                     key.as_str() == "screen_width" && value.first().is_some_and(|&width| width > 0.0)
                 }) || Name::new(&format!("{name}.screen_width")).ok().is_some_and(|key| {
-                    scene.tracks.get(&key).is_some_and(|track| track.keys.iter().any(|key| key.value > 0.0))
+                    self.film.resolved.map_or_else(
+                        || scene.tracks.get(&key).is_some_and(|track| track.keys.iter().any(|key| key.value > 0.0)),
+                        |film| film.track_exceeds(&key, 0.0),
+                    )
                 }))
         })
     }
@@ -2031,7 +2045,7 @@ impl<'a> Look<'a> {
 
     /// See [`dawn_track`].
     pub fn dawn_track(&self) -> Option<Name> {
-        dawn_track(self.film.scene)
+        dawn_track(self.film.scene, self.film.resolved)
     }
 
     /// Calculates the light in all cells ([`first_cells`](crate::first_cells)) and writes it into `into`, `float3` for
@@ -2181,7 +2195,7 @@ impl<'a> Look<'a> {
             calms: 0,
             place_shaft,
             shapes: u32::from(!self.faces.rows.is_empty()),
-            shafts: u32::from(has_shafts(self.film.scene)),
+            shafts: u32::from(has_shafts(self.film.scene, self.film.resolved)),
             half_air: u32::from(half_air),
         }
     }
@@ -2676,7 +2690,7 @@ impl<'a> Look<'a> {
                 normal: g.temp_buffer("sum of normals", 12 * pixels),
             });
         }
-        if has_shafts(self.film.scene) {
+        if has_shafts(self.film.scene, self.film.resolved) {
             let pixels = u64::from(size[0] * size[1]);
             sums.shafts = Some([
                 g.temp_buffer("sum of missing light", 16 * pixels),
@@ -3109,11 +3123,11 @@ pub fn wants_bake(scene: &Scene, state: &FrameState) -> bool {
 
 /// The name of the track that moves the light from night to dawn. All other lights must stand still for a bake,
 /// this one need not: everything between two skies is a mix of both.
-pub fn dawn_track(scene: &Scene) -> Option<Name> {
+pub fn dawn_track(scene: &Scene, film: Option<rendom_scene::Film<'_>>) -> Option<Name> {
     let mut looks = scene.looks.iter();
     let (name, _) = looks.find(|(_, look)| look.kind.as_str() == "light.sky")?;
     let track = Name::new(&format!("{name}.dawn")).ok()?;
-    scene.tracks.contains_key(&track).then_some(track)
+    has_track(scene, film, track.as_str()).then_some(track)
 }
 
 fn list_lamps(g: &mut Graph, places: &[LampAt]) -> BufferId {

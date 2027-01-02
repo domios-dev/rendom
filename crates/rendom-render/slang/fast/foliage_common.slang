@@ -6,22 +6,7 @@ static const float FOLIAGE_TAU = 6.28318530718;
 static const uint FOLIAGE_NO_BRANCH = 0xffffu;
 static const uint FOLIAGE_MAX_DEPTH = 4u;
 
-struct FoliageCam
-{
-    float3 eye;
-    float z_near;
-    float3 right;
-    float inv_half_x;
-    float3 forward;
-    float inv_half_y;
-    float3 up;
-    float shift_x;
-    float shift_y;
-    float pixel_per_m; // Camera::pixel_size(1.0, height)
-    uint width;
-    uint height;
-    float4 planes[6];  // 6 world-space inward frustum planes (n.xyz, d: dot(n, p) + d >= -r)
-};
+#include "foliage_coverage.slang"
 
 struct FoliageLight
 {

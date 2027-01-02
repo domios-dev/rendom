@@ -104,7 +104,7 @@ const MOST_CELLS: usize = 1024;
 
 /// All things with a screen, in the order of the scene, and behind them those in its models. In a model the box lies in
 /// the space of the model.
-pub(crate) fn screens(scene: &Scene, strikes: &Strikes) -> Result<Vec<Screen>, Error> {
+pub(crate) fn screens(scene: &Scene, strikes: &Strikes, film: Option<rendom_scene::Film<'_>>) -> Result<Vec<Screen>, Error> {
     let mut all = Vec::new();
     // the copies of a model are too many for lamps: their screens are seen, and shine by the light that goes on from there
     let ours = scene.objects.iter().map(|object| (object, true));
@@ -117,10 +117,7 @@ pub(crate) fn screens(scene: &Scene, strikes: &Strikes) -> Result<Vec<Screen>, E
             .values
             .iter()
             .any(|(name, v)| name.as_str() == "clear" && v.iter().any(|x| *x > 0.0))
-            || scene
-                .tracks
-                .keys()
-                .any(|k| k.as_str() == format!("{}.clear", object.look));
+            || crate::look::has_track(scene, film, &format!("{}.clear", object.look));
         let mut screen = screen(object, shines, clear_glass)?;
         // A lamp has to be known here and not only on the card. A screen that an operator of the film moves is seen all the
         // same; only who asks for its light by name hears that there is none.
@@ -355,7 +352,32 @@ mod tests {
         let scene = json!({"schema": "rendom.scene/1", "name": "t", "frame": [9, 16], "seed": 1, "objects": [object],
             "looks": {"film": {"kind": "material.screen", "picture": {"source": "a.png"}}}, "shots": []});
         let scene: Scene = serde_json::from_value(scene).unwrap();
-        screens(&scene, &Strikes::default()).unwrap().remove(0)
+        screens(&scene, &Strikes::default(), None).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_channel_can_make_a_noncasting_screen_clear() {
+        let scene: Scene = serde_json::from_value(json!({
+            "schema": "rendom.scene/1", "name": "t", "frame": [9,16], "seed": 1, "shots": [],
+            "looks": {"pane": {"kind": "material.screen", "picture": {"source": "a.png"}}},
+            "objects": [{"name": "s", "class": "free", "size": [2,0.1,4],
+                "at": [0,0,2], "look": "pane", "casts": false}],
+        })).unwrap();
+        let time: rendom_core::FilmTime = serde_json::from_value(json!({"rate": [24,1], "end": 1, "strikes": {}})).unwrap();
+        let channel = rendom_scene::Channel { values: vec![1.0], steps: false };
+        let shot = rendom_scene::Performed::new(
+            Tick(0), Tick(0), Some(Tick(1)), Default::default(),
+            [(Name::new("pane.clear").unwrap(), channel)].into(), Default::default(), Tick(0),
+        );
+        let rows = rendom_scene::Performance {
+            of: rendom_scene::SceneId::of(0, &scene, &time),
+            shots: [(Name::new("s1").unwrap(), std::sync::Arc::new(shot))].into(),
+        };
+        let film = rendom_scene::Film {
+            scene: &scene, time: &time, folder: std::path::Path::new("."), rows: Some(&rows),
+        };
+        assert!(screens(&scene, &time.strikes, None).unwrap()[0].cells.is_empty());
+        assert!(!screens(&scene, &time.strikes, Some(film)).unwrap()[0].cells.is_empty());
     }
 
     fn close(a: Vec3, b: Vec3) {
@@ -394,10 +416,10 @@ mod tests {
                     "build": {"kind": "solid", "operators": [{"name": "down", "operator": "sink"}]}}]}))
             .unwrap()
         };
-        let quiet = screens(&scene(json!({})), &Strikes::default()).unwrap();
+        let quiet = screens(&scene(json!({})), &Strikes::default(), None).unwrap();
         assert!(quiet[0].moves && quiet[0].cells.is_empty());
-        assert!(screens(&scene(json!({"cast": [0]})), &Strikes::default()).unwrap()[0].cells.is_empty());
-        let error = screens(&scene(json!({"cast": [2]})), &Strikes::default()).err().unwrap();
+        assert!(screens(&scene(json!({"cast": [0]})), &Strikes::default(), None).unwrap()[0].cells.is_empty());
+        let error = screens(&scene(json!({"cast": [2]})), &Strikes::default(), None).err().unwrap();
         assert_eq!(error.code, "look.screen_light");
         assert!(error.message.contains("\"s\"") && error.message.contains("\"sink\""), "{}", error.message);
     }

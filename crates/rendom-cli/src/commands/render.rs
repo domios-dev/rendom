@@ -895,7 +895,7 @@ fn tell_fast_limits(data: &mut Value, scene: &rendom_scene::Scene, quality: &Qua
     {
         limits.push("Grains appear directly and are absent from water, mirrors, and glass.");
     }
-    if rendom_look::has_shafts(scene) {
+    if rendom_look::has_shafts(scene, None) {
         limits.push("Fast can show bands in high-contrast fog beams and mottling on foreground silhouettes. Use Final for those shots.");
     }
     let fields = scene

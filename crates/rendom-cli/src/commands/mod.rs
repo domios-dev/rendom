@@ -41,7 +41,7 @@ mod probe;
 mod render;
 mod retarget;
 mod scene;
-mod script;
+pub(crate) mod script;
 mod screen;
 mod serve;
 mod sheet;
@@ -92,6 +92,7 @@ pub const GROUPS: &[&[Command]] = &[
     scene::COMMANDS,
     script::COMMANDS,
     scene::ACT_COMMANDS,
+    scene::SCRIPT_COMMANDS,
     act::COMMANDS,
     screen::COMMANDS,
     probe::COMMANDS,

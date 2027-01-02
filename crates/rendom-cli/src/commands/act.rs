@@ -74,23 +74,26 @@ fn inspect(words: &Words) -> Answer {
     let explicit = words.get("--time").map(PathBuf::from);
     let (snapshot, report) = crate::load::performed_file(&path, explicit.as_deref(), words.usage)?;
     let film = snapshot.film();
+    let notes = snapshot.performance_notes();
+    let authored = film.scene.acts.iter().map(|act| (&act.name, &act.who, None));
+    let directed = notes.directed_acts.iter().map(|act| (&act.name, &act.who, Some(&act.source)));
     let mut acts = Vec::new();
-    for act in &film.scene.acts {
-        if name.is_some_and(|name| name != act.name.as_str() && name != act.who.as_str()) {
+    for (act, who, source) in authored.chain(directed) {
+        if name.is_some_and(|name| name != act.as_str() && name != who.as_str()) {
             continue;
         }
-        let from = snapshot.strike(&format!("{}.starts", act.name))?;
-        let to = snapshot.strike(&format!("{}.ends", act.name))?;
+        let from = snapshot.strike(&format!("{act}.starts"))?;
+        let to = snapshot.strike(&format!("{act}.ends"))?;
         let last = to.min(film.time.end - Tick(1));
         let state = film.state_at(last)?;
-        let place = state
-            .object(act.who.as_str())
-            .map(|object| object.space())
-            .transpose()?;
-        acts.push(
-            json!({ "act": act.name, "who": act.who, "from": from.seconds(), "to": to.seconds(),
-            "place": place.map(|space| space.middle) }),
-        );
+        let place = state.object(who.as_str()).map(|object| object.space()).transpose()?;
+        let mut row = json!({ "act": act, "who": who, "from": from.seconds(), "to": to.seconds(),
+            "place": place.map(|space| space.middle) });
+        if let Some(source) = source {
+            row["file"] = json!(source.file);
+            row["line"] = json!(source.line);
+        }
+        acts.push(row);
     }
     if acts.is_empty()
         && let Some(name) = name
@@ -104,7 +107,7 @@ fn inspect(words: &Words) -> Answer {
     }
     Ok((
         json!({ "acts": acts, "shots_performed": report.performed, "shots_reused": report.reused,
-        "solid_left_out": report.omitted, "solid_held": report.held, "route_warnings": report.route_warnings }),
+        "solid_left_out": notes.omitted, "solid_held": notes.held, "route_warnings": notes.route_warnings }),
         vec!["rendom guide acts".into()],
     ))
 }

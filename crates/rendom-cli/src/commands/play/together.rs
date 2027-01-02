@@ -205,7 +205,7 @@ enum WorkerCmd {
     ApplyLegacy {
         control_id: Option<u64>,
     },
-    FollowShaders(Vec<PathBuf>),
+    FollowFiles(Vec<PathBuf>),
     DropJson(Arc<Value>),
     #[cfg(test)]
     Sync(mpsc::Sender<()>),
@@ -344,9 +344,9 @@ impl TogetherWorker {
         let _ = self.tx.send(WorkerCmd::ApplyLegacy { control_id });
     }
 
-    /// Tell the off-thread watcher to follow newly compiled film shaders.
-    pub fn follow_shaders(&self, shaders: Vec<PathBuf>) {
-        let _ = self.tx.send(WorkerCmd::FollowShaders(shaders));
+    /// Follow the source files and shaders of the accepted film.
+    pub fn follow_files(&self, paths: Vec<PathBuf>) {
+        let _ = self.tx.send(WorkerCmd::FollowFiles(paths));
     }
 
     /// Hand an old `Arc<Value>` scene snapshot back to the worker thread so freeing a
@@ -410,7 +410,7 @@ fn worker_loop(
     ev_tx: mpsc::Sender<TogetherEvent>,
 ) -> Result<(), Error> {
     let mut files = Files::for_film(&scene_path, time_path.as_deref(), &[]);
-    let mut shaders: Vec<PathBuf> = Vec::new();
+    let mut film_files: Vec<PathBuf> = Vec::new();
     let mut last_watch = Instant::now();
     let mut save_rx: Option<mpsc::Receiver<SaveOutcome>> = None;
     let mut closing = false;
@@ -448,7 +448,7 @@ fn worker_loop(
                     }
                     if !noop {
                         let _ = session.sync_with_disk(&scene_path);
-                        files = Files::for_film(&scene_path, time_path.as_deref(), &shaders);
+                        files = Files::for_film(&scene_path, time_path.as_deref(), &film_files);
                     }
                     let _ = ev_tx.send(TogetherEvent::Saved {
                         view: session.view(false),
@@ -511,9 +511,9 @@ fn worker_loop(
                 closing = true;
                 continue;
             }
-            Ok(WorkerCmd::FollowShaders(next_shaders)) => {
-                shaders = next_shaders;
-                files.follow_shaders(&shaders);
+            Ok(WorkerCmd::FollowFiles(next_files)) => {
+                film_files = next_files;
+                files.follow_paths(&film_files);
             }
             Ok(WorkerCmd::DropJson(old)) => {
                 drop(old);
@@ -681,7 +681,7 @@ fn worker_loop(
             if !changed.is_empty() {
                 let changed_files: Vec<String> =
                     changed.iter().map(|(path, _)| shown(path)).collect();
-                files = Files::for_film(&scene_path, time_path.as_deref(), &shaders);
+                files = Files::for_film(&scene_path, time_path.as_deref(), &film_files);
                 let (scene_json, arrived) = match session.sync_with_disk(&scene_path) {
                     Ok(arrived) => (Some(Arc::new(session.overlaid_scene.clone())), arrived),
                     Err(_) => (None, Vec::new()),

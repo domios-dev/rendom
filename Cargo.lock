@@ -1997,8 +1997,12 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "mlua",
+ "rendom-act",
  "rendom-core",
  "rendom-layout",
+ "rendom-look",
+ "rendom-scene",
+ "rendom-solid",
  "rendom-store",
  "serde_json",
 ]
