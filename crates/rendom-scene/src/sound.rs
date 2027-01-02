@@ -236,4 +236,30 @@ mod tests {
             Value::Null
         );
     }
+
+    #[test]
+    fn placed_sound_check_validates_object_and_listening_range() {
+        let mut raw: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/first/scene.json")).unwrap();
+        let target = raw["objects"][0]["name"].clone();
+        raw["sounds"] = json!([{
+            "name": "hum", "files": ["hum.wav"], "at": target, "near": 1.0, "far": 12.0
+        }]);
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+
+        raw["sounds"][0]["at"] = json!("no_such_lamp");
+        let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
+        assert_eq!(err.code, "sound.no_place");
+
+        raw["sounds"][0]["at"] = target.clone();
+        raw["sounds"][0]["near"] = json!(15.0);
+        let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
+        assert_eq!(err.code, "sound.bad_range");
+
+        raw["sounds"] = json!([{
+            "name": "hum", "files": ["hum.wav"], "far": 12.0
+        }]);
+        let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
+        assert_eq!(err.code, "sound.no_place");
+    }
 }

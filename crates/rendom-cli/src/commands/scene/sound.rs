@@ -11,6 +11,7 @@ use rendom_output::{OutputError, OutputErrorCode, write_atomically};
 use rendom_scene::{Bus, Ease, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
+use rendom_sound::place::{FilePicker, Placement, Settings as PlaceSettings};
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -429,7 +430,7 @@ fn resolved_buses(buses: &[Bus]) -> Vec<film::Bus> {
 }
 
 fn mix_error(why: film::Error) -> Error {
-    let kind = if why.code == "sound.unknown_bus" {
+    let kind = if matches!(why.code, "sound.unknown_bus" | "sound.no_place") {
         Failure::NotFound
     } else {
         Failure::Refused
@@ -484,6 +485,26 @@ fn check_cue(cue: &Sound) -> Result<(), Error> {
             NEXT,
         ));
     }
+    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some()) {
+        return Err(Error::new(
+            Failure::Refused,
+            "sound.no_place",
+            format!("{} sets near or far without at", cue.name),
+            NEXT,
+        ));
+    }
+    if cue.near.is_some() || cue.far.is_some() {
+        let near = cue.near.unwrap_or(1.0);
+        let far = cue.far.unwrap_or(20.0);
+        if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_range",
+                format!("{} has invalid listening range near={near}, far={far}", cue.name),
+                NEXT,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -493,6 +514,10 @@ struct Start<'a> {
     file: &'a str,
     tick: i64,
     seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strength: Option<f32>,
 }
 
 const SOURCE_LIMIT: u64 = 256_000_000;
@@ -687,28 +712,63 @@ pub(crate) fn prepare_with<'s>(
         return Err(error);
     }
 
+    struct Trigger {
+        tick: Tick,
+        strength: f32,
+        place: Option<Placement>,
+        report_place: Option<[f32; 3]>,
+        report_strength: Option<f32>,
+    }
+
     let mut clips = Vec::new();
     let mut starts = Vec::new();
     let mut warnings = Vec::new();
     for (cue_index, cue) in film.scene.sounds.iter().enumerate() {
         let settings = cue.filled()?;
-        let ticks = match settings.start {
-            SoundStart::From(when) => vec![when.resolve(&film.time.strikes)?],
-            SoundStart::On(event) => {
-                let ticks: Vec<_> = snapshot
-                    .events(event.as_str())?
-                    .into_iter()
-                    .map(|event| event.tick)
-                    .collect();
-                if ticks.is_empty() {
+        let triggers = match settings.start {
+            SoundStart::From(when) => vec![Trigger {
+                tick: when.resolve(&film.time.strikes)?,
+                strength: 1.0,
+                place: cue
+                    .at
+                    .as_ref()
+                    .map(|at| Placement::object(at.clone(), settings.near, settings.far)),
+                report_place: None,
+                report_strength: None,
+            }],
+            SoundStart::On(event_name) => {
+                let events = snapshot.events(event_name.as_str())?;
+                if events.is_empty() {
                     let place = position(cue_index, cue, &cue.files[0]);
                     warnings.push(json!({
-                        "code": "sound.no_event", "cue": cue.name, "event": event,
+                        "code": "sound.no_event", "cue": cue.name, "event": event_name,
                         "file": place.file, "line": place.line,
                         "message": "No occurrences of this event in the film",
                     }));
                 }
-                ticks
+                events
+                    .into_iter()
+                    .map(|event| {
+                        let is_step = event.what.as_str() == "step";
+                        let at_foot = is_step
+                            && cue.at.as_ref().is_some_and(|target| *target == event.who);
+                        let place = cue.at.as_ref().map(|target| {
+                            if at_foot {
+                                Placement::point(event.place, settings.near, settings.far)
+                            } else {
+                                Placement::object(target.clone(), settings.near, settings.far)
+                            }
+                        });
+                        Trigger {
+                            tick: event.tick,
+                            strength: event.strength,
+                            place,
+                            report_place: at_foot.then_some(event.place),
+                            report_strength: (is_step || event.strength != 1.0)
+                                .then_some(event.strength),
+                        }
+                    })
+                    .collect()
             }
         };
         let gain_keys = gain_keys(cue.gain_keys.as_ref(), snapshot)?;
@@ -731,26 +791,12 @@ pub(crate) fn prepare_with<'s>(
                 }
             }
         }
-        let mut seed = film.scene.seed ^ u64::from(cue.name.object_id().0);
-        let mut previous = None;
-        for tick in ticks {
-            // Previous choice is excluded before indexing the sorted-in-time events.
-            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut hash = seed;
-            hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            hash ^= hash >> 31;
-            let alternatives = previous.filter(|_| files.len() > 1);
-            let mut index =
-                (hash % (files.len() - usize::from(alternatives.is_some())) as u64) as usize;
-            if alternatives.is_some_and(|last| index >= last) {
-                index += 1;
-            }
-            previous = Some(index);
-            let file = files[index].as_str();
+        let mut picker = FilePicker::new(film.scene.seed, cue.name.object_id().0, files.len());
+        for trigger in triggers {
+            let file = files[picker.next_index()].as_str();
             let mut clip = Clip::new(
                 Arc::clone(&assets[&film.folder.join(file)].samples),
-                tick.0,
+                trigger.tick.0,
                 settings.bus,
             );
             if let Some(trim) = &excerpt {
@@ -761,23 +807,36 @@ pub(crate) fn prepare_with<'s>(
             clip.gain_keys = gain_keys.clone();
             clip.pan = settings.pan;
             clip.looped = settings.looped;
-            if tick.0 >= end
-                || (!clip.looped && tick.0.saturating_add(clip.trim.len() as i64) > end)
+            clip.strength = trigger.strength;
+            clip.place = trigger.place;
+            if trigger.tick.0 >= end
+                || (!clip.looped && trigger.tick.0.saturating_add(clip.trim.len() as i64) > end)
             {
-                warnings.push(json!({"code":"sound.past_end", "cue": cue.name, "tick": tick.0}));
+                warnings.push(
+                    json!({"code":"sound.past_end", "cue": cue.name, "tick": trigger.tick.0}),
+                );
             }
             starts.push(Start {
                 cue: cue.name.as_str(),
                 file,
-                tick: tick.0,
-                seconds: tick.seconds(),
+                tick: trigger.tick.0,
+                seconds: trigger.tick.seconds(),
+                place: trigger.report_place,
+                strength: trigger.report_strength,
             });
             clips.push(clip);
         }
     }
     starts.sort_by_key(|start| start.tick);
-    let mix =
-        Mix::prepare(Some(end), clips, resolved_buses(&film.scene.buses)).map_err(mix_error)?;
+    let placed = clips.iter().any(|clip| clip.place.is_some());
+    let mix = Mix::prepare_in(
+        Some(end),
+        clips,
+        resolved_buses(&film.scene.buses),
+        placed.then(|| snapshot.clone()),
+        PlaceSettings::default(),
+    )
+    .map_err(mix_error)?;
     Ok(Prepared {
         mix,
         starts,

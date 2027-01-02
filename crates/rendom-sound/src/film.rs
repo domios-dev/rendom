@@ -1,4 +1,5 @@
 //! A mixer for resolved film cues. Time is measured in 48 kHz sample frames.
+use crate::place::{self, Placement, ResolvedPlace, Settings, Stage};
 use crate::{Block, BlockSource, Sample};
 #[path = "film_dynamics.rs"]
 mod dynamics;
@@ -6,6 +7,7 @@ pub use dynamics::Loudness;
 use dynamics::{
     DUCK_AHEAD, HISTORY, LIMIT_AHEAD, Meter, Peaks, causal_target, duck, envelope, limit, peak,
 };
+use rendom_scene::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -49,6 +51,10 @@ pub struct Clip {
     pub gain: f32,
     pub gain_keys: Gain,
     pub pan: f32,
+    /// Linear event impact strength (1.0 for normal clock-started cues).
+    pub strength: f32,
+    /// Spatial emitter in the world, or `None` for a cue that lies directly on the film.
+    pub place: Option<Placement>,
 }
 
 impl Clip {
@@ -63,6 +69,8 @@ impl Clip {
             gain: 0.0,
             gain_keys: Gain::default(),
             pan: 0.0,
+            strength: 1.0,
+            place: None,
         }
     }
 
@@ -74,15 +82,31 @@ impl Clip {
         }
     }
 
-    fn at(&self, tick: i64, end: i64) -> Sample {
+    fn at(&self, tick: i64, end: i64, strength_scale: f32) -> Sample {
         let age = tick.saturating_sub(self.from) as usize;
         let remaining = end.saturating_sub(tick) as usize;
         let fade_in = edge(age, self.fades[0]);
         let fade_out = edge(remaining - 1, self.fades[1]);
-        let gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        let mut gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        if strength_scale != 1.0 {
+            gain *= strength_scale;
+        }
         let pan = [1.0 - self.pan.max(0.0), 1.0 + self.pan.min(0.0)];
         let value = self.samples[self.trim.start + age % self.trim.len()];
         std::array::from_fn(|channel| value[channel] * gain * pan[channel])
+    }
+
+    fn mono_at(&self, tick: i64, end: i64, strength_scale: f32) -> f32 {
+        let age = tick.saturating_sub(self.from) as usize;
+        let remaining = end.saturating_sub(tick) as usize;
+        let fade_in = edge(age, self.fades[0]);
+        let fade_out = edge(remaining - 1, self.fades[1]);
+        let mut gain = amplitude(self.gain + self.gain_keys.at(tick)) * fade_in * fade_out;
+        if strength_scale != 1.0 {
+            gain *= strength_scale;
+        }
+        let value = self.samples[self.trim.start + age % self.trim.len()];
+        0.5 * (value[0] + value[1]) * gain
     }
 }
 
@@ -201,6 +225,9 @@ impl Cache {
 pub struct Mix {
     end: Option<i64>,
     clips: Vec<(Clip, usize)>,
+    placed: Vec<(usize, i64, i64, ResolvedPlace)>,
+    stage: Option<Stage>,
+    settings: Settings,
     buses: Vec<(f32, Option<usize>)>,
     order: Vec<usize>,
     ducks: Vec<(usize, usize, f32)>,
@@ -221,7 +248,21 @@ impl Mix {
     /// assert_eq!(out, [[0.0; 2], [0.0; 2], [0.25, 0.125], [0.25, 0.125]]);
     /// # Ok::<(), rendom_sound::film::Error>(())
     /// ```
-    pub fn prepare(end: Option<i64>, clips: Vec<Clip>, mut buses: Vec<Bus>) -> Result<Self, Error> {
+    pub fn prepare(end: Option<i64>, clips: Vec<Clip>, buses: Vec<Bus>) -> Result<Self, Error> {
+        Self::prepare_in(end, clips, buses, None, Settings::default())
+    }
+
+    /// Build a mix with optional scene placement and explicit acoustic settings.
+    pub fn prepare_in(
+        end: Option<i64>,
+        clips: Vec<Clip>,
+        mut buses: Vec<Bus>,
+        snapshot: Option<Snapshot>,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        settings
+            .validate()
+            .map_err(|why| Error::new("sound.bad_setting", why.message))?;
         if end.is_some_and(|end| end < 0) {
             return Err(Error::new("sound.bad_time", "Film end cannot precede zero"));
         }
@@ -290,9 +331,20 @@ impl Mix {
                 ducks.push((index, lookup(&under.bus)?, amplitude(under.gain)));
             }
         }
+        let has_placed = clips.iter().any(|clip| clip.place.is_some());
+        let stage = if has_placed {
+            let snapshot = snapshot.ok_or_else(|| {
+                Error::new("sound.no_place", "Placed sound requires a scene snapshot")
+            })?;
+            Some(Stage::new(snapshot).map_err(|why| Error::new("sound.no_place", why))?)
+        } else {
+            None
+        };
+        let mut placed = Vec::new();
         let clips = clips
             .into_iter()
-            .map(|clip| {
+            .enumerate()
+            .map(|(index, clip)| {
                 let bus = lookup(&clip.bus)?;
                 if clip.trim.is_empty() || clip.trim.end > clip.samples.len() {
                     return Err(Error::new(
@@ -305,18 +357,41 @@ impl Mix {
                     || keys.iter().any(|&(_, db)| !valid_db(db))
                     || keys.windows(2).any(|pair| pair[0].0 >= pair[1].0)
                     || !(-1.0..=1.0).contains(&clip.pan)
+                    || !clip.strength.is_finite()
+                    || clip.strength < 0.0
                 {
                     return Err(Error::new(
                         "sound.bad_gain",
-                        "Invalid gain, key order or pan",
+                        "Invalid gain, key order, strength or pan",
                     ));
+                }
+                if let Some(placement) = &clip.place {
+                    if !placement.near.is_finite()
+                        || !placement.far.is_finite()
+                        || placement.near <= 0.0
+                        || placement.far <= placement.near
+                    {
+                        return Err(Error::new(
+                            "sound.bad_range",
+                            "Listening range requires 0 < near < far",
+                        ));
+                    }
+                    let resolved = stage
+                        .as_ref()
+                        .expect("stage prepared for placed clips")
+                        .resolve(placement)
+                        .map_err(|why| Error::new("sound.no_place", why))?;
+                    placed.push((index, clip.from, clip.end(end), resolved));
                 }
                 Ok((clip, bus))
             })
-            .collect::<Result<_, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
             end,
             clips,
+            placed,
+            stage,
+            settings,
             buses: routes,
             order,
             ducks,
@@ -324,6 +399,11 @@ impl Mix {
             cache: Mutex::default(),
             limit: CACHE_LIMIT,
         })
+    }
+
+    /// Acoustic placement settings active in this mix.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     pub fn with_cache_limit(mut self, bytes: usize) -> Self {
@@ -467,6 +547,9 @@ impl Mix {
         let mut next = Self {
             end: previous.end,
             clips: previous.clips.clone(),
+            placed: previous.placed.clone(),
+            stage: previous.stage.clone(),
+            settings: previous.settings,
             buses: previous.buses.clone(),
             order: previous.order.clone(),
             ducks: previous.ducks.clone(),
@@ -489,6 +572,9 @@ impl Mix {
             || self.order != replacement.order
             || self.ducks != replacement.ducks
             || self.look_ahead != replacement.look_ahead
+            || self.settings != replacement.settings
+            || self.stage.as_ref().map(Stage::identity)
+                != replacement.stage.as_ref().map(Stage::identity)
         {
             *self = replacement;
             return;
@@ -506,6 +592,8 @@ impl Mix {
                 && left.gain == right.gain
                 && left.gain_keys == right.gain_keys
                 && left.pan == right.pan
+                && left.strength == right.strength
+                && left.place == right.place
         };
         let prefix = self
             .clips
@@ -616,20 +704,47 @@ impl Mix {
     }
 
     fn raw(&self, from: i64, count: usize) -> Vec<Sample> {
-        let mut rows = vec![[0.0; 2]; count * self.buses.len()];
+        let width = self.buses.len();
+        let mut rows = vec![[0.0; 2]; count * width];
+        let power = self.settings.step_strength_power;
         for (clip, bus) in &self.clips {
+            if clip.place.is_some() {
+                continue;
+            }
             let stop = clip.end(self.end);
             let first = clip.from.max(from);
             let last = stop
                 .min(from.saturating_add(count as i64))
                 .min(self.end.unwrap_or(i64::MAX));
+            let strength_scale = place::strength_gain(clip.strength, power);
             for tick in first..last {
-                let sample = clip.at(tick, stop);
-                add(
-                    &mut rows[(tick - from) as usize * self.buses.len() + bus],
-                    sample,
-                );
+                let sample = clip.at(tick, stop, strength_scale);
+                add(&mut rows[(tick - from) as usize * width + bus], sample);
             }
+        }
+        if let Some(stage) = &self.stage {
+            let limit = self
+                .end
+                .unwrap_or(i64::MAX)
+                .saturating_sub(from)
+                .max(0) as usize;
+            let placed_count = count.min(limit);
+            stage.mix_into(
+                from,
+                placed_count,
+                self.settings,
+                &self.placed,
+                |clip_index, tick, stereo_gain| {
+                    let (clip, bus) = &self.clips[clip_index];
+                    let stop = clip.end(self.end);
+                    let strength_scale = place::strength_gain(clip.strength, power);
+                    let mono = clip.mono_at(tick, stop, strength_scale);
+                    add(
+                        &mut rows[(tick - from) as usize * width + bus],
+                        [mono * stereo_gain[0], mono * stereo_gain[1]],
+                    );
+                },
+            );
         }
         rows
     }

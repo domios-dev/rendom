@@ -325,8 +325,54 @@ pub(crate) fn check_located(
     }
     for (index, cue) in scene.sounds.iter().enumerate() {
         let path = format!("/sounds/{index}");
-        if cue.at.is_some() || cue.world.is_some() || cue.near.is_some() || cue.far.is_some() {
-            errors.push(locate(not_yet("sound from a place"), &path, "/sounds"));
+        if cue.world.is_some() {
+            errors.push(locate(
+                not_yet("sound world track"),
+                &format!("{path}/world"),
+                &path,
+            ));
+        }
+        if let Some(at) = &cue.at {
+            if scene.object(at.as_str()).is_none() {
+                errors.push(locate(
+                    Error::new(
+                        Failure::NotFound,
+                        "sound.no_place",
+                        format!("cue {} references unknown object \"{at}\"", cue.name),
+                        "rendom scene show",
+                    ),
+                    &format!("{path}/at"),
+                    &path,
+                ));
+            }
+        } else if cue.near.is_some() || cue.far.is_some() {
+            errors.push(locate(
+                refused(
+                    "sound.no_place",
+                    format!("cue {} sets near or far without at", cue.name),
+                    "give at=OBJECT or remove near and far",
+                ),
+                &path,
+                "/sounds",
+            ));
+        }
+        if cue.near.is_some() || cue.far.is_some() {
+            let near = cue.near.unwrap_or(1.0);
+            let far = cue.far.unwrap_or(20.0);
+            if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+                errors.push(locate(
+                    refused(
+                        "sound.bad_range",
+                        format!(
+                            "cue {} has invalid listening range near={near}, far={far}",
+                            cue.name
+                        ),
+                        "give 0 < near < far in metres",
+                    ),
+                    &path,
+                    "/sounds",
+                ));
+            }
         }
         let bus = cue.routing().0;
         if !known_bus(bus) {

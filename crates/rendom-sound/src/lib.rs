@@ -273,3 +273,4 @@ mod tests {
     }
 }
 pub mod film;
+pub mod place;
