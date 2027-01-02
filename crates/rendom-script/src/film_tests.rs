@@ -62,15 +62,60 @@ fn the_guide_directions_move_the_box_light_and_camera_repeatably() {
 }
 
 #[test]
+fn film_look_at_writes_the_same_gaze_rows_as_an_authored_act() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert");
+    let mesh = std::fs::read(folder.join("traveller_far.glb")).unwrap();
+    let mut raw: Json = serde_json::from_str(example("json scene")).unwrap();
+    raw.as_object_mut().unwrap().remove("scripts");
+    raw["shots"][0]["camera"].as_array_mut().unwrap().truncate(1);
+    raw["objects"][1]["build"] = json!({
+        "kind": "mesh",
+        "file": "traveller_far.glb",
+        "digest": rendom_core::Digest::of(&mesh),
+        "ik": [{"name": "gaze", "kind": "look_at", "bone": "head", "target": [0, -1, 0], "weight": 0}]
+    });
+    let make = |raw: &Json| {
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime::read("time.json", example("json time")).unwrap();
+        Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap()
+    };
+    let scripted = make(&raw);
+    let solid = Solid::prepare_draft(&scripted).unwrap();
+    let mut play = Play::new(scripted, &solid).unwrap();
+    Vm::new(false).unwrap().film_script(
+        &Source {
+            api: 1,
+            file: "gaze.luau",
+            text: "actor('box'):look_at(thing('lamp'), {name='glance', from=0.25, lasts=1, share=0.7})",
+        },
+        &mut play,
+    ).unwrap();
+    let scripted = play.finish().unwrap();
+    raw["acts"] = json!([{
+        "name": "glance", "who": "box", "do": "look_at", "at": "lamp",
+        "from": 0.25, "lasts": 1, "share": 0.7,
+    }]);
+    let authored = make(&raw);
+    let solid = Solid::prepare_draft(&authored).unwrap();
+    let authored = rendom_act::perform(authored, &solid).unwrap();
+    let (a, b) = (scripted.film(), authored.film());
+    assert_eq!(a.time.strikes, b.time.strikes);
+    assert_eq!(a.rows.unwrap().shots, b.rows.unwrap().shots);
+    let state = a.state_at(Tick::from_seconds(0.75)).unwrap();
+    assert_eq!(state.object("box").unwrap().pose.goals[0].weight, 0.7);
+}
+
+#[test]
 fn refusals_report_the_source_and_the_machine_can_be_used_again() {
     let vm = Vm::new(false).unwrap();
-    for method in ["look_at", "play"] {
-        let text = format!("local box = actor 'box'\nbox:{method}('lamp')");
-        let error = run(&vm, &text).unwrap_err();
-        assert_eq!(error.code, "scene.not_yet");
-        assert_eq!(error.next, "rendom guide film-scripts");
-        assert_eq!(error.place.unwrap().line, 2);
-    }
+    let error = run(&vm, "local box = actor 'box'\nbox:play('stand')").unwrap_err();
+    assert_eq!(error.code, "scene.not_yet");
+    assert_eq!(error.next, "rendom guide film-scripts");
+    assert_eq!(error.place.unwrap().line, 2);
+    let error = run(&vm, "local box = actor 'box'\nbox:look_at(thing 'lamp')").unwrap_err();
+    assert_eq!(error.code, "act.not_yet");
+    assert!(error.message.contains("without a gaze limb"));
+    assert_eq!(error.place.unwrap().line, 2);
     let text = "local box = actor 'box'
 box:stand { name = 'arrival', from = 1 }
 local lamp = thing 'lamp'

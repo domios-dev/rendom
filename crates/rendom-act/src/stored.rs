@@ -36,6 +36,7 @@ fn performer() -> Digest {
             source!("../../rendom-solid/src/lib.rs"),
             source!("../../rendom-solid/src/mesh.rs"),
             source!("../../rendom-solid/src/sweep.rs"),
+            source!("../../rendom-solid/src/route.rs"),
             source!("../../rendom-motion/src/operator.rs"),
             source!("../../rendom-core/src/time.rs"),
             source!("../../rendom-core/src/math.rs"),

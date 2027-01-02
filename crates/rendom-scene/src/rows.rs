@@ -236,8 +236,19 @@ impl Performed {
             let Some(to) = to else { return from };
             if last <= first || tick == first { return from; }
             let mix = (tick - first).0 as f32 / (last - first).0 as f32;
+            let clips = std::array::from_fn(|i| {
+                let (a, b) = (from.clips[i], to.clips[i]);
+                if a.clip != b.clip {
+                    return a;
+                }
+                ClipShare {
+                    clip: a.clip,
+                    time: linear(a.time, b.time, mix),
+                    weight: linear(a.weight, b.weight, mix),
+                }
+            });
             Base { place: vector(from.place, to.place, mix), turn: turns(from.turn, to.turn, mix),
-                scale: vector(from.scale, to.scale, mix), clips: from.clips }
+                scale: vector(from.scale, to.scale, mix), clips }
         });
         Ok(pose)
     }
@@ -538,17 +549,15 @@ fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
                 "put two zero-weight rows around the clip change",
             ));
         }
-        if wa != 0.0 {
-            *share = ClipShare {
-                clip: from,
-                time: linear(time.f32(table, a)?, time.f32(table, b)?, rows.mix),
-                weight: wa,
-            };
+        if !(0.0..=1.0).contains(&wa) || !(0.0..=1.0).contains(&wb) {
+            return Err(bad(&weight.name));
         }
-    }
-    let mut active = clips.iter().filter(|clip| clip.weight != 0.0);
-    if active.next().is_some_and(|clip| clip.weight != 1.0) || active.next().is_some() {
-        return Err(crate::check::not_yet("mixing clips in a performance"));
+        let mix = if a == b { 0.0 } else { rows.mix };
+        *share = ClipShare {
+            clip: from,
+            time: linear(time.f32(table, a)?, time.f32(table, b)?, mix),
+            weight: linear(wa, wb, mix),
+        };
     }
     let mix = if a == b { 0.0 } else { rows.mix };
     Ok(Some(Base {
@@ -802,6 +811,25 @@ mod tests {
             body_base(&BodyColumns::new(bad_clip), between).unwrap_err().code,
             "perform.clip_cut"
         );
+    }
+
+    #[test]
+    fn clip_shares_and_unwrapped_times_blend_between_rows() {
+        let table = Table::default()
+            .with("place", Column::Vec3(vec![[0.0; 3]; 2]))
+            .with("scale", Column::Vec3(vec![[1.0; 3]; 2]))
+            .with("turn", Column::Turn(vec![UPRIGHT; 2]))
+            .with("clip", Column::U32(vec![1; 2]))
+            .with("clip.time", Column::F32(vec![0.1, 0.2]))
+            .with("clip.weight", Column::F32(vec![1.0, 0.0]))
+            .with("clip_b", Column::U32(vec![2; 2]))
+            .with("clip_b.time", Column::F32(vec![1.75, 2.25]))
+            .with("clip_b.weight", Column::F32(vec![0.0, 1.0]));
+        let body = BodyColumns::new(table);
+        let pose = body_base(&body, Rows { a: 0, b: 1, mix: 0.5 }).unwrap().unwrap();
+        assert_eq!(pose.clips.map(|clip| clip.weight), [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(pose.clips[1].clip, 2);
+        assert_eq!(pose.clips[1].time, 2.0);
     }
 
     #[test]
