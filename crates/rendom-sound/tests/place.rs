@@ -1739,6 +1739,260 @@ fn n_block_borders_are_not_heard() {
 }
 
 #[test]
+fn edited_room_tail_equals_fresh_mix_to_the_bit() {
+    // Reviewer's exact Finding 1 reproducer: cache 9 s, halve gain (-6 dB) of a 0.5 s 900 Hz
+    // cue at 0 s in a hall (decay 1.5 s, wet 0.5); edited mix must match fresh in every sample.
+    let snap = build_snapshot(
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "own_tail",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {"name": "lamp", "class": "block", "at": [1.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"},
+                {"name": "hall", "class": "block", "at": [0.0, 0.0, 1.5], "size": [8.0, 8.0, 3.0], "hidden": true, "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 9.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        }),
+        9.0,
+    );
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+    let src = tone(RATE / 2, 900.0, 0.1);
+    let room = RoomSpec {
+        name: "hall".into(),
+        inside: Name::new("hall").unwrap(),
+        decay: 1.5,
+        wet: 0.5,
+    };
+    let mk = |gain: f32| {
+        let mut c = Clip::new(Arc::clone(&src), 0, "world");
+        c.gain = gain;
+        c.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+        Mix::prepare_in(
+            Some(9 * RATE as i64),
+            vec![c],
+            vec![],
+            Some(snap.clone()),
+            Some(Arc::clone(&solid)),
+            vec![room.clone()],
+            Settings::default(),
+        )
+        .unwrap()
+    };
+    let old = mk(0.0);
+    let _ = read_all(&old, 0, 9 * RATE);
+    let edited = read_all(&mk(-6.0).after_edit(&old), 0, 9 * RATE);
+    let fresh = read_all(&mk(-6.0), 0, 9 * RATE);
+    for (i, (a, b)) in edited.iter().zip(&fresh).enumerate() {
+        assert_eq!(
+            a.map(f32::to_bits),
+            b.map(f32::to_bits),
+            "edited mix differed from fresh at sample {i} (sec {})",
+            i / RATE
+        );
+    }
+}
+
+#[test]
+fn cap_ranks_only_in_scene_share_and_leaves_film_share_outside_cap() {
+    // Reviewer's exact Finding 3 reproducer: cap 1 with nearby radio at in_scene=0 and bell at -6 dB.
+    let snap = build_snapshot(
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "own_cap",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {"name": "lamp", "class": "block", "at": [0.0, 1.0, 1.4], "size": [0.2, 0.2, 0.2], "hidden": true, "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 2.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        }),
+        2.0,
+    );
+    let mut radio = Clip::new(dc(RATE, 0.02), 0, "world");
+    radio.name = "radio".into();
+    radio.place = Some(
+        Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0)
+            .with_in_scene(InScene::constant(0.0)),
+    );
+    let mut bell = Clip::new(tone(RATE, 300.0, 0.1), 0, "world");
+    bell.gain = -6.0;
+    bell.name = "bell".into();
+    bell.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+    let mut set = Settings::default();
+    set.set("max_voices", 1.0).unwrap();
+    let mk = |clips: Vec<Clip>| {
+        Mix::prepare_in(
+            Some(2 * RATE as i64),
+            clips,
+            vec![],
+            Some(snap.clone()),
+            None,
+            vec![],
+            set,
+        )
+        .unwrap()
+    };
+    let both = mk(vec![radio.clone(), bell]);
+    assert!(both.omitted().is_empty(), "film-only radio must not evict bell: {:?}", both.omitted());
+    let only_radio = read_all(&mk(vec![radio]), 0, RATE);
+    let mixed = read_all(&both, 0, RATE);
+    let diff = mixed
+        .iter()
+        .zip(&only_radio)
+        .map(|(a, b)| (a[0] - b[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(diff > 0.02, "bell must be heard alongside film-only radio (max diff {diff})");
+}
+
+#[test]
+fn cache_limit_is_enforced_after_remap_and_sparse_omission_stays_fast() {
+    // Finding 6: adding a future clip enforces cache limit even when no dirty cached blocks exist.
+    let snap = build_snapshot(
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "own_limit",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {"name": "lamp", "class": "block", "at": [1.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 9.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        }),
+        9.0,
+    );
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+    let mut a = Clip::new(tone(RATE, 100.0, 0.2), 0, "world");
+    a.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+    let mut b = Clip::new(tone(RATE, 100.0, 0.2), 6 * RATE as i64, "world");
+    b.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 9.0));
+    let mk = |clips: Vec<Clip>| {
+        Mix::prepare_in(
+            Some(9 * RATE as i64),
+            clips,
+            vec![],
+            Some(snap.clone()),
+            Some(Arc::clone(&solid)),
+            vec![],
+            Settings::default(),
+        )
+        .unwrap()
+    };
+    let probe = mk(vec![a.clone()]);
+    let _ = read_all(&probe, 0, RATE);
+    let lim = probe.kept_bytes();
+    let old = mk(vec![a.clone()]).with_cache_limit(lim);
+    let _ = read_all(&old, 0, RATE);
+    let edited = mk(vec![a, b]).after_edit(&old);
+    assert!(
+        edited.kept_bytes() <= lim,
+        "cache exceeded budget after remap: {} > {lim}",
+        edited.kept_bytes()
+    );
+
+    // Finding 2: 5-minute shot with 1,000 non-overlapping footsteps scans in bounded windows quickly.
+    let long_snap = build_snapshot(
+        json!({
+            "schema": "rendom.scene/1",
+            "name": "sparse_steps",
+            "frame": [320, 180],
+            "seed": 1,
+            "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+            "objects": [
+                {"name": "lamp", "class": "block", "at": [1.0, 2.0, 1.0], "size": [0.2, 0.2, 0.2], "look": "stone"}
+            ],
+            "shots": [{"name": "main", "from": 0.0, "to": 300.0, "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 1.0, 1.4], "vfov": 50.0, "ease": "line"}
+            ]}]
+        }),
+        300.0,
+    );
+    let step_wav = tone(4800, 300.0, 0.2);
+    let sparse_clips: Vec<Clip> = (0..1000)
+        .map(|i| {
+            let mut c = Clip::new(Arc::clone(&step_wav), i * 14_400, "world");
+            c.name = format!("step_{i}");
+            c.place = Some(Placement::point([1.0, 2.0, 0.0], 1.0, 12.0));
+            c
+        })
+        .collect();
+    let sparse_mix = Mix::prepare_in(
+        Some(300 * RATE as i64),
+        sparse_clips,
+        vec![],
+        Some(long_snap),
+        None,
+        vec![],
+        Settings::default(),
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(sparse_mix.omitted().is_empty());
+    assert!(t0.elapsed().as_secs_f32() < 1.0, "sparse omission scan took {:?}", t0.elapsed());
+}
+
+#[test]
+fn scene_sound_settings_round_trip_changes_mixed_samples() {
+    // Finding 4: non-default scene `sound` settings (`wall_gain_db`, `ray_spread_m`, `room_exit_far_m`)
+    // round-trip through Scene -> Settings::from_scene -> Mix and measurably alter the mixed audio.
+    let render_with = |sound_obj: serde_json::Value| {
+        let snap = build_snapshot(
+            json!({
+                "schema": "rendom.scene/1",
+                "name": "settings_test",
+                "frame": [320, 180],
+                "seed": 1,
+                "sound": sound_obj,
+                "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+                "objects": [
+                    {"name": "lamp", "class": "block", "at": [0.0, 3.0, 1.4], "size": [0.1, 0.1, 0.1], "look": "stone"},
+                    {"name": "stick", "class": "block", "at": [0.0, 1.5, 1.4], "size": [0.01, 0.01, 3.0], "look": "stone"}
+                ],
+                "shots": [{"name": "main", "from": 0.0, "to": 1.0, "camera": [
+                    {"at": 0.0, "pos": [0.0, 0.0, 1.4], "target": [0.0, 3.0, 1.4], "vfov": 50.0, "ease": "line"}
+                ]}]
+            }),
+            1.0,
+        );
+        let settings = Settings::from_scene(snap.film().scene.sound.as_ref()).unwrap();
+        let solid = Arc::new(rendom_solid::Solid::prepare(&snap).unwrap());
+        let mut c = Clip::new(tone(RATE, 3000.0, 0.3), 0, "world");
+        c.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0));
+        let m = Mix::prepare_in(
+            Some(RATE as i64),
+            vec![c],
+            vec![],
+            Some(snap),
+            Some(solid),
+            vec![],
+            settings,
+        )
+        .unwrap();
+        let out = read_all(&m, 0, RATE);
+        db(stereo_rms(&out[RATE / 4..]))
+    };
+    let spread_default = render_with(json!({}));
+    let single_ray_heavy_wall = render_with(json!({
+        "ray_spread_m": 0.0,
+        "wall_gain_db": -24.0,
+        "wall_cutoff_hz": 300.0
+    }));
+    assert!(
+        spread_default - single_ray_heavy_wall > 35.0,
+        "non-default scene sound settings must change mixed samples: default={spread_default:.1} dB, override={single_ray_heavy_wall:.1} dB"
+    );
+}
+
+#[test]
 #[ignore = "release timing benchmark: 64 sounds with a moving door, 20 repeats"]
 fn bench_64_sounds_with_moving_door() {
     let end = 4.0;

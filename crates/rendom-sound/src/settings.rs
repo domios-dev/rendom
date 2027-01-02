@@ -1,86 +1,11 @@
-//! Tunable spatial-placement settings, backed by [`rendom_core::Knob`].
+//! Tunable spatial-placement settings, backed by [`rendom_scene::SOUND_KNOBS`].
 
 use rendom_core::{Error, Failure, Knob, Setting};
+pub use rendom_scene::SOUND_KNOBS as KNOBS;
+use rendom_scene::SoundSettings;
 
 /// Sample rate shared with the film mixer.
 pub(crate) const RATE: i64 = 48_000;
-
-/// Hysteresis margin (dB) a newcomer must exceed to displace an already-kept voice at the cap.
-pub(crate) const VOICE_HOLD_DB: f32 = 3.0;
-
-/// Named knobs controlling spatial placement so tools and agents can list, set and read them back.
-pub const KNOBS: &[Knob] = &[
-    Knob::number(
-        "step_ms",
-        "ms",
-        [1.0, 50.0],
-        10.0,
-        "how often sound distance and direction are sampled and smoothed between",
-    ),
-    Knob::number(
-        "cut_smooth_ms",
-        "ms",
-        [1.0, 100.0],
-        20.0,
-        "how long placed sounds take to settle on a new camera after a hard cut",
-    ),
-    Knob::number(
-        "step_strength_power",
-        "",
-        [0.1, 3.0],
-        1.0,
-        "how strongly an event's impact strength scales loudness; 1 is linear",
-    ),
-    Knob::number(
-        "wall_step_ms",
-        "ms",
-        [10.0, 200.0],
-        50.0,
-        "how often wall blocking rays are cast for audible sounds",
-    ),
-    Knob::number(
-        "wall_gain_db",
-        "dB",
-        [-36.0, 0.0],
-        -10.0,
-        "loudness drop when a solid wall stands between sound and ear",
-    ),
-    Knob::number(
-        "wall_cutoff_hz",
-        "Hz",
-        [150.0, 6000.0],
-        750.0,
-        "low-pass cutoff when a solid wall blocks the sound",
-    ),
-    Knob::number(
-        "far_cutoff_hz",
-        "Hz",
-        [1000.0, 20000.0],
-        4500.0,
-        "gentle high-frequency air rolloff near far distance",
-    ),
-    Knob::number(
-        "max_voices",
-        "",
-        [1.0, 256.0],
-        64.0,
-        "maximum placed sounds mixed at once; softest beyond this are omitted",
-    ),
-    Knob::number(
-        "room_smooth_ms",
-        "ms",
-        [10.0, 1000.0],
-        150.0,
-        "how long room reverberation takes to crossfade through a doorway",
-    ),
-    Knob::number(
-        "room_damp_hz",
-        "Hz",
-        [500.0, 16000.0],
-        3500.0,
-        "high-frequency damping inside reverberant rooms",
-    ),
-];
 
 /// Tunable acoustic placement settings, all backed by [`KNOBS`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,8 +18,12 @@ pub struct Settings {
     pub wall_cutoff_hz: f32,
     pub far_cutoff_hz: f32,
     pub max_voices: f32,
+    pub voice_hold_db: f32,
+    pub ray_spread_m: f32,
     pub room_smooth_ms: f32,
     pub room_damp_hz: f32,
+    pub room_exit_near_m: f32,
+    pub room_exit_far_m: f32,
 }
 
 impl Default for Settings {
@@ -108,8 +37,12 @@ impl Default for Settings {
             wall_cutoff_hz: 750.0,
             far_cutoff_hz: 4500.0,
             max_voices: 64.0,
+            voice_hold_db: 3.0,
+            ray_spread_m: 0.5,
             room_smooth_ms: 150.0,
             room_damp_hz: 3500.0,
+            room_exit_near_m: 1.0,
+            room_exit_far_m: 20.0,
         }
     }
 }
@@ -118,6 +51,23 @@ impl Settings {
     /// All placement knobs, with ranges, units and defaults.
     pub fn knobs() -> &'static [Knob] {
         KNOBS
+    }
+
+    /// Resolve validated runtime settings from an optional authored scene `sound` block.
+    pub fn from_scene(authored: Option<&SoundSettings>) -> Result<Self, Error> {
+        let Some(authored) = authored else {
+            return Ok(Self::default());
+        };
+        authored.validate()?;
+        let mut out = Self::default();
+        for knob in KNOBS {
+            let name = knob.name.as_ref();
+            if let Some(val) = authored.value(name) {
+                out.set(name, val)?;
+            }
+        }
+        out.validate()?;
+        Ok(out)
     }
 
     /// List every setting name with its current value.
@@ -131,8 +81,12 @@ impl Settings {
             ("wall_cutoff_hz", self.wall_cutoff_hz),
             ("far_cutoff_hz", self.far_cutoff_hz),
             ("max_voices", self.max_voices),
+            ("voice_hold_db", self.voice_hold_db),
+            ("ray_spread_m", self.ray_spread_m),
             ("room_smooth_ms", self.room_smooth_ms),
             ("room_damp_hz", self.room_damp_hz),
+            ("room_exit_near_m", self.room_exit_near_m),
+            ("room_exit_far_m", self.room_exit_far_m),
         ]
     }
 
@@ -147,8 +101,12 @@ impl Settings {
             "wall_cutoff_hz" => Some(self.wall_cutoff_hz),
             "far_cutoff_hz" => Some(self.far_cutoff_hz),
             "max_voices" => Some(self.max_voices),
+            "voice_hold_db" => Some(self.voice_hold_db),
+            "ray_spread_m" => Some(self.ray_spread_m),
             "room_smooth_ms" => Some(self.room_smooth_ms),
             "room_damp_hz" => Some(self.room_damp_hz),
+            "room_exit_near_m" => Some(self.room_exit_near_m),
+            "room_exit_far_m" => Some(self.room_exit_far_m),
             _ => None,
         }
     }
@@ -179,18 +137,33 @@ impl Settings {
             "wall_cutoff_hz" => self.wall_cutoff_hz = checked,
             "far_cutoff_hz" => self.far_cutoff_hz = checked,
             "max_voices" => self.max_voices = checked,
+            "voice_hold_db" => self.voice_hold_db = checked,
+            "ray_spread_m" => self.ray_spread_m = checked,
             "room_smooth_ms" => self.room_smooth_ms = checked,
             "room_damp_hz" => self.room_damp_hz = checked,
+            "room_exit_near_m" => self.room_exit_near_m = checked,
+            "room_exit_far_m" => self.room_exit_far_m = checked,
             _ => unreachable!(),
         }
         Ok(())
     }
 
-    /// Validate all fields against their knob bounds.
+    /// Validate all fields against their knob bounds and coupled invariants.
     pub fn validate(&self) -> Result<(), Error> {
         let mut checked = *self;
         for (name, value) in self.list() {
             checked.set(name, value)?;
+        }
+        if self.room_exit_far_m <= self.room_exit_near_m {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_setting",
+                format!(
+                    "room_exit_far_m ({}) must be greater than room_exit_near_m ({})",
+                    self.room_exit_far_m, self.room_exit_near_m
+                ),
+                "set room_exit_far_m larger than room_exit_near_m",
+            ));
         }
         Ok(())
     }
@@ -211,6 +184,10 @@ impl Settings {
         (self.max_voices.round() as usize).max(1)
     }
 
+    pub(crate) fn voice_hold_gain(&self) -> f32 {
+        10.0_f32.powf(self.voice_hold_db / 20.0)
+    }
+
     pub(crate) fn room_slew_per_sample(&self) -> f32 {
         let samples = (f64::from(self.room_smooth_ms) * RATE as f64 / 1000.0).max(1.0);
         (1.0 / samples) as f32
@@ -227,10 +204,16 @@ mod tests {
         assert_eq!(Settings::knobs().len(), settings.list().len());
         assert_eq!(settings.get("wall_gain_db"), Some(-10.0));
         assert_eq!(settings.get("wall_cutoff_hz"), Some(750.0));
+        assert_eq!(settings.get("voice_hold_db"), Some(3.0));
+        assert_eq!(settings.get("ray_spread_m"), Some(0.5));
+        assert_eq!(settings.get("room_exit_near_m"), Some(1.0));
+        assert_eq!(settings.get("room_exit_far_m"), Some(20.0));
         settings.set("step_ms", 5.0).unwrap();
         assert_eq!(settings.get("step_ms"), Some(5.0));
         assert!(settings.set("step_ms", 500.0).is_err());
         assert!(settings.set("unknown_knob", 1.0).is_err());
         settings.validate().unwrap();
+        settings.room_exit_far_m = 0.5;
+        assert!(settings.validate().is_err());
     }
 }

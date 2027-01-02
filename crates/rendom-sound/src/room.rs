@@ -66,28 +66,6 @@ impl ReverbState {
         self.silent
     }
 
-    /// Whether two reverb states match within `eps` (used for edit cache convergence
-    /// when continuous beds keep floating-point rounding 1-2 ULPs apart).
-    pub fn approx_eq(&self, other: &Self, eps: f32) -> bool {
-        if self.silent && other.silent {
-            return true;
-        }
-        if self.silent != other.silent || self.pos != other.pos || self.ap_pos != other.ap_pos {
-            return false;
-        }
-        let close = |a: &[f32], b: &[f32]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| (x - y).abs() <= eps)
-        };
-        close(&self.damp, &other.damp)
-            && self
-                .lines
-                .iter()
-                .zip(&other.lines)
-                .all(|(a, b)| close(a, b))
-            && self.ap_l.iter().zip(&other.ap_l).all(|(a, b)| close(a, b))
-            && self.ap_r.iter().zip(&other.ap_r).all(|(a, b)| close(a, b))
-    }
-
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.lines.iter().map(|v| v.len() * 4).sum::<usize>()

@@ -19,7 +19,7 @@ const CAMERA_WISH_KEYS: &[&str] = &["want", "eye_z", "round"];
 
 const ROOT_KEYS: &[&str] = &[
     "schema", "name", "frame", "seed", "speed", "wind", "film", "objects", "models", "groups", "looks",
-    "tracks", "links", "light_zones", "acts", "scripts", "sounds", "buses", "rooms", "shots",
+    "tracks", "links", "light_zones", "acts", "scripts", "sound", "sounds", "buses", "rooms", "shots",
 ];
 const OBJECT_KEYS: &[&str] = &[
     "name",

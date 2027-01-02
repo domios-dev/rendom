@@ -414,6 +414,7 @@ fn range_probe_catches_mid_shot_out_of_frame_on_castle_draft() {
         light_zones: Vec::new(),
         acts: Vec::new(),
         scripts: Vec::new(),
+        sound: None,
         sounds: Vec::new(),
         buses: Vec::new(),
         rooms: Vec::new(),

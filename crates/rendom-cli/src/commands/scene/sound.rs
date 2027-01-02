@@ -6,9 +6,11 @@ use crate::commands::of_output;
 use crate::commands::probe::{SCENE, TIME};
 use crate::commands::words::{Words, of_store};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
-use rendom_core::{Digest, Envelope, Error, Failure, Tick};
+use rendom_core::{Digest, Envelope, Error, Failure, Setting, Tick};
 use rendom_output::{OutputError, OutputErrorCode, write_atomically};
-use rendom_scene::{Bus, Ease, Room, Snapshot, Sound, SoundStart, Track};
+use rendom_scene::{
+    Bus, Ease, Room, SOUND_KNOBS, Snapshot, Sound, SoundSettings, SoundStart, Track,
+};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
 use rendom_sound::place::{FilePicker, InScene, Placement, Settings as PlaceSettings};
@@ -24,6 +26,18 @@ use std::sync::Arc;
 type Answer = Result<(Value, Vec<String>), Error>;
 const NEXT: &str = "rendom guide sound";
 const CHANGE: &[Arg] = &[BY, SCENE, TIME, DRY_RUN, BASE_REV, EXPECT_REV];
+const SETTINGS_ARGS: &[Arg] = &[
+    Arg {
+        required: false,
+        default: "required when changing values",
+        ..BY
+    },
+    SCENE,
+    TIME,
+    DRY_RUN,
+    BASE_REV,
+    EXPECT_REV,
+];
 const OUT: Arg = Arg {
     name: "--out",
     value: "WAV",
@@ -107,12 +121,21 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         &["scene", "sound", "list"],
-        "List authored cues and buses.",
+        "List authored cues, buses, rooms and settings.",
         "rendom scene sound list [--scene FILE]",
         &[SCENE],
         "rendom scene sound list",
-        "the authored cues",
+        "the authored cues and settings",
         list
+    ),
+    command!(
+        &["scene", "sound", "settings"],
+        "List or change acoustic placement settings.",
+        "rendom scene sound settings [KEY=VALUE...] [--by NAME] [--dry-run]",
+        SETTINGS_ARGS,
+        "rendom scene sound settings wall_gain_db=-14 wall_cutoff_hz=600 --by demo",
+        "one revision",
+        sound_settings
     ),
     command!(
         &["scene", "bus", "set"],
@@ -180,28 +203,82 @@ fn rm(rest: &[String]) -> Envelope {
     run(&COMMANDS[2], rest, |words| change(words, "sound rm"))
 }
 
+fn sound_settings(rest: &[String]) -> Envelope {
+    run(&COMMANDS[4], rest, |words| {
+        if words.plain.is_empty() {
+            let (rev, scene) = SceneStore::open(words.scene()).load().map_err(of_store)?;
+            let current = read_sound_settings(words, &scene)?;
+            return Ok((
+                json!({
+                    "rev": rev,
+                    "sound": (!current.is_empty()).then_some(current),
+                    "settings": settings_rows(&current),
+                }),
+                vec![NEXT.into()],
+            ));
+        }
+        let changes = fields(words, &words.plain)?;
+        perform("sound settings", words, true, |scene| {
+            let mut item = scene["sound"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in &changes {
+                if value.is_null() {
+                    item.remove(key);
+                } else {
+                    item.insert(key.clone(), value.clone());
+                }
+            }
+            let updated: SoundSettings = serde_json::from_value(Value::Object(item))
+                .map_err(|why| words.wrong(why.to_string()))?;
+            updated.validate()?;
+            let ops = if updated.is_empty() {
+                vec![SceneOp::Unset {
+                    path: "sound".into(),
+                }]
+            } else {
+                vec![SceneOp::Set {
+                    path: "sound".into(),
+                    value: json!(updated),
+                }]
+            };
+            Ok(Made {
+                ops,
+                of_present: true,
+                more: [("settings".into(), json!(settings_rows(&updated)))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+        })
+    })
+}
+
 fn bus(rest: &[String]) -> Envelope {
-    run(&COMMANDS[4], rest, |words| change(words, "bus set"))
+    run(&COMMANDS[5], rest, |words| change(words, "bus set"))
 }
 
 fn room_set(rest: &[String]) -> Envelope {
-    run(&COMMANDS[5], rest, |words| change(words, "room set"))
+    run(&COMMANDS[6], rest, |words| change(words, "room set"))
 }
 
 fn room_rm(rest: &[String]) -> Envelope {
-    run(&COMMANDS[6], rest, |words| change(words, "room rm"))
+    run(&COMMANDS[7], rest, |words| change(words, "room rm"))
 }
 
 fn list(rest: &[String]) -> Envelope {
     run(&COMMANDS[3], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let (rev, scene) = SceneStore::open(words.scene()).load().map_err(of_store)?;
+        let current = read_sound_settings(words, &scene)?;
         Ok((
             json!({
                 "rev": rev,
                 "sounds": rows(&scene, "sounds"),
                 "buses": rows(&scene, "buses"),
                 "rooms": rows(&scene, "rooms"),
+                "settings": settings_rows(&current),
             }),
             vec![NEXT.into()],
         ))
@@ -209,7 +286,7 @@ fn list(rest: &[String]) -> Envelope {
 }
 
 fn check(rest: &[String]) -> Envelope {
-    run(&COMMANDS[7], rest, |words| {
+    run(&COMMANDS[8], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
@@ -240,7 +317,7 @@ fn check(rest: &[String]) -> Envelope {
 }
 
 fn mix(rest: &[String]) -> Envelope {
-    run(&COMMANDS[8], rest, |words| {
+    run(&COMMANDS[9], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let out = Path::new(
             words
@@ -276,6 +353,38 @@ fn mix(rest: &[String]) -> Envelope {
 
 fn rows<'a>(scene: &'a Value, collection: &str) -> &'a [Value] {
     scene[collection].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn read_sound_settings(words: &Words, scene: &Value) -> Result<SoundSettings, Error> {
+    if scene["sound"].is_null() {
+        return Ok(SoundSettings::default());
+    }
+    serde_json::from_value(scene["sound"].clone()).map_err(|why| words.wrong(why.to_string()))
+}
+
+fn settings_rows(settings: &SoundSettings) -> Vec<Value> {
+    SOUND_KNOBS
+        .iter()
+        .map(|knob| {
+            let name = knob.name.as_ref();
+            let default = match knob.default {
+                Some(Setting::Number(v)) => v,
+                _ => unreachable!("sound knobs are numeric"),
+            };
+            let range = match knob.range {
+                rendom_core::Range::Numbers([min, max]) => json!([min, max]),
+                _ => Value::Null,
+            };
+            json!({
+                "name": name,
+                "value": settings.value(name).unwrap_or(default),
+                "default": default,
+                "unit": knob.unit,
+                "range": range,
+                "about": knob.see,
+            })
+        })
+        .collect()
 }
 
 fn change(words: &Words, verb: &str) -> Answer {
@@ -928,6 +1037,7 @@ pub(crate) fn prepare_with<'s>(
     } else {
         Vec::new()
     };
+    let place_settings = PlaceSettings::from_scene(film.scene.sound.as_ref())?;
     let mix = Mix::prepare_in(
         Some(end),
         clips,
@@ -935,7 +1045,7 @@ pub(crate) fn prepare_with<'s>(
         placed.then(|| snapshot.clone()),
         solid,
         rooms,
-        PlaceSettings::default(),
+        place_settings,
     )
     .map_err(mix_error)?;
     Ok(Prepared {

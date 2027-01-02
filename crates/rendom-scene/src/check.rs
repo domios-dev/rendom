@@ -282,6 +282,11 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
+    if let Some(sound) = &scene.sound
+        && let Err(err) = sound.validate()
+    {
+        errors.push(locate(err, "/sound", "/sound"));
+    }
     for (index, room) in scene.rooms.iter().enumerate() {
         let path = format!("/rooms/{index}");
         match scene.object(room.inside.as_str()) {
