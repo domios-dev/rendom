@@ -113,6 +113,8 @@ pub(crate) struct Core {
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
 static COMPLAINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static TEST_DEVICE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -779,6 +781,7 @@ mod tests {
 
     #[test]
     fn a_failed_opening_leaves_nothing_behind() {
+        let _device = lock(&TEST_DEVICE);
         let options = || DeviceOptions {
             validation: true,
             cache: None,

@@ -1429,6 +1429,7 @@ mod tests {
 
     #[test]
     fn a_rejected_interleaved_list_publishes_neither_images_nor_a_ticket() -> Result<()> {
+        let _device = lock(&crate::device::TEST_DEVICE);
         let gpu = Device::new(crate::DeviceOptions {
             validation: true,
             ..crate::DeviceOptions::default()
