@@ -24,6 +24,8 @@ use rendom_shader::ShaderSource;
 pub(super) const BOUNCE_COLUMNS_BINDING: &str = "bounce_columns";
 const SOFT_SHADOW_SAMPLE_BYTES: u64 = 40;
 const FOLIAGE_COVERAGE_FLAG: u32 = 1 << 4;
+// Keep the full-resolution visibility buffers off for sparse plantings.
+pub(super) const MIN_COMPACT_FOLIAGE_INSTANCES: u32 = 512;
 
 pub(super) struct Light {
     shade: [Kernel; 2],
@@ -78,6 +80,7 @@ pub(super) struct ShadeInputs<'a> {
     pub(super) froxels: &'a air::FroxelOutputs,
     pub(super) foliage: Option<&'a FoliageDraw>,
     pub(super) reflections: ReflectionFrame,
+    pub(super) mirror_air: Option<[BufferId; 2]>,
 }
 
 pub(super) struct Lighting {
@@ -93,12 +96,14 @@ pub(super) struct Lighting {
 pub(super) struct ShadeFeatures {
     pub(super) meshes: bool,
     pub(super) skins: bool,
+    pub(super) patterns: bool,
     pub(super) cuts: bool,
     pub(super) reflections: ReflectionFeatures,
     pub(super) points: bool,
     pub(super) froxel_spot_beams: bool,
     pub(super) light_grid: bool,
     pub(super) foliage: bool,
+    pub(super) compact_receiver_area: bool,
 }
 
 impl Light {
@@ -109,7 +114,8 @@ impl Light {
         batch: &mut ShaderBatch,
     ) -> Result<(), Error> {
         let [shade_primary_tpl, shade_edge_tpl] = Self::shade_templates(shaders, look, features);
-        if look.fast_soft_shadows() {
+        let split = features.compact_receiver_area && look.fast_soft_shadows();
+        if split {
             let primary = shade_primary_tpl.clone().define("AREA_SAMPLE_PASS", 1);
             let edge = shade_edge_tpl.clone().define("AREA_SAMPLE_PASS", 1);
             batch.push(
@@ -122,9 +128,9 @@ impl Light {
             );
         }
         let shade_primary =
-            look.fast_shade_sources(shade_primary_tpl.define("SEPARATE_AREA", 1))?[0].clone();
+            look.fast_shade_sources(shade_primary_tpl.define("SEPARATE_AREA", u32::from(split)))?[0].clone();
         let shade_edge =
-            look.fast_shade_sources(shade_edge_tpl.define("SEPARATE_AREA", 1))?[1].clone();
+            look.fast_shade_sources(shade_edge_tpl.define("SEPARATE_AREA", u32::from(split)))?[1].clone();
 
         batch.push("shade primary", shade_primary);
         batch.push("shade edge", shade_edge);
@@ -165,12 +171,14 @@ impl Light {
         let ShadeFeatures {
             meshes,
             skins,
+            patterns: _,
             cuts,
             reflections,
             points,
             froxel_spot_beams,
             light_grid,
             foliage,
+            ..
         } = features;
         let mut base = shaders
             .engine("fast/shade.slang")
@@ -184,6 +192,12 @@ impl Light {
             .define("SOFT_SHADOWS", u32::from(look.fast_soft_shadows()))
             .define("FROXEL_SPOT_BEAMS", u32::from(froxel_spot_beams))
             .define("USE_LIGHT_GRID", u32::from(light_grid));
+        if reflections.sharp {
+            base = base.define("SHARP_MIRRORS", 1);
+        }
+        if reflections.rules2 {
+            base = base.define("RULES_TWO", 1);
+        }
         if foliage {
             base = base.define("FOLIAGE_COVERAGE", 1);
         }
@@ -217,7 +231,7 @@ impl Light {
     ) -> Self {
         Self {
             shade: [compiled.take("shade primary"), compiled.take("shade edge")],
-            receiver_area: soft_shadows.then(|| {
+            receiver_area: (soft_shadows && features.compact_receiver_area).then(|| {
                 [
                     compiled.take("receiver area primary"),
                     compiled.take("receiver area edge"),
@@ -488,6 +502,7 @@ impl Light {
             froxels,
             foliage,
             reflections,
+            mirror_air,
         } = inputs;
         let FrameData {
             moment,
@@ -643,6 +658,9 @@ impl Light {
                             .write("out_share", share)
                             .write("out_air", air)
                     };
+                    if let Some(camera_air) = mirror_air {
+                        shade = shade.write("mirror_camera_air", camera_air[i]);
+                    }
                 }
                 if reflections.trace {
                     shade = shade

@@ -301,11 +301,10 @@ impl<'a> Fast<'a> {
 
         let mut batch = ShaderBatch::with_capacity(5);
         let surface_sources = Surfaces::sources(&shaders, &look, &geometry, scene, &mut batch)?;
-        let reflection_features = mirrors::ReflectionFeatures {
-            water: surface_sources.has_water(),
-            clear_screen: look.fast_clear_screen(),
-        };
-        geometry.set_skip_unlit(!(reflection_features.water || reflection_features.clear_screen));
+        let reflection_features = mirrors::ReflectionFeatures::for_film(
+            film, surface_sources.has_water(), look.fast_clear_screen(),
+        );
+        geometry.set_skip_unlit(!reflection_features.keeps_unlit());
         let use_light_grid = !scene.light_zones.is_empty();
         // Keep spot-beam shader support independent of the runtime fog toggle.
         let has_spot_beams = scene
@@ -315,12 +314,15 @@ impl<'a> Fast<'a> {
         let shade_features = light::ShadeFeatures {
             meshes: geometry.has_meshes(),
             skins: surface_sources.has_skins,
+            patterns: geometry.has_mesh_patterns(),
             cuts: geometry.has_cuts(),
             reflections: reflection_features,
             points: points.is_some(),
             froxel_spot_beams: has_spot_beams,
             light_grid: use_light_grid,
             foliage: foliage.is_some(),
+            compact_receiver_area: foliage_rows.iter().map(|(first, end)| end - first).sum::<u32>()
+                >= light::MIN_COMPACT_FOLIAGE_INSTANCES,
         };
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),
@@ -338,11 +340,11 @@ impl<'a> Fast<'a> {
         Mirrors::sources(
             &shaders,
             &look,
+            shade_features,
             surface_bounce,
-            use_light_grid,
-            shade_features.meshes,
+            air_features.volumetric,
             &mut batch,
-        );
+        )?;
         Light::shadow_sources(
             &shaders,
             &look,
@@ -695,6 +697,7 @@ impl<'a> Fast<'a> {
                 },
             )?;
             let reflections = self.mirrors.frame(&data);
+            let mirror_air = self.mirrors.air_targets(&mut passes, &data, &surfaces, self.view);
             let air = self.air.frame(&data);
             let params = self.light.shade_params(
                 &data,
@@ -761,6 +764,24 @@ impl<'a> Fast<'a> {
                     froxels: &froxels,
                     foliage: foliage.as_ref(),
                     reflections,
+                    mirror_air,
+                },
+            );
+            self.mirrors.record_mirrors(
+                &mut passes,
+                mirrors::MirrorInputs {
+                    data: &data,
+                    surfaces: &surfaces,
+                    lighting: &lighting,
+                    params: &params,
+                    camera_air: mirror_air,
+                    bounce_columns,
+                    bounce_tints: tints,
+                    light_grid: grid.as_ref(),
+                    view: &view,
+                    foliage: foliage.as_ref(),
+                    froxels: &froxels,
+                    piece_values: &piece_values,
                 },
             );
             {
@@ -773,8 +794,6 @@ impl<'a> Fast<'a> {
                     &view,
                 );
             }
-            self.mirrors
-                .record_mirrors(&mut passes, &data, &surfaces, &lighting, self.view);
             let bloom = self
                 .finish
                 .record_bloom(&mut passes, &data, &lighting, &self.look);

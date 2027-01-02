@@ -24,7 +24,7 @@ void shadeReceiverArea(uint at)
 #if MESHES
     packed_face = face_normals[at];
 #endif
-    receiver_area[at] = receiverAreaLight(h, pixel, k, -ray.way, st.key, has_albedo, need_rim_light, packed_face);
+    receiver_area[at] = receiverAreaLight(h, pixel, k, -ray.way, st.key, has_albedo, need_rim_light, packed_face, 0.0);
 }
 
 [shader("compute")]
