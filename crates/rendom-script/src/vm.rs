@@ -151,6 +151,11 @@ impl Vm {
         Self::with_limits(Limits::for_run(untrusted))
     }
 
+    #[cfg(test)]
+    pub(crate) fn checkpoints(&self) -> u64 {
+        self.lua.app_data_ref::<Budget>().unwrap().steps.get()
+    }
+
     fn with_limits(limits: Limits) -> Result<Self, Error> {
         let lua = Lua::new();
         let init = || -> mlua::Result<()> {

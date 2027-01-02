@@ -88,3 +88,61 @@ moving:stand {from = 1, at = {3,0,0.45}}";
     );
     assert!(run(&vm, "actor('box'):stand { name = 'arrival', from = 1 }").is_ok());
 }
+
+#[test]
+fn one_minute_with_ten_bodies_and_twenty_channels_fits_the_machine_budget() {
+    let mut scene: Json = serde_json::from_str(example("json scene")).unwrap();
+    scene["objects"] = Json::Array(
+        (0..10)
+            .map(|i| {
+                json!({
+                    "name": format!("body{i}"), "class": "block", "look": "blue",
+                    "at": [0, 3 * i, 0.3], "size": [0.6, 0.6, 0.6]
+                })
+            })
+            .collect(),
+    );
+    scene["shots"][0]["to"] = json!(60);
+    scene["shots"][0]["camera"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let scene = Scene::read("scene.json", &scene.to_string()).unwrap();
+    let mut time = FilmTime::read("time.json", example("json time")).unwrap();
+    time.end = Tick::from_seconds(60.0);
+    let draft = Draft::new(SceneId::of(0, &scene, &time), scene, time, Path::new(".")).unwrap();
+    let solid = Solid::prepare_draft(&draft).unwrap();
+    let mut play = Play::new(draft, &solid).unwrap();
+    let mut text = String::new();
+    for i in 0..10 {
+        use std::fmt::Write as _;
+        writeln!(
+            text,
+            "actor('body{i}'):walk_to({{4,{},0.3}}, {{name='walk{i}', from={i}}})",
+            3 * i
+        )
+        .unwrap();
+    }
+    text.push_str(
+        "for i = 1,20 do
+    track('signal' .. i, function(t) return 7 + 2 * wobble(7 * t) end)
+end",
+    );
+    let machine = Vm::new(false).unwrap();
+    machine
+        .film_script(
+            &Source {
+                api: 1,
+                file: "minute.luau",
+                text: &text,
+            },
+            &mut play,
+        )
+        .unwrap();
+    let checkpoints = machine.checkpoints();
+    let snapshot = play.finish().unwrap();
+    let last = snapshot.film().state_at(Tick::from_seconds(59.0)).unwrap();
+    assert_eq!(last.values.len(), 20);
+    assert_eq!(snapshot.strike("walk9.starts").unwrap().seconds(), 9.0);
+    eprintln!("one-minute film used {checkpoints} VM and host checkpoints");
+}
