@@ -39,6 +39,7 @@ pub mod styles;
 
 pub use aim::{Aimed, aimed, key_way};
 pub use bake::first_cells;
+pub use kinds::{authored_track_warnings, block as look_block};
 pub use kinds::{
     DUST, Dust, KINDS, LookKind, SCREEN, Volume, check, dust_of, flat_colour, is_volume_kind,
     knobs, nearest, table, volume_of,

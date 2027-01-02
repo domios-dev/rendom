@@ -1,8 +1,8 @@
 //! Frame sequences shared by the fake and the validating Vulkan example.
 
-use rendom_gpu::backend::{Backend, Command, Input, Screen, Thing, Use};
+use rendom_gpu::backend::{Backend, Command, ConstantBytes, CopyRegion, Draw, Input, MeshBuild, Screen, Thing, Use};
 use rendom_gpu::{
-    BlendMode, CompareOp, Error, Format, GraphicsPipelineDesc, ImageDesc, Memory, Result, Ticket,
+    BlendMode, ClearColor, ColorAttachment, CompareOp, DrawGeometry, Error, Format, GraphicsPipelineDesc, ImageDesc, Memory, Result, Ticket,
 };
 use rendom_shader::{Compiler, ShaderSource, Stage};
 use std::time::{Duration, Instant};
@@ -123,6 +123,8 @@ pub fn frame<B: Backend>(
             corner_count: 3,
             indices: &indices,
             triangles: 1,
+            masked_triangles: 0,
+            build: MeshBuild::Static,
         })
     };
     let shapes = [
@@ -192,11 +194,12 @@ pub fn frame<B: Backend>(
         inputs: &[
             (
                 place_params,
-                Input::Constants(bytemuck::cast_slice(&references))
+                Input::Constants(ConstantBytes::Borrowed(bytemuck::cast_slice(&references)))
             ),
             (place_table, Input::Resource(&table)),
             (place_instances, Input::Resource(&instances)),
         ],
+        from: [0; 3],
         groups: [1; 3],
     })?;
     record!(Command::Wait {
@@ -226,6 +229,7 @@ pub fn frame<B: Backend>(
             (trace_scene, Input::Resource(&scene)),
             (trace_hits, Input::Resource(&hits))
         ],
+        from: [0; 3],
         groups: [1; 3],
     })?;
     record!(Command::Wait {
@@ -234,12 +238,20 @@ pub fn frame<B: Backend>(
         to: Use::ShaderRead
     })?;
     let raster_inputs = [(draw_hits, Input::Resource(&hits))];
-    let draw = || Command::Draw {
+    let geometry = DrawGeometry::Direct {
+        vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0,
+    };
+    let draws = [Draw {
         pipeline: &pipeline,
         inputs: &raster_inputs,
-        color: &color,
+        geometry: &geometry,
+    }];
+    let colors = [ColorAttachment { image: &color, clear: Some(ClearColor::Float([0.0; 4])), store: true }];
+    let draw = || Command::Render {
         size: SIZE,
-        vertices: 3,
+        colors: &colors,
+        depth: None,
+        draws: &draws,
     };
     record!(draw())?;
     record!(Command::Stamp)?;
@@ -280,7 +292,7 @@ pub fn frame<B: Backend>(
                 to: Use::CopyFrom,
             },
         )?;
-        backend.record(list, Command::CopyToBuffer { from: &color, to })
+        backend.record(list, Command::Copy { region: CopyRegion::Whole, from: &color, to })
     };
     let mut pending = Vec::new();
     for (index, pixels) in readings.into_iter().enumerate() {
@@ -314,7 +326,7 @@ pub fn frame<B: Backend>(
                 backend
                     .record(
                         &mut discarded,
-                        Command::CopyToBuffer {
+                        Command::Copy { region: CopyRegion::Whole,
                             from: &color,
                             to: &color,
                         }

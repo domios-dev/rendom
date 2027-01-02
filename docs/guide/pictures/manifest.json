@@ -89,6 +89,12 @@
     "height": 332,
     "width": 187
   },
+  "film-scripts": {
+    "bytes": 40256,
+    "example_sha256": "e62f35c1f78356a835a648a1bb6c5ffd619a15d28d1f7431540fd967ef3101de",
+    "height": 161,
+    "width": 480
+  },
   "finish": {
     "bytes": 61412,
     "example_sha256": "81eea97d60cbc051f151db5ed00c30175022468c2beeed08c3df25449fcfe7b7",

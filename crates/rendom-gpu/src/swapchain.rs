@@ -4,8 +4,9 @@
 //! using triple buffering, per-swapchain-image present semaphores, and automatic resize recreation.
 
 use crate::device::{Core, lock};
+use crate::backend::{Presentation, Raw, Screen};
 use crate::memory::WHOLE;
-use crate::{Device, Error, Fault, Image, Result, Ticket};
+use crate::{Device, Error, Fault, Format, Image, ImageDesc, ImageUsage, Result, Ticket};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
@@ -78,8 +79,8 @@ pub enum Viewport {
 }
 
 /// An opaque, unscaled UI image drawn at client pixel coordinates.
-pub struct Overlay<'a> {
-    pub image: &'a Image,
+pub struct Overlay<'a, I = Image> {
+    pub image: &'a I,
     pub at: (u32, u32),
 }
 
@@ -319,7 +320,7 @@ impl Swapchain {
         let format = choose_format(&formats).ok_or_else(|| {
             Error::new(
                 "gpu.surface",
-                "Window surface reported no supported pixel formats",
+                "Window surface reported no supported colour format",
                 "Ensure the window is open on an active display.",
             )
         })?;
@@ -483,8 +484,14 @@ impl Swapchain {
         let Some(image) = self.lend(window_size)? else {
             return Ok(false);
         };
-        self.show_view(image, src, overlays, viewport, bottom_space, background, None, None::<(bool, fn() -> Option<(Instant, ())>)>)
-            .map(|outcome| matches!(outcome, PresentOutcome::Submitted(_)))
+        let source = Raw::from(src);
+        let images: Vec<_> = overlays.iter().map(|overlay| Raw::from(overlay.image)).collect();
+        let overlays: Vec<_> = overlays.iter().zip(&images)
+            .map(|(overlay, image)| Overlay { image, at: overlay.at }).collect();
+        let after = self.core.tickets.at(self.core.committed.load(Ordering::SeqCst));
+        Screen::show_view(self, image, Presentation {
+            source: &source, overlays: &overlays, viewport, bottom_space, background,
+        }, after)
     }
 
     /// Ask the caller to accept the picture just before handing it to the display.
@@ -502,7 +509,8 @@ impl Swapchain {
         let Some(image) = self.lend(window_size)? else {
             return Ok(PresentOutcome::Hidden);
         };
-        self.show_view(image, src, &[], viewport, bottom_space, background, None, Some((wait_for_blit, accept)))
+        self.encode_show(image, src, &[], viewport, bottom_space, background, None, Some((wait_for_blit, accept)))
+
     }
 
     /// Borrows the next drawable image. A minimized window or an outstanding loan has no image to lend.
@@ -584,11 +592,11 @@ impl Swapchain {
 
     /// Returns a borrowed image to the window with the contents of `src`, after issued work.
     pub fn show(&mut self, image: LentImage, src: &Image, after: Ticket) -> Result<bool> {
-        self.show_view(image, src, &[], Viewport::Fit, 0, [0; 3], Some(after), None::<(bool, fn() -> Option<(Instant, ())>)>)
-            .map(|outcome| matches!(outcome, PresentOutcome::Submitted(_)))
+        Screen::show(self, image, &Raw::from(src), after)
     }
 
-    fn show_view<G>(
+    pub(crate) fn encode_show<G>(
+
         &mut self,
         image: LentImage,
         src: &Image,
@@ -599,8 +607,17 @@ impl Swapchain {
         after: Option<Ticket>,
         check: Option<(bool, impl FnOnce() -> Option<(Instant, G)>)>,
     ) -> Result<PresentOutcome> {
+
         let core = self.core.clone();
         core.alive()?;
+        src.require_usage(ImageUsage::COPY_FROM)?;
+        for overlay in overlays {
+            overlay.image.require_usage(ImageUsage::COPY_FROM)?;
+        }
+        validate_present_formats(
+            (src.name(), src.desc()),
+            overlays.iter().map(|overlay| (overlay.image.name(), overlay.image.desc())),
+        )?;
         let loan = self.loan.as_ref().filter(|loan| {
             loan.token.as_ptr() == Arc::as_ptr(&image.0)
         }).ok_or_else(|| Error::new("gpu.image_loan", "The window did not lend this image", "Borrow a new image from this window."))?;
@@ -639,14 +656,15 @@ impl Swapchain {
 
         let mut queue = lock(&core.queue);
         core.alive()?;
-        if let Some(after) = after {
-            let committed = core.tickets.at(core.committed.load(Ordering::SeqCst));
-            let source = lock(&src.0.touched);
+        let committed = core.tickets.at(core.committed.load(Ordering::SeqCst));
+        let after = after.unwrap_or(committed);
+        if !committed.includes(after) || std::iter::once(src).chain(overlays.iter().map(|overlay| overlay.image)).any(|image| {
+            let source = lock(&image.0.touched);
             let written = core.tickets.at(source.last_image_write);
-            if !committed.includes(after) || !source.filled || !after.includes(written) {
-                return Err(Error::new("gpu.ticket", "The ticket does not cover the picture's last write",
-                    "Give the window the ticket of the submission that drew or copied this picture."));
-            }
+            !source.filled || !after.includes(written)
+        }) {
+            return Err(Error::new("gpu.ticket", "The ticket does not cover every displayed image's last write",
+                "Give the window a ticket that covers the picture and all overlays."));
         }
         let mut sources: Vec<(&Image, crate::memory::Touched)> = Vec::new();
         let pool = self.frames[slot].pool;
@@ -974,6 +992,18 @@ fn choose_extent(caps: &vk::SurfaceCapabilitiesKHR, width: u32, height: u32) -> 
     }
 }
 
+fn validate_present_formats<'a>(
+    source: (&'a str, ImageDesc),
+    overlays: impl IntoIterator<Item = (&'a str, ImageDesc)>,
+) -> Result<()> {
+    // Surface formats accepted by choose_format are single-sampled non-integer colour.
+    let window = ImageDesc::new(1, 1, Format::Rgba8);
+    for (name, desc) in std::iter::once(source).chain(overlays) {
+        desc.require_blit_to(name, window, "window")?;
+    }
+    Ok(())
+}
+
 /// Prefer UNORM sRGB-nonlinear so already-sRGB `R8G8B8A8_UNORM` images blit without double gamma.
 fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let preferred = [
@@ -994,7 +1024,15 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKH
             return Some(*found);
         }
     }
-    formats.first().copied()
+    // The encoder blits non-integer colour and clears the window with float values.
+    formats.iter().copied().find(|format| matches!(
+        format.format,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::A8B8G8R8_UNORM_PACK32 | vk::Format::A8B8G8R8_SRGB_PACK32
+            | vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32
+            | vk::Format::R16G16B16A16_UNORM | vk::Format::R16G16B16A16_SFLOAT
+    ))
 }
 
 fn choose_present_mode(modes: &[vk::PresentModeKHR], uncapped: bool) -> vk::PresentModeKHR {
@@ -1057,6 +1095,29 @@ pub(crate) fn fit_aspect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_refuses_integer_sources_and_overlays() {
+        let color = ImageDesc::new(1, 1, Format::Rgba8);
+        let integer = ImageDesc::new(1, 1, Format::R32Uint);
+        for (src, overlay, refused) in [
+            (integer, color, "source"),
+            (color, integer, "overlay"),
+        ] {
+            let error = validate_present_formats(("source", src), [("overlay", overlay)])
+                .unwrap_err();
+            assert_eq!(error.code, "gpu.blit");
+            assert!(error.message.contains(refused));
+        }
+        validate_present_formats(("source", color), [("overlay", color)]).unwrap();
+        let integer_window = vk::SurfaceFormatKHR::default().format(vk::Format::R32_UINT);
+        let fallback_window = vk::SurfaceFormatKHR::default().format(vk::Format::B8G8R8A8_SRGB);
+        assert!(choose_format(&[integer_window]).is_none());
+        assert_eq!(
+            choose_format(&[integer_window, fallback_window]).unwrap().format,
+            fallback_window.format,
+        );
+    }
 
     #[test]
     fn fit_aspect_preserves_ratio_and_centers() {

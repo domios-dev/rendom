@@ -67,6 +67,19 @@ Additional Step 2 pixel-parity checks (`011f2eb` vs `2369be4`): `one4` f300 `71.
 3. **`casts: false` unlit TLAS explosion:** 1.05M non-casting grass instances inflated TLAS build 14× until `set_skip_unlit` skipped unused unlit TLAS builds.
 4. **Recommendation:** GPU cell/frustum culling + distance LODs (near twigs -> mid clusters -> far impostors/micro-voxels) are required to fit 50k trees + 1M plants inside 16.6 ms at 4K.
 
+### Dense forest shadow micromap spike (AE-251)
+
+One 14,704-triangle spruce on a desktop RTX 4090, driver 617.42, using Vulkan four-state opacity micromaps. The standalone ray-query benchmark used 40 quiet-card observations per variant after one GPU second of warm-up. It compared four 1024 × 1024 binary shadow masks per case.
+
+| Alpha sampling | Plain BLAS GPU ms median / p95 | Micromap GPU ms median / p95 | Shader candidates before → after | Changed mask pixels |
+|---|---:|---:|---:|---:|
+| Base mip | 1.162 / 1.555 | 1.027 / 1.281 | 9.69M → 2.01M | 0 / 4,194,304 |
+| Mixed mips | 1.336 / 1.566 | 1.197 / 1.476 | 9.71M → 3.27M | 0 / 4,194,304 |
+
+The mixed-mip GPU build took 0.113 ms for the micromap and 0.433 ms for its BLAS, versus 0.394 ms for the plain BLAS. The uncompressed allocation grew from 1,031,936 to 2,104,576 bytes per model. The level-four classification accepted 60.9% of micro-triangles as transparent across the tested mips and left the rest unknown. The validation covers binary shadow queries from one model with no authored voxel payload.
+
+Parked. Cutting about two-thirds of shader candidates saved about 10% at the median and 6% at p95, at a cost of about 1 MiB per model and an additional device capability. The separate dense-forest forced-opaque test lowered primary shade from 29.80 to 1.56 ms by letting rays terminate on leaf cards earlier, including where an alpha-tested ray would pass through. That experiment measures a different shadow result, so its saving cannot be attributed to cheaper candidate shading.
+
 ---
 
 ## Part B: Hard Picture Verdicts (1080p `final` vs `fast`, Seen by Eye)

@@ -27,7 +27,6 @@ rendom-cache: rendom-core rendom-files
 rendom-motion: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-scene: rendom-core rendom-kit rendom-motion
 rendom-layout: rendom-core rendom-scene
-rendom-script: rendom-core rendom-layout rendom-store
 rendom-sheet: rendom-core rendom-image rendom-output
 rendom-parts: rendom-core rendom-files rendom-scene rendom-layout
 rendom-letters: rendom-core rendom-files rendom-image
@@ -38,6 +37,7 @@ rendom-model: rendom-core rendom-files rendom-form rendom-mesh
 rendom-brush: rendom-core rendom-files rendom-image rendom-mesh rendom-model
 rendom-geometry: rendom-core rendom-gpu rendom-shader rendom-graph rendom-shading rendom-kit rendom-mesh
 rendom-look: rendom-core rendom-motion rendom-scene rendom-mesh rendom-gpu rendom-shader rendom-graph rendom-shading
+rendom-script: rendom-core rendom-layout rendom-act rendom-look rendom-scene rendom-store
 rendom-dust: rendom-core rendom-gpu rendom-shader rendom-graph
 rendom-sim: rendom-core rendom-scene rendom-motion rendom-cache rendom-gpu rendom-shader rendom-graph
 rendom-render: rendom-core rendom-kit rendom-scene rendom-motion rendom-cache rendom-sim rendom-geometry rendom-letters rendom-mesh rendom-look rendom-dust rendom-gpu rendom-shader rendom-graph rendom-image rendom-output
@@ -80,6 +80,9 @@ rendom-cli: rendom-core rendom-script rendom-act rendom-sound rendom-speaker ren
 - **GPU-free tests:** `core`, `motion` (without feature `gpu`), `scene`, `cache`, `layout`, `clock`, `store` and `sheet` require neither GPU nor Slang.
 - `rendom-scene` never depends on `rendom-render` (cannot know render quality).
 - One Vulkan `Device` per process; **no global lock restricts the GPU to one process.**
+- Scene preparation uses the compile-time platform implementation of `rendom_gpu::Device` and the same public buffer, image and kernel names on each platform. The backend supplies that interface without per-command dynamic dispatch.
+- The production graph runner records through `Backend`. Its device, command lists, submission and allocation still use Vulkan types, and resource imports and slot resolution use those concrete handles and reflection order. Vulkan tracks dependencies for production graphs. The shared fake backend tests the frame command contract directly. A backend-independent runner and explicit graph waits are the next step.
+- [How to write a backend](backend-guide.md) gives the port order, command contract and Air parity checks.
 
 ## 2. Conventions
 

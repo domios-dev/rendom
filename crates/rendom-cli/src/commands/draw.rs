@@ -76,9 +76,9 @@ pub fn resolve_quality(name: Option<&str>, samples: Option<u32>) -> Result<Quali
     Ok(q)
 }
 
-/// Creates a shared Vulkan device for a sheet or comparison command.
+/// Plans and opens the graphics device shared by sheet and comparison commands.
 pub fn open_gpu() -> Result<Device, Error> {
-    Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)
+    rendom_render::open_device(DeviceOptions::default())
 }
 
 /// Renders `frames` of `scene` on `gpu`, checks each for NaN/Inf, and converts the colour layer
@@ -92,11 +92,19 @@ pub fn render_frames(
     quality: &Quality,
     frames: &[u32],
 ) -> Result<Vec<Frame>, Error> {
-    if let Some(err) = Error::all(scene.check_time(time)) {
-        return Err(err);
-    }
     let snapshot = crate::load::snapshot(scene, time, folder, None)?;
-    let film = snapshot.film();
+    render_ready_frames(gpu, snapshot.film(), scene_path, quality, frames)
+}
+
+/// Draws a set of frames from the snapshot that resolved their moments.
+pub fn render_ready_frames(
+    gpu: &Device,
+    film: rendom_scene::Film<'_>,
+    scene_path: &Path,
+    quality: &Quality,
+    frames: &[u32],
+) -> Result<Vec<Frame>, Error> {
+    let (scene, time, folder) = (film.scene, film.time, film.folder);
     let intervals = load::frame_tick_intervals(scene, time, frames.iter().copied());
     let mut renderer = rendom_render::with_moment_ticks(&intervals, || Renderer::new(gpu, film, quality))?;
     for note in renderer.notes() {

@@ -44,8 +44,8 @@ enum OwnStarted {
 impl<'a> Renderer<'a> {
     /// Compiles the shaders this quality needs, and no others, and uploads the pieces.
     pub fn new(gpu: &Device, film: Film<'a>, quality: &'a Quality) -> Result<Self, Error> {
-        match quality.way {
-            Way::Full => Self::with(gpu, film, quality, Parts::simple),
+        match crate::plan::select(gpu, quality.way)? {
+            Way::Full => Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, Parts::simple)?)))),
             Way::Clay | Way::Raw => Ok(Self(Own::Clay(Box::new(Clay::new(gpu, film, quality)?)))),
             Way::Fast => Ok(Self(Own::Fast(Box::new(Fast::new(gpu, film, quality)?)))),
         }
@@ -59,7 +59,7 @@ impl<'a> Renderer<'a> {
         quality: &'a Quality,
         cache: &mut Cache,
     ) -> Result<Self, Error> {
-        match quality.way {
+        match crate::plan::select(gpu, quality.way)? {
             Way::Full => Ok(Self(Own::Full(Box::new(Full::with_cache(
                 gpu,
                 film,
@@ -154,6 +154,7 @@ impl<'a> Renderer<'a> {
         quality: &'a Quality,
         parts: impl FnOnce(&mut Shaders, &World, Film<'a>) -> Result<Parts<'a>, Error>,
     ) -> Result<Self, Error> {
+        crate::plan::select(gpu, Way::Full)?;
         Ok(Self(Own::Full(Box::new(Full::with(gpu, film, quality, parts)?))))
     }
 

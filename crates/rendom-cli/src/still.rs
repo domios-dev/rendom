@@ -133,7 +133,7 @@ impl Kept {
         if let Some(gpu) = &self.gpu {
             return Ok(gpu.clone());
         }
-        let gpu = Device::new(DeviceOptions::default()).map_err(rendom_render::error::of_card)?;
+        let gpu = rendom_render::open_device(DeviceOptions::default())?;
         let info = gpu.info();
         self.log("gpu", format!("{}, driver {}", info.name, info.driver));
         self.gpu = Some(gpu.clone());

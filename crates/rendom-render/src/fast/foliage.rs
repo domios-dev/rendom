@@ -542,7 +542,7 @@ pub(super) struct FoliageDraw {
 }
 
 impl FoliageDraw {
-    pub(super) fn bind_shade_depth<'g, 'k>(&self, shade: Bind<'g, 'k>) -> Bind<'g, 'k> {
+    pub(super) fn bind_depth<'g, 'k>(&self, shade: Bind<'g, 'k>) -> Bind<'g, 'k> {
         shade
             .constants("foliage_cam", &self.cam)
             .read("foliage_depth", self.fol_depth)

@@ -188,13 +188,12 @@ pub struct Shader {
     /// File and entry point, for people.
     pub name: String,
     pub entry: String,
-    #[doc(hidden)]
-    pub spirv: Arc<[u32]>,
+    pub(crate) spirv: Arc<[u32]>,
     target: Target,
     pub layout: Layout,
     /// Large tables of constants that the kernel brings along; they are no input anybody has to give.
     pub tables: Option<Arc<Tables>>,
-    /// SHA-256 of the SPIR-V, the numbers of the tables included.
+    /// SHA-256 of the target binary, the numbers of the tables included.
     pub hash: String,
     /// Every file it was made of: those on disk, and those of the engine ([`crate::engine_name`]).
     /// [`crate::read_file`] gives the text of both.
@@ -329,6 +328,7 @@ impl Compiler {
             ]
             .into_iter()
             .chain(self.target.cache_parts())
+            .chain([self.target.constants().as_bytes()])
             .chain(dirs)
             .chain(defines)
             .chain(theirs)
@@ -369,7 +369,9 @@ impl Compiler {
         let mut turn = None;
         if let Some(dir) = &self.cache {
             for _ in 0..2 {
-                if let Some((v, spirv)) = cache::find(dir, &request, |p| read(&places.long(p)).map(digest)) {
+                if let Some((v, binary)) = cache::find(dir, self.target, &request, |p| read(&places.long(p)).map(digest))
+                    && let Some(spirv) = self.target.cached_words(&binary)
+                {
                     let v = v.map_paths(|path| places.long(path));
                     seen.clone_from(&v.files);
                     return Ok(Shader::new(self.target, s, spirv, v, true, start, &mut read));
@@ -440,13 +442,14 @@ impl Compiler {
             .collect();
         let mut version = Version {
             files: seen.clone(),
-            spirv: cache::hash([&bytes[..]]),
+            binary: cache::hash([&bytes[..]]),
             layout,
             warnings,
         };
         if let Some(dir) = &self.cache
             && let Err(e) = cache::store(
                 dir,
+                self.target,
                 &request,
                 &version.clone().map_paths(|path| places.short(path)),
                 &bytes,
@@ -555,9 +558,9 @@ impl Shader {
                     let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
                     (spirv, cache::hash([&bytes[..]]), found.unset)
                 }
-                None => (spirv, v.spirv, found.unset),
+                None => (spirv, v.binary, found.unset),
             },
-            None => (spirv, v.spirv, vec![]),
+            None => (spirv, v.binary, vec![]),
         };
         let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
             Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([hash.as_bytes(), b"tables 1"])),

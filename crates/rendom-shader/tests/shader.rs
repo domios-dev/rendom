@@ -242,8 +242,8 @@ fn the_cache_knows_what_a_shader_is_made_of() {
     let again = c.compile(&film).unwrap();
     assert!(!first.from_cache && again.from_cache);
     assert_eq!(
-        (&first.spirv, &first.layout, &first.hash),
-        (&again.spirv, &again.layout, &again.hash)
+        (first.binary(Target::default()).unwrap(), &first.layout, &first.hash),
+        (again.binary(Target::default()).unwrap(), &again.layout, &again.hash)
     );
     assert_eq!(first.files, again.files);
 
