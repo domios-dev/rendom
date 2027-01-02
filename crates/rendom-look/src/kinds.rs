@@ -997,6 +997,17 @@ pub fn check(scene: &Scene) -> Vec<Error> {
 
 /// Authored tracks with a qualified name outside the scene's known targets.
 pub fn authored_track_warnings(scene: &Scene) -> Vec<Error> {
+    // Film shaders can give their own meanings to channels.
+    let custom = scene.film.distance.is_some()
+        || scene.film.light.is_some()
+        || scene.film.air.is_some()
+        || scene.film.picture_file().is_some()
+        || !scene.film.operators.is_empty()
+        || !scene.film.shapes.is_empty()
+        || scene.looks.values().any(|look| look.surface.is_some());
+    if custom {
+        return Vec::new();
+    }
     let known: Vec<_> = scene.looks.keys().map(Name::as_str)
         .chain(scene.objects.iter().chain(scene.model_objects()).map(|object| object.name.as_str()))
         .collect();
