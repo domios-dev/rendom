@@ -63,6 +63,7 @@ struct Roll {
 struct Shoe {
     idle: Roll,
     stance: Vec<Roll>,
+    sole_outline: [Vec3; 4],
 }
 
 impl Shoe {
@@ -298,6 +299,20 @@ impl Walker {
             let probe = ShoeProbe::new(&skeleton, leg, rig.forward).ok_or_else(missing)?;
             let ankle = leg.chain[2];
             let idle = probe.sample(&skeleton, ankle, stand, 0.0, false);
+            let neutral = probe.skin.skin(&skeleton.bones_at(stand, 0.0, false));
+            let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for p in neutral.places {
+                for axis in 0..3 {
+                    low[axis] = low[axis].min(p[axis]);
+                    high[axis] = high[axis].max(p[axis]);
+                }
+            }
+            let sole_outline = [
+                [low[0] - 0.01, low[1] - 0.025, low[2]],
+                [low[0] - 0.01, high[1] + 0.025, low[2]],
+                [high[0] + 0.01, low[1] - 0.025, low[2]],
+                [high[0] + 0.01, high[1] + 0.025, low[2]],
+            ];
             let contact = &gait.contacts[side][0];
             let count = ((contact.lifts - contact.lands) * 120.0).ceil().max(1.0) as usize;
             let stance = (0..=count)
@@ -307,7 +322,11 @@ impl Walker {
                     probe.sample(&skeleton, ankle, walk, t, true)
                 })
                 .collect();
-            Ok::<_, Error>(Shoe { idle, stance })
+            Ok::<_, Error>(Shoe {
+                idle,
+                stance,
+                sole_outline,
+            })
         };
         let shoes = [shoe(0)?, shoe(1)?];
         let stand_ankles = shoes.each_ref().map(|shoe| shoe.idle.ankle);
@@ -415,7 +434,7 @@ impl Walker {
             let offsets: &[f32] = if initial {
                 &[0.0]
             } else {
-                &[0.0, 0.055, -0.055, 0.11, -0.11]
+                &[0.0, 0.055, -0.055, 0.11, -0.11, 0.16, -0.16]
             };
             for &offset in offsets {
                 let position = |point: Vec3| {
@@ -425,26 +444,21 @@ impl Walker {
                         flat[2].max(initial_ground),
                     ]
                 };
-                let probe = [flat, heel, ball].map(|point| ground(position(point), 0.30, 0.45));
-                let [centre, heel_hit, ball_hit] = probe;
-                let [Some(centre), Some(heel_hit), Some(ball_hit)] =
-                    [centre?, heel_hit?, ball_hit?]
-                else {
+                let Some(centre) = ground(position(flat), 0.30, 0.45)? else {
                     continue;
                 };
-                let (low, mut high) = [centre.clone(), heel_hit, ball_hit].into_iter().fold(
-                    (centre.place[2], centre),
-                    |(low, high), hit| {
-                        (
-                            low.min(hit.place[2]),
-                            if hit.place[2] > high.place[2] {
-                                hit
-                            } else {
-                                high
-                            },
-                        )
-                    },
-                );
+                let (mut low, mut high) = (centre.place[2], centre);
+                for patch in [heel, ball]
+                    .into_iter()
+                    .chain(self.shoes[foot].sole_outline.map(world_patch))
+                {
+                    if let Some(hit) = ground(position(patch), 0.30, 0.45)? {
+                        low = low.min(hit.place[2]);
+                        if hit.place[2] > high.place[2] {
+                            high = hit;
+                        }
+                    }
+                }
                 let uneven = high.place[2] - low;
                 let xy = position(flat);
                 if high.up[2] > 0.6 {
@@ -666,10 +680,10 @@ impl Footwork {
             let offset = |span: f32| (span * span - across).max(0.0).sqrt() - delta[2];
             let longest = (length(sub(hip, knee)) + length(sub(knee, ankle))) * 0.996;
             let (_, moving, u) = swing(&self.legs[i].1, at);
-            if moving.is_none() {
-                reach = reach.min(offset(longest));
+            let support = moving.map_or(1.0, |_| 1.0 - ease(u.min(1.0 - u) / 0.10));
+            if support > 0.0 {
+                reach = reach.min(offset(longest) + (1.0 - support) * 0.12);
             }
-            let support = moving.map_or(1.0, |_| 0.0);
             height += support * offset(length(sub(hip, ankle)));
             share += support;
         }
