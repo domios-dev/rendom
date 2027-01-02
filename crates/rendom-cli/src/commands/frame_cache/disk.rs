@@ -306,26 +306,10 @@ impl Disk {
     }
 
     pub fn write(&self, scene: Digest, key: Digest, kind: Kind, raster: &Raster) -> io::Result<()> {
-        self.write_with_space(scene, key, kind, raster, true, |path| {
-            fs2::available_space(path)
-        })
+        self.write_with_space(scene, key, kind, raster, true, real_free_space)
     }
 
-    pub(crate) fn write_playback(
-        &self,
-        scene: Digest,
-        key: Digest,
-        kind: Kind,
-        raster: &Raster,
-    ) -> io::Result<()> {
-        // Playback entries are regenerable. Publish a complete file atomically
-        // and let the OS flush it instead of forcing the volume on window close.
-        self.write_with_space(scene, key, kind, raster, false, |path| {
-            fs2::available_space(path)
-        })
-    }
-
-    fn write_with_space(
+    pub(crate) fn write_with_space(
         &self,
         scene: Digest,
         key: Digest,
@@ -412,6 +396,16 @@ impl Disk {
         }
         result
     }
+}
+
+pub(crate) fn real_free_space(path: &Path) -> io::Result<u64> {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("RENDOM_TEST_FREE_SPACE_BYTES")
+        && let Ok(bytes) = raw.parse::<u64>()
+    {
+        return Ok(bytes);
+    }
+    fs2::available_space(path)
 }
 
 fn available_space_near(path: &Path) -> Option<u64> {

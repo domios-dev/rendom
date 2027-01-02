@@ -1,7 +1,9 @@
-use super::disk::{Disk, Inventory, Kind};
+use super::disk::{Disk, Inventory, Kind, real_free_space};
 use super::raster::{Pixels, Raster};
 use rendom_core::Digest;
 use rendom_image::{ColorSpace, Frame, PixelFormat};
+use std::io;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -134,7 +136,17 @@ pub struct Writer {
 
 impl Writer {
     pub fn start(disk: Disk, scene: Digest, shot_buffer: u64) -> Option<Self> {
-        Self::with_budget(disk, scene, shot_buffer, None)
+        Self::with_budget(disk, scene, shot_buffer, None, real_free_space)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_space(
+        disk: Disk,
+        scene: Digest,
+        shot_buffer: u64,
+        free_space: fn(&Path) -> io::Result<u64>,
+    ) -> Option<Self> {
+        Self::with_budget(disk, scene, shot_buffer, None, free_space)
     }
 
     /// Bound the backlog across all scene revisions. A queued thumbnail
@@ -145,7 +157,7 @@ impl Writer {
         shot_buffer: u64,
         pending: Arc<Mutex<Pending>>,
     ) -> Option<Self> {
-        Self::with_budget(disk, scene, shot_buffer, Some(pending))
+        Self::with_budget(disk, scene, shot_buffer, Some(pending), real_free_space)
     }
 
     fn with_budget(
@@ -153,6 +165,7 @@ impl Writer {
         scene: Digest,
         shot_buffer: u64,
         pending: Option<Arc<Mutex<Pending>>>,
+        free_space: fn(&Path) -> io::Result<u64>,
     ) -> Option<Self> {
         if disk.limit == 0 {
             return None;
@@ -161,15 +174,14 @@ impl Writer {
         let (send, jobs) = mpsc::channel::<Queued>();
         let (report, inventory) = mpsc::sync_channel(1);
         let interactive = pending.is_some();
+        let sync_to_disk = !interactive;
         let pending = pending.unwrap_or_default();
         let queued = Arc::clone(&pending);
         let thread = thread::Builder::new()
             .name("rendom frame cache disk".into())
             .spawn(move || {
-                let write = if interactive {
-                    Disk::write_playback
-                } else {
-                    Disk::write
+                let write = |disk: &Disk, scene, key, kind, raster: &Raster| {
+                    disk.write_with_space(scene, key, kind, raster, sync_to_disk, free_space)
                 };
                 while let Ok(Queued {
                     bytes,

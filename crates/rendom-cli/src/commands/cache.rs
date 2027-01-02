@@ -434,7 +434,8 @@ mod tests {
         };
         let scene_id = Digest::of(b"scene-path");
         let original = Raster::new([2, 1], Pixels::Rgba8, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
-        disk.write(scene_id, base_key, Kind::Quick, &original).unwrap();
+        disk.write_with_space(scene_id, base_key, Kind::Quick, &original, true, ample)
+            .unwrap();
         let edited_key = key_for(&base_scene, &base_time, &other_shaders, &base_quality, View::Film, ENGINE, 0);
         assert!(disk.read(scene_id, edited_key, Kind::Quick).is_none());
         let undo_key = key_for(&base_scene, &base_time, &base_shaders, &base_quality, View::Film, ENGINE, 0);
@@ -492,7 +493,7 @@ mod tests {
         .unwrap();
         let frame = Frame::from_color(FrameMetadata::new(0), image).unwrap();
 
-        let writer = Writer::start(disk.clone(), scene, 1024 * 1024).unwrap();
+        let writer = Writer::start_with_space(disk.clone(), scene, 1024 * 1024, ample).unwrap();
         let publisher = writer.publisher();
         publisher.film_png(&drawn::kept(&key), &frame);
         let mut wrong_engine = other_key.0.to_vec();
@@ -519,5 +520,9 @@ mod tests {
         assert!(inv.contains(key, Kind::Final));
         assert!(inv.contains(key, Kind::Preview));
         assert_eq!(MIN_FREE, 40_000_000_000);
+    }
+
+    fn ample(_: &std::path::Path) -> std::io::Result<u64> {
+        Ok(MIN_FREE + 1024 * 1024)
     }
 }
