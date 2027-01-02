@@ -32,7 +32,7 @@ pub const COMMANDS: &[Command] = &[
         args: CHANGE_ARGS,
         needs_gpu: false,
         example: Example {
-            command: "rendom scene act add to_lamp box walk_to lamp from=1 stop=0.9 --by anna",
+            command: "rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna",
             needs_gpu: false,
             expect: "one scene revision",
         },
@@ -64,7 +64,7 @@ pub const COMMANDS: &[Command] = &[
         args: CHANGE_ARGS,
         needs_gpu: false,
         example: Example {
-            command: "rendom scene act rm settled --by anna --dry-run",
+            command: "rendom scene act rm to_lamp --by anna --dry-run",
             needs_gpu: false,
             expect: "a proposed removal",
         },

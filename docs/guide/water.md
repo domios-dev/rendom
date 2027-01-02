@@ -4,11 +4,15 @@ Give a pool a moving surface, then ask for its height, normal and depth anywhere
 
 ## Example
 
+```text pool.txt
+add pool class=block size=[2,2,1] on=ground build.kind=water build.waves=0.1 build.length=1 build.wind=0
+set looks.teal.kind material.plain looks.teal.values.colour [0.03,0.24,0.26] pool.look teal
+set frame [960,540] s1.camera.0.pos [3,-4,3] s1.camera.0.target [0,0,0.3]
+```
+
 ```sh gpu
 rendom scene new --name water_demo --by a
-rendom scene add pool class=block size=[2,2,1] on=ground build='{"kind":"water","waves":0.1,"length":1,"wind":0}' --by a
-rendom scene set looks.teal '{"kind":"material.plain","values":{"colour":[0.03,0.24,0.26]}}' pool.look teal --by a
-rendom scene set frame '[960,540]' s1.camera.0.pos '[3,-4,3]' s1.camera.0.target '[0,0,0.3]' --by a
+rendom scene apply pool.txt --by a
 rendom frame --at 1 --quality fast --out out/water.png
 ```
 
