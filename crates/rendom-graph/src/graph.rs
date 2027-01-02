@@ -2,7 +2,7 @@ use rendom_gpu::{
     Accel, Buffer, ClearColor, Device, DrawGeometry, Error, Filter, GraphicsPipeline, Image, ImageDesc, Kernel,
     Result,
 };
-use rendom_gpu::backend::{Backend, GraphBackend, Slot, Use as GpuUse};
+use rendom_gpu::backend::{Backend, CopyRegion, GraphBackend, Slot, Use as GpuUse};
 use rendom_shader::ParamKind;
 use std::panic::Location;
 use std::sync::Arc;
@@ -166,6 +166,7 @@ pub(crate) enum Work<R> {
     Copy {
         from: Id,
         to: Id,
+        region: CopyRegion,
     },
     ReadBack {
         from: Id,
@@ -664,14 +665,38 @@ impl Graph {
     /// Copies buffer to buffer, image to buffer, or buffer to image.
     #[track_caller]
     pub fn copy(&mut self, from: impl Into<Id>, to: impl Into<Id>) {
-        let (from, to) = (from.into(), to.into());
+        self.copy_region(from.into(), to.into(), CopyRegion::Whole, Location::caller());
+    }
+
+    /// Copies the first `bytes` from staging into the destination buffer.
+    /// The copied prefix is the new payload. A zero-byte copy declares no work.
+    #[track_caller]
+    pub fn copy_buffer_prefix(&mut self, from: BufferId, to: BufferId, bytes: u64) {
+        if bytes != 0 {
+            self.copy_region(
+                from.0,
+                to.0,
+                CopyRegion::Bytes { source: 0, destination: 0, size: bytes },
+                Location::caller(),
+            );
+        }
+    }
+
+    fn copy_region(
+        &mut self,
+        from: Id,
+        to: Id,
+        region: CopyRegion,
+        place: &'static Location<'static>,
+    ) {
         self.push(
             "copy",
-            Work::Copy { from, to },
+            Work::Copy { from, to, region },
             vec![(from, Use::Read, GpuUse::CopyFrom), (to, Use::Write, GpuUse::CopyTo)],
-            Location::caller(),
+            place,
         );
     }
+
     /// Asks for a buffer or an image in main memory. The bytes are in the finished frame, and only there.
     #[track_caller]
     pub fn read_back(&mut self, from: impl Into<Id>) -> Readback {

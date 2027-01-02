@@ -226,7 +226,7 @@ fn prepared(gpu: &Device, fake: &Fake, native: Graph) -> GraphData<usize> {
                 Work::Fill { buffer, value } => Work::Fill { buffer, value },
                 Work::Clear { image, colour } => Work::Clear { image, colour },
                 Work::Upload { buffer, bytes } => Work::Upload { buffer, bytes },
-                Work::Copy { from, to } => Work::Copy { from, to },
+                Work::Copy { from, to, region } => Work::Copy { from, to, region },
                 Work::ReadBack { from, index } => Work::ReadBack { from, index },
             };
             Pass {

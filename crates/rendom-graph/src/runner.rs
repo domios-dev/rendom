@@ -831,7 +831,7 @@ impl<B: GraphBackend> BackendRunner<B> {
                     to: buffer(*id)?, offset: 0, bytes,
                 })?;
             }
-            Work::Copy { from, to } => {
+            Work::Copy { from, to, region } => {
                 let src = find(*from)?;
                 let dst = find(*to)?;
                 match (self.gpu.allocation(src), self.gpu.allocation(dst)) {
@@ -840,7 +840,7 @@ impl<B: GraphBackend> BackendRunner<B> {
                     _ => return Err(kind_error(&self.gpu, g, *to)),
                 }
                 self.gpu.record(c, Command::Copy {
-                    from: src, to: dst, region: CopyRegion::Whole,
+                    from: src, to: dst, region: *region,
                 })?;
             }
             Work::ReadBack { from, index } => {

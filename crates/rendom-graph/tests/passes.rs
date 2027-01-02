@@ -362,6 +362,53 @@ Texture2D<float4> small; SamplerState smooth; RWTexture2D<float4> big;
 }
 
 #[test]
+fn a_staging_prefix_copy_uses_its_length_and_waits_for_the_earlier_reader() {
+    let (_one, gpu) = gpu();
+    let source = gpu.buffer("staging", 16, Memory::Upload).unwrap();
+    source.write(0, &[1u32, 2, 3, 4]).unwrap();
+    let next = gpu.buffer("later staging", 16, Memory::Upload).unwrap();
+    next.write(0, &[7u32, 8, 9, 10]).unwrap();
+    let empty = gpu.buffer("unused staging", 16, Memory::Upload).unwrap();
+    let destination = gpu.buffer("selected data", 16, Memory::Device).unwrap();
+    let mut runner = Runner::new(gpu);
+
+    // Learn the simple passes so the two starts can submit without draining.
+    let mut warm = Graph::new("warm copy and readback");
+    let staged = warm.buffer(&source);
+    let dst = warm.buffer(&destination);
+    warm.fill(dst, 99);
+    warm.copy_buffer_prefix(staged, dst, 8);
+    warm.read_back(dst);
+    runner.run(warm).unwrap();
+    let mut first = Graph::new("selected prefix");
+    let staged = first.buffer(&source);
+    let dst = first.buffer(&destination);
+    first.fill(dst, 99);
+    first.copy_buffer_prefix(staged, dst, 8);
+    let back = first.read_back(dst);
+    let pending = runner.start(first).unwrap();
+
+    let mut later = Graph::new("overwrite after the earlier read");
+    let staged = later.buffer(&next);
+    let unused = later.buffer(&empty);
+    let dst = later.buffer(&destination);
+    later.copy_buffer_prefix(staged, dst, 4);
+    later.copy_buffer_prefix(unused, dst, 0);
+    let after = later.read_back(dst);
+    let following = runner.start(later).unwrap();
+
+    assert_eq!(runner.finish(pending).unwrap().values::<u32>(back).unwrap(), [1, 2, 99, 99]);
+    assert_eq!(runner.finish(following).unwrap().values::<u32>(after).unwrap(), [7, 2, 99, 99]);
+
+    let mut too_long = Graph::new("staging prefix outside the source");
+    let src = too_long.buffer(&source);
+    let large = gpu.buffer("large destination", 32, Memory::Device).unwrap();
+    let dst = too_long.buffer(&large);
+    too_long.copy_buffer_prefix(src, dst, 20);
+    assert_eq!(runner.start(too_long).err().unwrap().code, "gpu.buffer_size");
+}
+
+#[test]
 fn validation_runs_a_pass_with_a_storage_only_temporary_image() {
     let (_one, gpu) = gpu();
     let k = kernel(r#"
