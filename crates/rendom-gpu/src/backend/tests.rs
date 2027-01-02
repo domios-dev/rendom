@@ -61,30 +61,32 @@ impl Resource {
                 | Use::BuildInput
                 | Use::ShaderRead
                 | Use::ShaderWrite
+                | Use::ShaderUpdate
                 | Use::Index
                 | Use::Indirect
                 | Use::CopyFrom
                 | Use::CopyTo,
             ) => true,
-            (Kind::Image(desc), Use::Color) => {
+            (Kind::Image(desc), Use::Color | Use::ColorLoad) => {
                 !desc.format.is_depth() && desc.usage().contains(ImageUsage::ATTACHMENT)
             }
-            (Kind::Image(desc), Use::Depth) => {
+            (Kind::Image(desc), Use::Depth | Use::DepthLoad) => {
                 desc.format.is_depth() && desc.usage().contains(ImageUsage::ATTACHMENT)
             }
             (Kind::Image(desc), Use::ShaderRead) => desc.usage().contains(ImageUsage::SAMPLED),
-            (Kind::Image(desc), Use::ShaderWrite) => desc.usage().contains(ImageUsage::STORAGE),
+            (Kind::Image(desc), Use::ShaderWrite | Use::ShaderUpdate) => desc.usage().contains(ImageUsage::STORAGE),
             (Kind::Image(desc), Use::CopyFrom) => desc.usage().contains(ImageUsage::COPY_FROM),
             (Kind::Image(desc), Use::CopyTo) => desc.usage().contains(ImageUsage::COPY_TO),
             (
                 Kind::Mesh(..) | Kind::PackedMesh(_) | Kind::Scene(..),
-                Use::BuildInput | Use::BuildOutput | Use::ShaderRead,
+                Use::BuildInput | Use::BuildOutput | Use::BuildUpdate | Use::ShaderRead,
             ) => true,
             (
                 Kind::Instances(_),
                 Use::BuildInput
                 | Use::ShaderRead
                 | Use::ShaderWrite
+                | Use::ShaderUpdate
                 | Use::CopyFrom
                 | Use::CopyTo
                 | Use::Upload,
@@ -265,7 +267,12 @@ impl GraphBackend for Fake {
         // applies physical writes at submit, including earlier uses in this list.
     }
 
-    fn is_shared(&self, _: &usize) -> bool { false }
+    fn is_shared(&self, raw: &usize) -> bool {
+        let state = lock(&self.state);
+        resource(&state.resources, *raw).is_ok_and(|r| {
+            r.last_use.is_some_and(|ticket| !self.queue.at(state.done).includes(ticket))
+        })
+    }
 
     fn reuse_buffer(&self, raw: &usize, request: BufferRequest) -> bool {
         let state = lock(&self.state);
@@ -323,37 +330,49 @@ fn shader_actions(
             return Err(fault("fake.binding"));
         }
         match (kind, input) {
-            (ParamKind::Buffer { writable, .. }, Input::Resource(id)) => {
+            (ParamKind::Buffer { writable, .. }, Input::Resource(id) | Input::Update(id)) => {
                 let r = resource(resources, **id)?;
+                let update = matches!(input, Input::Update(_));
+                if update && !writable {
+                    return Err(fault("fake.wrong_use"));
+                }
                 if !matches!(r.kind, Kind::Buffer(..) | Kind::Instances(_))
                     && (writable || !matches!(r.kind, Kind::ShapeTable(_)))
                 {
                     return Err(fault("fake.wrong_use"));
                 }
                 actions.push(if writable {
-                    Action::Write(**id, Use::ShaderWrite, None)
+                    Action::Write(**id, if update { Use::ShaderUpdate } else { Use::ShaderWrite }, None)
                 } else {
                     Action::Read(**id, Use::ShaderRead, None)
                 });
             }
-            (ParamKind::Image | ParamKind::Texture, Input::Resource(id)) => {
+            (ParamKind::Image | ParamKind::Texture, Input::Resource(id) | Input::Update(id)) => {
+                let update = matches!(input, Input::Update(_));
+                if update && kind != ParamKind::Image {
+                    return Err(fault("fake.wrong_use"));
+                }
                 if !matches!(resource(resources, **id)?.kind, Kind::Image(_)) {
                     return Err(fault("fake.wrong_use"));
                 }
                 actions.push(if kind == ParamKind::Image {
-                    Action::Write(**id, Use::ShaderWrite, None)
+                    Action::Write(**id, if update { Use::ShaderUpdate } else { Use::ShaderWrite }, None)
                 } else {
                     Action::Read(**id, Use::ShaderRead, None)
                 });
             }
             (ParamKind::Accel, Input::Resource(id)) => {
+                let r = resource(resources, **id)?;
                 if !matches!(
-                    resource(resources, **id)?.kind,
+                    r.kind,
                     Kind::Mesh(..) | Kind::PackedMesh(_) | Kind::Scene(..)
                 ) {
                     return Err(fault("fake.wrong_use"));
                 }
                 actions.push(Action::Read(**id, Use::ShaderRead, None));
+                if let Kind::Scene(children, _) = &r.kind {
+                    actions.extend(children.iter().map(|&child| Action::Read(child, Use::ShaderRead, None)));
+                }
             }
             (ParamKind::Constants { size } | ParamKind::Push { size }, Input::Constants(bytes))
                 if bytes.len() == size as usize => {}
@@ -581,7 +600,7 @@ impl Backend for Fake {
                         .iter()
                         .map(|&(id, bytes)| Action::Read(id, Use::BuildInput, Some(0..bytes))),
                 );
-                recorded.push(Action::Write(*mesh, Use::BuildOutput, None));
+                recorded.push(Action::Write(*mesh, Use::BuildUpdate, None));
             }
             Command::AskPackedSizes { meshes } => {
                 for &mesh in meshes {
@@ -689,10 +708,10 @@ impl Backend for Fake {
                 }
                 for (id, use_) in colors
                     .iter()
-                    .map(|att| (*att.image, Use::Color))
-                    .chain(depth.map(|att| (*att.image, Use::Depth)))
+                    .map(|att| (*att.image, if att.clear.is_some() { Use::Color } else { Use::ColorLoad }))
+                    .chain(depth.map(|att| (*att.image, if att.clear.is_some() { Use::Depth } else { Use::DepthLoad })))
                 {
-                    if !matches!(get(id)?.kind, Kind::Image(desc) if desc.format.is_depth() == (use_ == Use::Depth)
+                    if !matches!(get(id)?.kind, Kind::Image(desc) if desc.format.is_depth() == matches!(use_, Use::Depth | Use::DepthLoad)
                         && size[0] <= desc.width && size[1] <= desc.height)
                     {
                         return Err(fault("fake.wrong_use"));
@@ -797,7 +816,7 @@ impl Backend for Fake {
                 }
                 Action::RequireBuilt(id) => {
                     let r = resource(&resources, id)?;
-                    if !r.filled || !matches!(r.writer, None | Some(Use::BuildOutput)) {
+                    if !r.filled || !matches!(r.writer, None | Some(Use::BuildOutput | Use::BuildUpdate)) {
                         return Err(hazard("fake.unfilled", r, "refit needs a built structure"));
                     }
                     continue;
@@ -845,8 +864,8 @@ impl Backend for Fake {
             if !r.supports(usage) {
                 return Err(fault("fake.wrong_use"));
             }
-            if !write {
-                if self.graph_replay && usage == Use::ShaderRead && read_range.is_none() {
+            if !write || usage.reads_before_write() {
+                if self.graph_replay && matches!(usage, Use::ShaderRead | Use::ShaderUpdate) && read_range.is_none() {
                     // This graph declares the resource but the shader selects its
                     // actual elements. The allocated tail may be padding or spare capacity.
                     if !r.filled {
@@ -1216,6 +1235,87 @@ fn an_in_flight_reader_needs_its_own_wait_before_overwrite() -> Result<()> {
     .0;
     assert_eq!(overwrite.number(), reader.number() + 1);
     assert!(!fake.done()?.includes(reader));
+    Ok(())
+}
+
+#[test]
+fn tracing_a_scene_must_wait_before_refitting_its_mesh() -> Result<()> {
+    let fake = Fake::default();
+    let corners = fake.make_resource(Kind::Buffer(Memory::Device, 36), None);
+    let indices = fake.make_resource(Kind::Buffer(Memory::Device, 12), None);
+    let instances = fake.make_resource(Kind::Instances(1), None);
+    let mesh = fake.make_resource(Kind::Mesh([(corners, 36), (indices, 12)], MeshBuild::Refittable), None);
+    let scene = fake.make_resource(Kind::Scene(vec![mesh], 1), None);
+    let trace = fake.make_resource(Kind::Kernel(vec![Param {
+        name: "scene".into(),
+        set: 0,
+        binding: 0,
+        kind: ParamKind::Accel,
+        fields: vec![],
+    }]), None);
+    let slot = fake.slot(&trace, "scene")?;
+    let mut list = fake.begin()?;
+    for (to, bytes) in [(&corners, 36), (&indices, 12), (&instances, 64)] {
+        fake.record(&mut list, Command::Upload { to, offset: 0, bytes: &[0; 64][..bytes] })?;
+        fake.record(&mut list, Command::Wait { on: to, from: Use::Upload, to: Use::BuildInput })?;
+    }
+    fake.record(&mut list, Command::Build { to: &mesh, instances: None })?;
+    fake.record(&mut list, Command::Wait { on: &mesh, from: Use::BuildOutput, to: Use::BuildInput })?;
+    fake.record(&mut list, Command::Build { to: &scene, instances: Some((&instances, 1)) })?;
+    for on in [&scene, &mesh] {
+        fake.record(&mut list, Command::Wait { on, from: Use::BuildOutput, to: Use::ShaderRead })?;
+    }
+    fake.record(&mut list, Command::Dispatch {
+        kernel: &trace,
+        inputs: &[(slot, Input::Resource(&scene))],
+        from: [0; 3],
+        groups: [1; 3],
+    })?;
+    fake.submit(list)?;
+
+    let refit = |wait_for_trace| {
+        let mut list = fake.begin()?;
+        for from in [Use::BuildOutput, Use::BuildInput] {
+            fake.record(&mut list, Command::Wait { on: &mesh, from, to: Use::BuildUpdate })?;
+        }
+        if wait_for_trace {
+            fake.record(&mut list, Command::Wait { on: &mesh, from: Use::ShaderRead, to: Use::BuildUpdate })?;
+        }
+        fake.record(&mut list, Command::Refit { mesh: &mesh })?;
+        fake.submit(list)
+    };
+    assert_eq!(refit(false).unwrap_err().code, "fake.missing_wait");
+    refit(true)?;
+    Ok(())
+}
+
+#[test]
+fn an_atomic_add_needs_read_visibility_from_the_counter_fill() -> Result<()> {
+    let fake = Fake::default();
+    let counter = fake.make(Thing::Buffer { name: "counter", size: 4, memory: Memory::Device })?;
+    let shader = rendom_shader::Compiler::new().target(fake.target()).compile(
+        &rendom_shader::ShaderSource::text("atomic_add.slang", r#"
+RWStructuredBuffer<uint> counter;
+[numthreads(1,1,1)]
+void main() { InterlockedAdd(counter[0], 1); }
+"#),
+    )?;
+    let atomic_add = fake.make(Thing::Kernel(&shader))?;
+    let slot = fake.slot(&atomic_add, "counter")?;
+    let run = |to| {
+        let mut list = fake.begin()?;
+        fake.record(&mut list, Command::Fill { to: &counter, value: 0 })?;
+        fake.record(&mut list, Command::Wait { on: &counter, from: Use::CopyTo, to })?;
+        fake.record(&mut list, Command::Dispatch {
+            kernel: &atomic_add,
+            inputs: &[(slot, Input::Update(&counter))],
+            from: [0; 3],
+            groups: [1; 3],
+        })?;
+        fake.submit(list)
+    };
+    assert_eq!(run(Use::ShaderWrite).unwrap_err().code, "fake.missing_wait");
+    run(Use::ShaderUpdate)?;
     Ok(())
 }
 

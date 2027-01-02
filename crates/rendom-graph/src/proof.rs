@@ -8,9 +8,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::Location;
 
-struct Capture {
-    label: String,
-    outcome: Option<Result<Replay>>,
+enum Capture {
+    Frame {
+        label: String,
+        outcome: Option<Result<Replay>>,
+    },
+    Sequence {
+        labels: Vec<String>,
+        fake: Fake,
+        runner: BackendRunner<Fake>,
+        imports: HashMap<usize, usize>,
+        retained: Vec<Graph>,
+        outcomes: Vec<Result<Report>>,
+    },
 }
 
 thread_local! {
@@ -19,10 +29,19 @@ thread_local! {
 
 pub(crate) fn observe(gpu: &Device, graph: &Graph) {
     CAPTURE.with_borrow_mut(|capture| {
-        if let Some(capture) = capture {
-            if capture.label == graph.name {
-                capture.outcome = Some(replay(gpu, graph.clone()));
+        match capture {
+            Some(Capture::Frame { label, outcome }) if *label == graph.name => {
+                *outcome = Some(replay(gpu, graph.clone()));
             }
+            Some(Capture::Sequence { labels, fake, runner, imports, retained, outcomes })
+                if labels.get(outcomes.len()) == Some(&graph.name) =>
+            {
+                let prepared = prepared(gpu, fake, graph.clone(), imports);
+                outcomes.push(runner.run(prepared).map(|frame| frame.report));
+                // Keep native resource identities alive for the shared import map.
+                retained.push(graph.clone());
+            }
+            _ => {}
         }
     });
 }
@@ -38,12 +57,33 @@ pub struct Replay {
 /// Replay it twice, once faithfully and once with a declared read removed while
 /// the command still consumes the input. A second submission overwrites that allocation.
 pub fn fast_frame(frame: u32, draw: impl FnOnce()) -> Result<Replay> {
+    let result = capture(Capture::Frame { label: format!("frame {frame}"), outcome: None }, draw);
+    let Capture::Frame { outcome, .. } = result else { unreachable!() };
+    outcome.ok_or_else(|| proof_error("The Fast runner did not receive the frame"))?
+}
+
+/// Replay consecutive production frames on one fake queue and one runner.
+pub fn fast_sequence(frames: &[u32], draw: impl FnOnce()) -> Result<Vec<Report>> {
+    let fake = Fake::for_graph();
+    let result = capture(Capture::Sequence {
+        labels: frames.iter().map(|frame| format!("frame {frame}")).collect(),
+        runner: BackendRunner::new(&fake),
+        fake,
+        imports: HashMap::new(),
+        retained: Vec::new(),
+        outcomes: Vec::new(),
+    }, draw);
+    let Capture::Sequence { outcomes, .. } = result else { unreachable!() };
+    if outcomes.len() != frames.len() {
+        return Err(proof_error("The Fast runner did not receive the entire frame sequence"));
+    }
+    outcomes.into_iter().collect()
+}
+
+fn capture(next: Capture, draw: impl FnOnce()) -> Capture {
     CAPTURE.with_borrow_mut(|capture| {
         assert!(capture.is_none(), "captures cannot be nested");
-        *capture = Some(Capture {
-            label: format!("frame {frame}"),
-            outcome: None,
-        });
+        *capture = Some(next);
     });
     struct Reset;
     impl Drop for Reset {
@@ -55,9 +95,7 @@ pub fn fast_frame(frame: u32, draw: impl FnOnce()) -> Result<Replay> {
     }
     let _reset = Reset;
     draw();
-    CAPTURE
-        .with_borrow_mut(|capture| capture.take().and_then(|capture| capture.outcome))
-        .ok_or_else(|| proof_error("The Fast runner did not receive the frame"))?
+    CAPTURE.with_borrow_mut(|capture| capture.take().expect("capture is active"))
 }
 
 fn replay(gpu: &Device, native: Graph) -> Result<Replay> {
@@ -97,14 +135,14 @@ fn replay(gpu: &Device, native: Graph) -> Result<Replay> {
     let reader_name = native.passes[reader].name.clone();
     let buffer_name = native.resources[resource].name(gpu).to_owned();
     let fake = Fake::for_graph();
-    let faithful = prepared(gpu, &fake, native.clone());
+    let faithful = prepared(gpu, &fake, native.clone(), &mut HashMap::new());
     let followup = overwrite(&faithful, resource);
     let mut runner = BackendRunner::new(&fake);
     let frame = runner.run(faithful)?.report;
     runner.run(followup)?;
 
     let fake = Fake::for_graph();
-    let mut planted = prepared(gpu, &fake, native);
+    let mut planted = prepared(gpu, &fake, native, &mut HashMap::new());
     planted.passes[reader].uses.remove(access);
     let overwrite = overwrite(&planted, resource);
     let mut runner = BackendRunner::new(&fake);
@@ -160,9 +198,13 @@ fn overwrite(frame: &GraphData<usize>, resource: usize) -> GraphData<usize> {
     }
 }
 
-fn prepared(gpu: &Device, fake: &Fake, native: Graph) -> GraphData<usize> {
-    let mut imports = HashMap::new();
-    let mut import = |handle| fake.import(gpu, &handle, &mut imports);
+fn prepared(
+    gpu: &Device,
+    fake: &Fake,
+    native: Graph,
+    imports: &mut HashMap<usize, usize>,
+) -> GraphData<usize> {
+    let mut import = |handle| fake.import(gpu, &handle, imports);
     let resources = native
         .resources
         .into_iter()

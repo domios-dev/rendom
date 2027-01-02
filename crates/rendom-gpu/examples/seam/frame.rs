@@ -223,6 +223,13 @@ pub fn frame<B: Backend>(
         from: Use::BuildOutput,
         to: Use::ShaderRead
     })?;
+    for shape in &shapes {
+        record!(Command::Wait {
+            on: shape,
+            from: Use::BuildOutput,
+            to: Use::ShaderRead
+        })?;
+    }
     record!(Command::Dispatch {
         kernel: &trace,
         inputs: &[

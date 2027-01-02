@@ -207,6 +207,8 @@ pub enum Thing<'a, R> {
 
 pub enum Input<'a, R> {
     Resource(&'a R),
+    /// A writable shader resource whose previous contents are also read.
+    Update(&'a R),
     Constants(ConstantBytes<'a>),
     Sampler(Filter),
 }
@@ -256,6 +258,19 @@ pub enum Use {
     Indirect,
     CopyFrom,
     CopyTo,
+    /// A storage binding read and written in one command.
+    ShaderUpdate,
+    /// An attachment loaded before rendering.
+    ColorLoad,
+    DepthLoad,
+    /// An acceleration structure read and written by an in-place refit.
+    BuildUpdate,
+}
+
+impl Use {
+    pub fn reads_before_write(self) -> bool {
+        matches!(self, Self::ShaderUpdate | Self::ColorLoad | Self::DepthLoad | Self::BuildUpdate)
+    }
 }
 
 /// Byte ranges for buffer-to-buffer copies. Image copies use complete images.

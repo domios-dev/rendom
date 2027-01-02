@@ -95,6 +95,7 @@ pub(crate) type Access = (Id, Use, GpuUse);
 #[cfg_attr(feature = "graph-proof", derive(Clone))]
 pub(crate) enum Input {
     Resource(Id),
+    Update(Id),
     Constants(Arc<[u8]>),
     Sampler(Filter),
 }
@@ -289,7 +290,7 @@ impl<'g> RenderPassBuilder<'g> {
             clear: None,
             store: true,
         });
-        self.add_use(image.0, Use::Update, GpuUse::Color);
+        self.add_use(image.0, Use::Update, GpuUse::ColorLoad);
         self
     }
 
@@ -300,6 +301,16 @@ impl<'g> RenderPassBuilder<'g> {
             store: true,
         });
         self.add_use(image.0, Use::Write, GpuUse::Depth);
+        self
+    }
+
+    pub fn depth_load(mut self, image: ImageId) -> Self {
+        self.depth = Some(RenderDepth {
+            image: image.0,
+            clear: None,
+            store: true,
+        });
+        self.add_use(image.0, Use::Update, GpuUse::DepthLoad);
         self
     }
 
@@ -606,7 +617,8 @@ impl Graph {
         );
     }
     fn build_uses(&mut self, accel: AccelId, access: Use) -> Vec<Access> {
-        let mut uses = vec![(accel.0, access, GpuUse::BuildOutput)];
+        let stage = if access == Use::Update { GpuUse::BuildUpdate } else { GpuUse::BuildOutput };
+        let mut uses = vec![(accel.0, access, stage)];
         if accel.0.graph == self.id {
             if let Resource::Imported(handle) = &self.resources[accel.0.index as usize] {
                 let handle = handle.clone();
@@ -718,9 +730,26 @@ impl Graph {
         &mut self,
         name: &str,
         work: Work<NativeResource>,
-        uses: Vec<Access>,
+        mut uses: Vec<Access>,
         place: &'static Location<'static>,
     ) {
+        // A ray query can read any child of a bound scene. Include those
+        // allocations for liveness and dependencies, even without a direct binding.
+        for at in 0..uses.len() {
+            let (id, _, stage) = uses[at];
+            if stage != GpuUse::ShaderRead || id.graph != self.id {
+                continue;
+            }
+            if let Resource::Imported(handle) = &self.resources[id.index as usize] {
+                for child in handle.trace_inputs() {
+                    let id = self.import(child);
+                    let read = (id, Use::Read, GpuUse::ShaderRead);
+                    if !uses.contains(&read) {
+                        uses.push(read);
+                    }
+                }
+            }
+        }
         self.passes.push(Pass {
             name: name.into(),
             work,
@@ -795,8 +824,12 @@ impl<R: Clone> GraphData<R> {
 
 impl<'g> PassBuilder<'g> {
     fn bind(mut self, param: &str, id: Id, u: Use) -> Self {
-        self.inputs.push((param.into(), Input::Resource(id)));
-        let stage = if u == Use::Read { GpuUse::ShaderRead } else { GpuUse::ShaderWrite };
+        let (input, stage) = match u {
+            Use::Read => (Input::Resource(id), GpuUse::ShaderRead),
+            Use::Write => (Input::Resource(id), GpuUse::ShaderWrite),
+            Use::Update => (Input::Update(id), GpuUse::ShaderUpdate),
+        };
+        self.inputs.push((param.into(), input));
         self.uses.push((id, u, stage));
         self
     }
@@ -841,7 +874,7 @@ impl<'g> PassBuilder<'g> {
         };
         let mut n = self.uses.iter();
         for (param, input) in &self.inputs {
-            let used = if let Input::Resource(_) = input {
+            let used = if matches!(input, Input::Resource(_) | Input::Update(_)) {
                 n.next().map(|u| u.1)
             } else {
                 None

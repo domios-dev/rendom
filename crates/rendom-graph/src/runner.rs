@@ -108,8 +108,58 @@ struct Record<R> {
     ticks: Option<(u64, u64)>,
     left: usize,
     /// Exact sizes; the number of the frame lies behind, at [`mark_at`].
-    readbacks: Vec<(R, u64)>,
+    /// The frame holds a lease even if the backend's handle is a plain ID.
+    readbacks: Vec<(Arc<R>, u64)>,
     slots: Vec<usize>,
+}
+
+#[cfg(all(test, feature = "graph-proof"))]
+mod tests {
+    use super::*;
+    use crate::graph::{Pass, Resource};
+    use rendom_gpu::backend::Fake;
+    use std::panic::Location;
+
+    #[test]
+    fn equal_sized_readbacks_keep_distinct_leases_in_one_frame() -> Result<()> {
+        let fake = Fake::for_graph();
+        let mut graph = crate::Graph::new("two readbacks");
+        let first = graph.temp_buffer("first", 16);
+        let second = graph.temp_buffer("second", 16);
+        graph.fill(first, 1);
+        graph.fill(second, 2);
+        graph.read_back(first);
+        graph.read_back(second);
+        let graph = GraphData {
+            id: graph.id,
+            name: graph.name,
+            resources: graph.resources.into_iter().map(|resource| match resource {
+                Resource::TempBuffer { name, size } => Resource::TempBuffer { name, size },
+                _ => unreachable!("only temporary buffers"),
+            }).collect(),
+            passes: graph.passes.into_iter().map(|pass| Pass {
+                name: pass.name,
+                work: match pass.work {
+                    Work::Fill { buffer, value } => Work::Fill { buffer, value },
+                    Work::ReadBack { from, index } => Work::ReadBack { from, index },
+                    _ => unreachable!("only fills and readbacks"),
+                },
+                uses: pass.uses,
+                place: Location::caller(),
+            }).collect(),
+            readbacks: graph.readbacks,
+            checkpoints: Vec::new(),
+            error: None,
+        };
+        let mut runner = BackendRunner::new(&fake);
+        let frame = runner.start_graph(graph)?;
+        {
+            let record = lock(&frame.record);
+            assert_ne!(record.readbacks[0].0, record.readbacks[1].0);
+        }
+        runner.finish(frame)?;
+        Ok(())
+    }
 }
 
 /// One piece of a pass inside a submission.
@@ -153,7 +203,7 @@ pub struct BackendRunner<B: GraphBackend> {
     flying: VecDeque<Flight<B>>,
     buffers: Vec<(B::Raw, u64)>,
     images: Vec<(B::Raw, u64)>,
-    readbacks: Vec<(B::Raw, u64)>,
+    readbacks: Vec<(Arc<B::Raw>, u64)>,
     serial: u64,
     /// When the next submission may start without passing the share.
     free_at: Instant,
@@ -250,7 +300,7 @@ impl<B: GraphBackend> BackendRunner<B> {
         self.buffers.retain(|(_, used)| self.serial - used < FORGET);
         self.images.retain(|(_, used)| self.serial - used < FORGET);
         self.readbacks
-            .retain(|(b, used)| self.gpu.is_shared(b) || self.serial - used < FORGET);
+            .retain(|(b, used)| Arc::strong_count(b) > 1 || self.gpu.is_shared(b) || self.serial - used < FORGET);
         self.history.collect(&self.gpu);
 
         let mut report = Report {
@@ -872,21 +922,22 @@ impl<B: GraphBackend> BackendRunner<B> {
     }
 
     /// A readback buffer nobody holds any more, or a new one.
-    fn readback(&mut self, name: &str, size: u64) -> Result<B::Raw> {
+    fn readback(&mut self, name: &str, size: u64) -> Result<Arc<B::Raw>> {
         let serial = self.serial;
         if let Some((b, used)) = self
             .readbacks
             .iter_mut()
-            .find(|(b, _)| self.gpu.allocation(b) == Allocation::Buffer(size) && !self.gpu.is_shared(b))
+            .find(|(b, _)| Arc::strong_count(b) == 1
+                && self.gpu.allocation(b) == Allocation::Buffer(size) && !self.gpu.is_shared(b))
         {
             *used = serial;
             return Ok(b.clone());
         }
-        let b = self.gpu.make(Thing::Buffer {
+        let b = Arc::new(self.gpu.make(Thing::Buffer {
             name: &format!("{name} (read back)"),
             size,
             memory: Memory::Readback,
-        })?;
+        })?);
         self.readbacks.push((b.clone(), serial));
         Ok(b)
     }
@@ -958,6 +1009,7 @@ fn bind<'a, B: GraphBackend>(
     for (slot, input) in declared {
         let input = match input {
             Input::Resource(id) => BackendInput::Resource(raw(real, *id, gpu, graph)?),
+            Input::Update(id) => BackendInput::Update(raw(real, *id, gpu, graph)?),
             Input::Constants(bytes) => BackendInput::Constants(ConstantBytes::Shared(bytes)),
             Input::Sampler(filter) => BackendInput::Sampler(*filter),
         };

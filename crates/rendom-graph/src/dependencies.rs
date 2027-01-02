@@ -2,7 +2,7 @@ use rendom_gpu::Result;
 use rendom_gpu::backend::{Command, GraphBackend, Use};
 use std::collections::HashMap;
 
-const USES: [Use; 11] = [
+const USES: [Use; 15] = [
     Use::Upload,
     Use::BuildInput,
     Use::BuildOutput,
@@ -14,6 +14,10 @@ const USES: [Use; 11] = [
     Use::Indirect,
     Use::CopyFrom,
     Use::CopyTo,
+    Use::ShaderUpdate,
+    Use::ColorLoad,
+    Use::DepthLoad,
+    Use::BuildUpdate,
 ];
 
 fn bit(use_: Use) -> u16 {

@@ -16,10 +16,30 @@ declared. The runner issues explicit waits from those declarations across
 command lists, frames and temporary-allocation reuse. Vulkan also tracks image
 layouts and resource uses shared with work outside the graph.
 
+Provide conversions from every public resource handle to the backend's
+`Raw`. All handles for one allocation must report the same identity while
+any of them can still be used. `build_inputs` exposes the buffers and shapes a
+build reads, and `trace_inputs` exposes a scene's child shapes to every shader
+pass that binds the scene. The native program layout owns the resolved slots.
+Publish host writes before the next device read, including any required
+cache flush. Coordinate imports used by another runner or by work outside
+the graph through backend tracking or explicit completion and ownership
+transfer. A runner's history covers only the work it records.
+
+An update wait makes old contents visible for reading and orders the write.
+Use it for shader atomics, loaded attachments and mesh refits. A refit also
+waits for readers of the mesh reached through any scene.
+
 Run `cargo test -p rendom-render --test backend_replay` on the reference card.
 It prepares a Fast frame through the normal renderer and runs the same pass
 list on the fake. A second submission overwrites an imported buffer. Removing
 its read declaration makes the fake reject the overwrite.
+The `a_crowded_then_occluded_fast_frame_replays_on_one_queue` test in
+`fast_hidden` also replays two consecutive frames on the same runner, with the
+only copy cell visible first and rejected in the second frame.
+The fake checks resource hazards and command ranges. It does not execute
+shaders, so an uninitialised counter within a shader buffer or an out-of-range
+index emitted into a compacted list needs a native shader test.
 
 ### Port order for Metal
 

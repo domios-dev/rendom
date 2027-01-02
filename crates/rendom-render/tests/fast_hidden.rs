@@ -217,6 +217,72 @@ fn parity(folder: &Path, scene: &Value, size: [u32; 2]) -> Shot {
 }
 
 #[test]
+fn a_crowded_then_occluded_fast_frame_replays_on_one_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let wall = cube(dir.path(), "grid.glb", 24, false);
+    let bit = cube(dir.path(), "small.glb", 2, false);
+    let camera = json!({"at":0, "pos":[0,0,1.5], "target":[0,18,1.5], "vfov":50});
+    // Keep every copy inside the same 48 m culling cell so one cell rejection
+    // proves that the next indirect draws have no visible copies.
+    let mut population = crowd(&mut Rng(991), [1.0, 18.0, 1.5], [0.3, 1.0, 0.4], 1500);
+    population["casts"] = json!(false);
+    let wall = object("wall", [0.0, 5.0, 1.5], [6.0, 0.2, 4.0], "red", &wall);
+    let occupied = scene(vec![wall.clone(), population], &bit, camera.clone());
+    let empty = scene(vec![wall], &bit, camera);
+    let occupied = Scene::read("scene.json", &occupied.to_string()).unwrap();
+    let empty = Scene::read("scene.json", &empty.to_string()).unwrap();
+    let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+    let quality = Quality { size: [320, 180], ..Quality::named(Quality::FAST).unwrap() };
+    let gpu = rendom_render::open_device(DeviceOptions::default()).unwrap();
+    let film = |scene| Film { scene, time: &time, folder: dir.path(), rows: None };
+    let mut renderer = Renderer::new(&gpu, film(&occupied), &quality).unwrap();
+    renderer.set_picture_out(PictureOut::Rgba8).unwrap();
+    renderer.set_hidden_counts(true);
+    let centered = occupied.shots[0].camera[0].camera;
+    let mut side = centered;
+    side.pos[0] = 12.0;
+    let mut crowded = Vec::new();
+    let mut occluded = Vec::new();
+    let reports = rendom_graph::proof::fast_sequence(&[0, 1], || {
+        rendom_scene::with_view_camera(side, || {
+            let frame = renderer.start(0).unwrap();
+            renderer.finish_rgba8(frame, &mut crowded).unwrap();
+        });
+        rendom_scene::with_view_camera(centered, || {
+            let frame = renderer.start(1).unwrap();
+            renderer.finish_rgba8(frame, &mut occluded).unwrap();
+        });
+    }).unwrap();
+    let counts = renderer.fast_hidden_counts().unwrap();
+    assert_eq!((counts.copy_cells, counts.copies), (1, 0), "the only cell should be rejected before compaction");
+    let mut reference = Renderer::new(&gpu, film(&empty), &quality).unwrap();
+    reference.set_picture_out(PictureOut::Rgba8).unwrap();
+    let mut empty_pixels = Vec::new();
+    rendom_scene::with_view_camera(centered, || {
+        let frame = reference.start(1).unwrap();
+        reference.finish_rgba8(frame, &mut empty_pixels).unwrap();
+    });
+    assert!(occluded == empty_pixels, "covered copies changed the next frame");
+    rendom_scene::with_view_camera(side, || {
+        let frame = reference.start(0).unwrap();
+        reference.finish_rgba8(frame, &mut empty_pixels).unwrap();
+    });
+    assert!(crowded != empty_pixels, "the first frame did not show the crowd");
+    for pass in [
+        "raster vis",
+        "fast bounce trace",
+        "occlusion pyramid base",
+        "occlusion pyramid levels",
+        "cull copies instances",
+        "compact visible copies",
+        "fast indirect",
+        "read back",
+    ] {
+        assert!(reports[1].passes.iter().any(|entry| entry.name == pass), "missing {pass}");
+    }
+}
+
+#[test]
 fn close_wall_far_from_the_origin_keeps_its_own_draw() {
     let dir = tempfile::tempdir().unwrap();
     let wall = cube(dir.path(), "grid.glb", 24, false);

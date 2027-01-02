@@ -64,6 +64,22 @@ pub(super) enum Resource {
 }
 
 impl Raw {
+    /// Child shapes read by a shader when this is an instance scene.
+    pub fn trace_inputs(&self) -> impl Iterator<Item = Raw> + use<> {
+        let scene = match &self.0 {
+            Resource::Accel(accel) if matches!(accel.0.kind, Kind::Instances { .. }) =>
+                Some(accel.clone()),
+            _ => None,
+        };
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let Kind::Instances { shapes, .. } = &scene.as_ref()?.0.kind else { return None };
+            let child = shapes.get(next)?;
+            next += 1;
+            Some(Raw::from(child))
+        })
+    }
+
     /// Resources read by a build in addition to its explicit instance input.
     pub fn build_inputs(&self) -> impl Iterator<Item = Raw> + '_ {
         let (mesh, shapes) = match &self.0 {
@@ -158,7 +174,7 @@ fn bind(
                 )
             })?;
         *destination = Some(match input {
-            Input::Resource(raw) => match &raw.0 {
+            Input::Resource(raw) | Input::Update(raw) => match &raw.0 {
                 Resource::Buffer(buffer) => Binding::Buffer(buffer.clone()),
                 Resource::Instances(buffer, _) => Binding::Buffer(buffer.clone()),
                 Resource::ShapeTable(table)
@@ -703,13 +719,25 @@ impl Use {
                 S::ACCELERATION_STRUCTURE_BUILD_KHR,
                 A::ACCELERATION_STRUCTURE_WRITE_KHR,
             ),
+            Self::BuildUpdate => (
+                S::ACCELERATION_STRUCTURE_BUILD_KHR,
+                A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR,
+            ),
             Self::ShaderRead => (
                 S::COMPUTE_SHADER | S::ALL_GRAPHICS,
                 A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR,
             ),
             Self::ShaderWrite => (S::COMPUTE_SHADER | S::ALL_GRAPHICS, A::SHADER_WRITE),
+            Self::ShaderUpdate => (
+                S::COMPUTE_SHADER | S::ALL_GRAPHICS,
+                A::SHADER_READ | A::SHADER_WRITE,
+            ),
             Self::Color => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
-            Self::Depth => (
+            Self::ColorLoad => (
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+            ),
+            Self::Depth | Self::DepthLoad => (
                 S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
                 A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
             ),
