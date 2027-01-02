@@ -163,6 +163,8 @@ pub(super) struct Surfaces {
     pipe_boxes: GraphicsPipeline,
     pipe_planes: GraphicsPipeline,
     resolve_hits: Kernel,
+    replay_edges: Kernel,
+    edge_overflow: [Kernel; 3],
     fast_indirect: Kernel,
     passes: Vec<FastSurfacePass>,
     instances: Option<instances::FastInstances>,
@@ -681,7 +683,15 @@ impl Surfaces {
             geometry.has_lod_meshlets(),
             has_lod_parts,
         )?;
+        batch.push("replay edges", resolve.clone().define("EDGE_REPLAY", 1));
         batch.push("resolve hits", resolve);
+        let edge_overflow = shaders.engine("fast/edge_overflow.slang");
+        for (mode, name) in ["edge fallback dispatch", "edge tile prefix", "edge block prefix"]
+            .into_iter()
+            .enumerate()
+        {
+            batch.push(name, edge_overflow.clone().define("MODE", mode as u32));
+        }
         batch.push("fast indirect", indirect);
         Ok(SurfaceSources {
             raster,
@@ -741,6 +751,12 @@ impl Surfaces {
                 pipe_boxes,
                 pipe_planes,
                 resolve_hits,
+                replay_edges: compiled.take("replay edges"),
+                edge_overflow: [
+                    compiled.take("edge fallback dispatch"),
+                    compiled.take("edge tile prefix"),
+                    compiled.take("edge block prefix"),
+                ],
                 fast_indirect,
                 passes: surfaces,
                 instances,
@@ -1704,7 +1720,14 @@ impl Surfaces {
         let tiles_x = size[0].div_ceil(8);
         let tiles_y = size[1].div_ceil(8);
         let total_tiles = tiles_x * tiles_y;
-        let max_edges = ((pixels as u32) / 8).max(8192).next_multiple_of(4096);
+        // Upright and small films have denser silhouettes per pixel.
+        let edge_share = if size[1] > size[0] || pixels <= 1920 * 1080 {
+            (7 * pixels).div_ceil(32)
+        } else {
+            pixels / 8
+        };
+        // MSAA metadata stores the edge base in 22 bits.
+        let max_edges = (edge_share.clamp(8192, 1 << 22) as u32).next_multiple_of(4096);
         let surf_count = self.passes.len();
         let mut surface_families = [[0u32; 4]; 16];
         for (slot, surf) in self.passes.iter().enumerate() {
@@ -1747,6 +1770,12 @@ impl Surfaces {
             _pad: [0; 3],
             surface_families,
         };
+        // The overflow path replaces tile demand with exclusive offsets in the same buffer.
+        let tile_demand = passes.temp_buffer("edge tile demand", 4 * u64::from(total_tiles));
+        let block_count = total_tiles.div_ceil(256);
+        let block_offsets = passes.temp_buffer("edge block offsets", 4 * u64::from(block_count));
+        let fallback_args = passes.temp_buffer("edge replay dispatch", 36);
+        let scan_params = [tiles_x, tiles_y, total_tiles, block_count];
         let resolve = if wire.is_some() {
             self.wire_resolve
                 .as_ref()
@@ -1754,60 +1783,102 @@ impl Surfaces {
         } else {
             &self.resolve_hits
         };
-        let mut res = Bind::new(passes, "resolve hits", resolve)
-            .constants("frame", &stage.frame)
-            .constants("rparams", &rparams)
-            .read("vis_ms", vis_ms)
-            .read_optional("rest", raster.rest)
-            .read_optional("copy_rest", stage.copies)
-            .read_optional("now", raster.now)
-            .read_optional("planes", raster.planes)
-            .read("named", stage.named)
-            .write("hits", hits)
-            .write("msaa_meta", msaa_meta)
-            .write("tile_lists", tile_lists)
-            .update("tile_indirect", tile_indirect)
-            .write("edge_hits", edge_hits)
-            .write("edge_pixels", edge_pixels)
-            .update("edge_counter", edge_counter)
-            .write("out_ids", ids)
-            .write("out_depth", depth);
-        if let Some(m) = raster.meshes {
-            for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
-                res = res.read_optional(name, buf);
-            }
-            if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
+        for (name, kernel, replay) in [
+            ("resolve hits", resolve, false),
+            ("replay edges", &self.replay_edges, true),
+        ] {
+            let mut res = Bind::new(passes, name, kernel)
+                .constants("frame", &stage.frame)
+                .constants("rparams", &rparams)
+                .read("vis_ms", vis_ms)
+                .read_optional("rest", raster.rest)
+                .read_optional("copy_rest", stage.copies)
+                .read_optional("now", raster.now)
+                .read_optional("planes", raster.planes)
+                .read("named", stage.named);
+            if replay {
                 res = res
-                    .read_optional("lod_triangles", lod_tris)
-                    .read_optional("lod_meshlet_first_tri", lod_first_tri);
-                if let Some(parts) = lod_parts {
-                    res = res.read_optional("lod_meshlet_parts", parts);
-                }
+                    .read("edge_tile_offsets", tile_demand)
+                    .read("edge_block_offsets", block_offsets)
+                    .update("msaa_meta", msaa_meta)
+                    .update("edge_hits", edge_hits)
+                    .update("edge_pixels", edge_pixels);
+            } else {
+                res = res
+                    .write("edge_tile_demand", tile_demand)
+                    .write("hits", hits)
+                    .write("msaa_meta", msaa_meta)
+                    .write("tile_lists", tile_lists)
+                    .update("tile_indirect", tile_indirect)
+                    .write("edge_hits", edge_hits)
+                    .write("edge_pixels", edge_pixels)
+                    .write("out_ids", ids)
+                    .write("out_depth", depth);
             }
-        }
-        if let Some([faces, edge_faces]) = mesh_faces {
-            res = res
-                .write("face_normals", faces)
-                .write("edge_face_normals", edge_faces);
-        }
-        if let Some(p) = raster.patterns {
-            res = res
-                .read_optional("mesh_pattern_first", p[0])
-                .read_optional("mesh_patterns", p[1]);
-        }
-        if let (Some(sk), Some(esk)) = (skins, edge_skins) {
-            res = res.write("skins", sk).write("edge_skins", esk);
-            if self.has_skins {
-                res = res.read_optional("part_named", stage.part_named);
-                for &(name, buf) in &stage.mesh_skin_buffers {
+            res = res.update("edge_counter", edge_counter);
+            if let Some(m) = raster.meshes {
+                for (name, buf) in MESH_BUFFER_NAMES.into_iter().zip(m) {
                     res = res.read_optional(name, buf);
                 }
+                if let Some((lod_tris, lod_first_tri, lod_parts)) = lod_meshlets {
+                    res = res
+                        .read_optional("lod_triangles", lod_tris)
+                        .read_optional("lod_meshlet_first_tri", lod_first_tri);
+                    if let Some(parts) = lod_parts {
+                        res = res.read_optional("lod_meshlet_parts", parts);
+                    }
+                }
+            }
+            if let Some([faces, edge_faces]) = mesh_faces {
+                res = if replay {
+                    res.update("edge_face_normals", edge_faces)
+                } else {
+                    res.write("face_normals", faces).write("edge_face_normals", edge_faces)
+                };
+            }
+            if let Some(p) = raster.patterns {
+                res = res
+                    .read_optional("mesh_pattern_first", p[0])
+                    .read_optional("mesh_patterns", p[1]);
+            }
+            if let (Some(sk), Some(esk)) = (skins, edge_skins) {
+                res = if replay {
+                    res.update("edge_skins", esk)
+                } else {
+                    res.write("skins", sk).write("edge_skins", esk)
+                };
+                if self.has_skins {
+                    res = res.read_optional("part_named", stage.part_named);
+                    for &(name, buf) in &stage.mesh_skin_buffers {
+                        res = res.read_optional(name, buf);
+                    }
+                }
+            }
+            if replay {
+                res.dispatch_indirect(fallback_args, 24);
+            } else {
+                if let Some(wire) = wire {
+                    res = res.constants("cam", &cam).write("wire_coverage", wire);
+                }
+                res.threads(size);
+
+                let [dispatch, tile_scan, block_scan] = &self.edge_overflow;
+                Bind::new(passes, "edge fallback dispatch", dispatch)
+                    .constants("params", &scan_params)
+                    .update("edge_counter", edge_counter)
+                    .write("dispatch_args", fallback_args)
+                    .threads([1, 1]);
+                Bind::new(passes, "edge tile prefix", tile_scan)
+                    .constants("params", &scan_params)
+                    .update("tiles", tile_demand)
+                    .write("blocks", block_offsets)
+                    .dispatch_indirect(fallback_args, 0);
+                Bind::new(passes, "edge block prefix", block_scan)
+                    .constants("params", &scan_params)
+                    .update("blocks", block_offsets)
+                    .dispatch_indirect(fallback_args, 12);
             }
         }
-        if let Some(wire) = wire {
-            res = res.constants("cam", &cam).write("wire_coverage", wire);
-        }
-        res.threads(size);
 
         let eparams = EdgeIndirectParams {
             max_edges,
