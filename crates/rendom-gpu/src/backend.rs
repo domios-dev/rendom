@@ -21,7 +21,9 @@ pub use vulkan::Raw;
 /// The backend may be shared across threads. Begin, record, and submit may run on any
 /// thread, with exclusive access to the encoder. On one queue, record and submit each list
 /// before recording the next one. An encoder can move between threads if its type is `Send`.
-/// Polling and waiting may happen from other threads.
+/// Polling and waiting may happen from other threads. Record a wait from the last writer
+/// to each dependent use, and from every intervening reader to the next writer. These
+/// dependencies also apply across submissions.
 ///
 /// Keep caller handles through submission. After submitting, callers may free or drop their
 /// handles and the submitted-work receipt immediately. The backend retains the resources

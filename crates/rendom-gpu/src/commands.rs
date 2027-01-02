@@ -1380,6 +1380,41 @@ impl Drop for Commands {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rejected_interleaved_list_publishes_neither_images_nor_a_ticket() -> Result<()> {
+        let gpu = Device::new(crate::DeviceOptions {
+            validation: true,
+            ..crate::DeviceOptions::default()
+        })?;
+        let desc = crate::ImageDesc::new(1, 1, crate::Format::Rgba8);
+        let a = gpu.image("image A", desc)?;
+        let b = gpu.image("image B", desc)?;
+        let mut stale = gpu.commands()?;
+        stale.clear(&a, [1.0; 4]);
+        stale.clear(&b, [1.0; 4]);
+        stale.clear(&a, [0.0; 4]);
+
+        // Change B's committed state after recording it. A must stay untouched even
+        // if submit checks A before it discovers that B's recorded state is stale.
+        let mut intervening = gpu.commands()?;
+        intervening.clear(&b, [0.0; 4]);
+        let before = gpu.submit(intervening)?.ticket();
+        gpu.wait_ticket(before, std::time::Duration::from_secs(5))?;
+        let a_before = *lock(&a.0.touched);
+        let b_before = *lock(&b.0.touched);
+        assert_eq!(a_before.layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b_before.layout, vk::ImageLayout::GENERAL);
+        assert_eq!(gpu.submit(stale).err().unwrap().code, "gpu.image_order");
+        assert!(lock(&a.0.touched).same_image_use(a_before));
+        assert!(lock(&b.0.touched).same_image_use(b_before));
+        assert_eq!(gpu.done()?, before);
+        assert_eq!(
+            gpu.submit(gpu.commands()?)?.ticket().number(),
+            before.number() + 1
+        );
+        gpu.check()
+    }
+
     /// The specification asks for it (7.9, host access); the validation layer does not look for it, and the RTX 4090
     /// works without it as well, so only the barrier itself can be tested.
     #[test]

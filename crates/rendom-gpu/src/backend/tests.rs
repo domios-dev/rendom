@@ -27,6 +27,7 @@ struct Resource {
     alive: bool,
     writer: Option<Use>,
     permit: Vec<Use>,
+    readers: Vec<(Use, Vec<Use>)>,
     written_at: Option<Ticket>,
     last_use: Option<Ticket>,
     initialized: Vec<Range<u64>>,
@@ -217,6 +218,7 @@ impl Fake {
             alive: true,
             writer,
             permit: vec![],
+            readers: vec![],
             written_at: None,
             last_use: None,
             initialized: vec![],
@@ -457,11 +459,22 @@ impl Backend for Fake {
                     if r.writer.is_none() {
                         return Err(fault("fake.unfilled"));
                     }
-                    if !r.supports(to) || r.writer != Some(from) {
+                    if !r.supports(to)
+                        || (r.writer != Some(from)
+                            && !r.readers.iter().any(|(use_, _)| *use_ == from))
+                    {
                         return Err(fault("fake.wrong_use"));
                     }
-                    resources[id].last_use = Some(ticket);
-                    resources[id].permit.push(to);
+                    let r = &mut resources[id];
+                    r.last_use = Some(ticket);
+                    if r.writer == Some(from) {
+                        r.permit.push(to);
+                    }
+                    for (use_, permit) in &mut r.readers {
+                        if *use_ == from {
+                            permit.push(to);
+                        }
+                    }
                     continue;
                 }
                 Action::Stamp => {
@@ -488,7 +501,9 @@ impl Backend for Fake {
                     return Err(fault("fake.unfilled"));
                 }
             }
-            if r.writer.is_some() && !r.permit.contains(&usage) {
+            if (r.writer.is_some() && !r.permit.contains(&usage))
+                || (write && r.readers.iter().any(|(_, permit)| !permit.contains(&usage)))
+            {
                 return Err(fault("fake.missing_wait"));
             }
             let r = &mut resources[id];
@@ -499,7 +514,13 @@ impl Backend for Fake {
                 }
                 r.writer = Some(usage);
                 r.permit.clear();
+                r.readers.clear();
                 r.written_at = Some(ticket);
+            } else if let Some((_, permit)) = r.readers.iter_mut().find(|(use_, _)| *use_ == usage) {
+                // A wait recorded before this read cannot cover it.
+                permit.clear();
+            } else {
+                r.readers.push((usage, vec![]));
             }
         }
         state.resources = resources;
@@ -606,7 +627,11 @@ fn frame_sequences_run_without_a_card() -> Result<()> {
     frame::frame(
         &fake,
         Some(&mut fake.window()),
-        |backend, ticket| backend.complete(ticket),
+        |backend, ticket| {
+            for number in backend.done().unwrap().number() + 1..=ticket.number() {
+                backend.complete(backend.queue.at(number));
+            }
+        },
         |_| {},
     )
 }
@@ -716,6 +741,53 @@ fn reflected_kinds_and_initialized_ranges_are_checked() -> Result<()> {
         .unwrap_err();
     assert_eq!(error.code, "fake.wrong_use");
     fake.submit(list)?;
+    Ok(())
+}
+
+#[test]
+fn an_in_flight_reader_needs_its_own_wait_before_overwrite() -> Result<()> {
+    let fake = Fake::default();
+    let source = fake.make_resource(Kind::Buffer(Memory::Device, 4), None);
+    let answer = fake.make_resource(Kind::Buffer(Memory::Readback, 4), None);
+    let submit = |commands: Vec<Command<'_, usize>>| {
+        let mut list = fake.begin()?;
+        for command in commands {
+            fake.record(&mut list, command)?;
+        }
+        fake.submit(list)
+    };
+    let upload = || Command::Upload {
+        to: &source,
+        offset: 0,
+        bytes: &[0; 4],
+    };
+    let wait = |from, to| Command::Wait {
+        on: &source,
+        from,
+        to,
+    };
+    let writer = submit(vec![upload()])?.0;
+    let reader = submit(vec![
+        wait(Use::Upload, Use::CopyFrom),
+        Command::CopyToBuffer {
+            from: &source,
+            to: &answer,
+        },
+    ])?.0;
+    assert!(!fake.done()?.includes(writer));
+    assert_eq!(
+        submit(vec![wait(Use::Upload, Use::Upload), upload()])
+            .unwrap_err()
+            .code,
+        "fake.missing_wait"
+    );
+    let overwrite = submit(vec![
+        wait(Use::Upload, Use::Upload),
+        wait(Use::CopyFrom, Use::Upload),
+        upload(),
+    ])?.0;
+    assert_eq!(overwrite.number(), reader.number() + 1);
+    assert!(!fake.done()?.includes(reader));
     Ok(())
 }
 

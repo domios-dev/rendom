@@ -10,25 +10,31 @@ use std::time::{Duration, Instant};
 pub const SIZE: [u32; 2] = [16, 16];
 const PLACE: &str = r#"
 #include "rendom/accel.slang"
-struct Params { ShapeRef shape; };
+struct Params { ShapeRef first; ShapeRef second; };
 RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 RWStructuredBuffer<RayInstance> instances;
 [numthreads(1,1,1)]
 void main() {
     place_instance(instances, 0, float3(1,0,0), float3(0,1,0), float3(0,0,1),
-                   0, params.shape, 0, 255, 0, InstanceOpacity::Opaque);
+                   0, params.first, 0, 255, 17, InstanceOpacity::Opaque);
+    place_instance(instances, 1, float3(1,0,0), float3(0,1,0), float3(0,0,1),
+                   0, params.second, 0, 255, 29, InstanceOpacity::Opaque);
 }
 "#;
 const TRACE: &str = r#"
+#include "rendom/hit_metadata.slang"
 RaytracingAccelerationStructure scene;
 RWStructuredBuffer<uint> hits;
-[numthreads(1,1,1)]
-void main() {
-    RayDesc ray = { float3(0,0,1), 0.0, float3(0,0,-1), 2.0 };
+uint object_at(float x) {
+    RayDesc ray = { float3(x,0,1), 0.0, float3(0,0,-1), 2.0 };
     RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
     while (query.Proceed()) {}
-    hits[0] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1 : 0;
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? committedObject(query) : 0;
+}
+[numthreads(1,1,1)]
+void main() {
+    hits[0] = object_at(0.0) == 17 && object_at(4.0) == 29 ? 1 : 0;
 }
 "#;
 const VERTEX: &str = r#"
@@ -80,14 +86,17 @@ pub fn frame<B: Backend>(
     let trace_hits = backend.slot(&trace, "hits")?;
     let draw_hits = backend.slot(&pipeline, "hits")?;
 
-    let positions = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+    let positions = [
+        [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+        [[3.0, -1.0, 0.0], [5.0, -1.0, 0.0], [4.0, 1.0, 0.0]],
+    ];
     let triangles = [0u32, 1, 2];
     let buffer = |name, size, memory| backend.make(Thing::Buffer { name, size, memory });
-    let corners = buffer(
-        "triangle corners",
-        size_of_val(&positions) as u64,
-        Memory::Device,
-    )?;
+    let corner_bytes = size_of_val(&positions[0]) as u64;
+    let corners = [
+        buffer("first triangle corners", corner_bytes, Memory::Device)?,
+        buffer("second triangle corners", corner_bytes, Memory::Device)?,
+    ];
     let indices = buffer(
         "triangle indices",
         size_of_val(&triangles) as u64,
@@ -104,29 +113,35 @@ pub fn frame<B: Backend>(
         desc,
     })?;
     let instances = backend.make(Thing::Instances {
-        name: "one instance",
-        count: 1,
+        name: "two instances",
+        count: 2,
     })?;
-    let shapes = [backend.make(Thing::Mesh {
-        name: "one triangle",
-        corners: &corners,
-        corner_count: 3,
-        indices: &indices,
-        triangles: 1,
-    })?];
+    let mesh = |name, corners| {
+        backend.make(Thing::Mesh {
+            name,
+            corners,
+            corner_count: 3,
+            indices: &indices,
+            triangles: 1,
+        })
+    };
+    let shapes = [
+        mesh("first triangle", &corners[0])?,
+        mesh("second triangle", &corners[1])?,
+    ];
     let (table, references) = backend.shapes(&shapes)?;
     assert!(
         backend
             .make(Thing::Scene {
                 name: "unrelated buffer",
                 count: 2,
-                shapes: &corners,
+                shapes: &corners[0],
             })
             .is_err()
     );
     let scene = backend.make(Thing::Scene {
-        name: "one shape",
-        count: 2,
+        name: "two shapes",
+        count: 3,
         shapes: &table,
     })?;
     let before_draw = backend.done()?;
@@ -137,32 +152,36 @@ pub fn frame<B: Backend>(
         };
     }
     record!(Command::Stamp)?;
-    record!(Command::Upload {
-        to: &corners,
-        offset: 0,
-        bytes: bytemuck::cast_slice(&positions)
-    })?;
+    for (to, vertices) in corners.iter().zip(&positions) {
+        record!(Command::Upload {
+            to,
+            offset: 0,
+            bytes: bytemuck::cast_slice(vertices)
+        })?;
+    }
     record!(Command::Upload {
         to: &indices,
         offset: 0,
         bytes: bytemuck::cast_slice(&triangles)
     })?;
-    for on in [&corners, &indices] {
+    for on in corners.iter().chain([&indices]) {
         record!(Command::Wait {
             on,
             from: Use::Upload,
             to: Use::BuildInput
         })?;
     }
-    record!(Command::Build {
-        to: &shapes[0],
-        instances: None
-    })?;
-    record!(Command::Wait {
-        on: &shapes[0],
-        from: Use::BuildOutput,
-        to: Use::BuildInput
-    })?;
+    for shape in &shapes {
+        record!(Command::Build {
+            to: shape,
+            instances: None
+        })?;
+        record!(Command::Wait {
+            on: shape,
+            from: Use::BuildOutput,
+            to: Use::BuildInput
+        })?;
+    }
     record!(Command::Wait {
         on: &table,
         from: Use::Upload,
@@ -173,7 +192,7 @@ pub fn frame<B: Backend>(
         inputs: &[
             (
                 place_params,
-                Input::Constants(bytemuck::bytes_of(&references[0]))
+                Input::Constants(bytemuck::cast_slice(&references))
             ),
             (place_table, Input::Resource(&table)),
             (place_instances, Input::Resource(&instances)),
@@ -188,13 +207,13 @@ pub fn frame<B: Backend>(
     assert!(
         record!(Command::Build {
             to: &scene,
-            instances: Some((&instances, 2))
+            instances: Some((&instances, 3))
         })
         .is_err()
     );
     record!(Command::Build {
         to: &scene,
-        instances: Some((&instances, 1))
+        instances: Some((&instances, 2))
     })?;
     record!(Command::Wait {
         on: &scene,
@@ -226,8 +245,9 @@ pub fn frame<B: Backend>(
     record!(Command::Stamp)?;
     let first = backend.submit(list)?;
     let drawn = backend.ticket(&first);
-    for raw in [corners, indices, instances, table, scene, place, trace]
+    for raw in [indices, instances, table, scene, place, trace]
         .into_iter()
+        .chain(corners)
         .chain(shapes)
     {
         backend.free(raw);
@@ -251,8 +271,6 @@ pub fn frame<B: Backend>(
         let next = lend(window)?;
         assert!(window.show(next, &color, drawn)?);
     }
-    progress(backend, drawn);
-
     let copy = |list: &mut B::Encoder, to: &B::Raw| {
         backend.record(
             list,
@@ -264,6 +282,7 @@ pub fn frame<B: Backend>(
         )?;
         backend.record(list, Command::CopyToBuffer { from: &color, to })
     };
+    let mut pending = Vec::new();
     for (index, pixels) in readings.into_iter().enumerate() {
         // Put it back in the raster layout before recording a copy that will never run.
         let mut raster = backend.begin()?;
@@ -275,10 +294,18 @@ pub fn frame<B: Backend>(
                 to: Use::Color,
             },
         )?;
+        if index != 0 {
+            backend.record(
+                &mut raster,
+                Command::Wait {
+                    on: &color,
+                    from: Use::CopyFrom,
+                    to: Use::Color,
+                },
+            )?;
+        }
         backend.record(&mut raster, draw())?;
-        let redraw = backend.submit(raster)?;
-        progress(backend, backend.ticket(&redraw));
-        drop(redraw);
+        drop(backend.submit(raster)?);
 
         let mut discarded = backend.begin()?;
         copy(&mut discarded, &pixels)?;
@@ -302,6 +329,9 @@ pub fn frame<B: Backend>(
         let receipt = backend.submit(readback)?;
         let ticket = backend.ticket(&receipt);
         drop(receipt);
+        pending.push((pixels, ticket));
+    }
+    for (index, (pixels, ticket)) in pending.into_iter().enumerate() {
         progress(backend, ticket);
         if index == 0 {
             backend.wait(ticket, Duration::from_secs(5))?;

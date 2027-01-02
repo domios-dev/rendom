@@ -529,11 +529,13 @@ impl Commands {
         let gfx_stages = S::VERTEX_SHADER | S::FRAGMENT_SHADER;
         let mut prepared = Vec::with_capacity(draws.len());
         let mut input_images = Vec::new();
+        let mut matched = Vec::new();
 
         // Phase 1: validate, hold, allocate descriptors, update descriptors, and record barriers BEFORE begin_rendering.
         for (pipeline, bindings, geometry) in draws {
             let p_inner = &pipeline.0;
-            let mut matched = Vec::with_capacity(p_inner.layout.params.len());
+            matched.clear();
+            matched.reserve(p_inner.layout.params.len());
             for (index, param) in p_inner.layout.params.iter().enumerate() {
                 let missing = |has: &str| {
                     Error::new(
