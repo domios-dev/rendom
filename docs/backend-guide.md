@@ -1,0 +1,145 @@
+## How to write a backend
+
+The platform selects the implementation behind `rendom_gpu::Device` at
+compile time. A Metal device exports the same neutral `Device`, `Buffer`,
+`Image`, `Kernel`, shape and instance types. It provides the same opening
+and capability probe, resource creation and upload, shader and pipeline
+creation, scene builds, queue completion, readback and presentation operations.
+Scene preparation uses those public names without a backend type parameter.
+An implementation can use native representations behind them. Each command
+is dispatched statically.
+
+The production graph runner already records through `Backend`, with Vulkan's
+concrete device, command lists, submission and allocation. It imports concrete
+handles, resolves slots by reflection order and relies on Vulkan's resource
+tracking for waits. The fake currently runs the shared command sequence
+directly. The remaining runner work will make graph resources and resolved
+slots backend-independent, issue explicit waits from pass accesses and run
+the production Fast graph against the fake.
+
+### Port order for Metal
+
+1. Port the Windows-specific Slang runtime loader and shim. Start with
+   `crates/rendom-shader/src/slang.rs` and `crates/rendom-shader/src/shim.cpp`.
+   Confirm compiler loading, compilation and diagnostic propagation on macOS.
+2. Add target-specific blobs, reflection, hidden metadata side-table bindings
+   and shader passes. Select the device target in
+   `crates/rendom-render/src/shaders.rs` and `crates/rendom-render/src/pack_out.rs`.
+   Verify layouts with the write-and-readback probes below.
+3. Implement native handles, allocation, encoders, completion and the window
+   interface. Run the shared frame sequence against the new backend.
+4. Run the production headless graph and the Air witnesses below. Compare
+   shadow visibility, moving instances, cut-out leaves and final pictures
+   against the Vulkan reference.
+
+### Shared command contract
+
+Start with `crates/rendom-gpu/src/backend.rs` and the shared sequence in
+`crates/rendom-gpu/examples/seam/frame.rs`. Implement `Backend` with opaque,
+device-owned handles and `Screen` on the window thread. Run
+`cargo test -p rendom-gpu --lib backend::tests` from the checkout. The fake runs
+the sequence without a card and checks resource kinds, initialized ranges, waits,
+tickets and window loans. Run `cargo run -p rendom-gpu --example seam` with
+`RENDOM_VALIDATION=1` on the Vulkan reference. Add `-- --show` for direct
+presentation, dropped loans and resize. Use the same sequence for the next backend.
+
+1. Choose a shader target, declare its actual abilities, and implement resource
+   creation. The target owns the physical layout of instances, constants and
+   shader arguments. Use `ImageDesc::usage()` and allocate instance storage
+   separately from ordinary buffers. Two allocations with the same byte count
+   can have different requirements. Use one ordered shape table for allocation,
+   instance placement and scene building. Retain the table, its child shapes
+   and resources accessed through shader arguments until the last ticket using
+   them completes. Allocate a packed destination from the size reported for that
+   source build after the query ticket completes.
+2. Compile for the chosen target. Reflect each entry point and resolve its
+   argument names to slots before recording its work. Keep those slots with the
+   program layout. Bind constants using the target's layout and lower each
+   reflected resource according to its kind. Use `RENDOM_PUSH_CONSTANT` in
+   engine Slang. Key caches on the compiler version, target, layouts, target
+   prelude, source dependencies and ordered pass versions. The current compiler
+   and binary cache implement only the Vulkan target. A new target needs a blob
+   format and reflection plus equivalents for the current infinity, unset-static
+   and table passes, or evidence that its compiler already preserves their results.
+3. Encode in order. A dependent use waits for the last writer. A new writer also
+   waits for intervening readers, including readers in earlier submissions.
+   Publish tracked layouts and new tickets only after a successful submit.
+   `done()` is a nonblocking completed prefix even if a later command buffer
+   finishes early. Keep answers with submitted work. Reading a finished buffer
+   works after the receipt is dropped. A window lends an image at most once at
+   a time and shows it after a ticket covering the source write.
+
+D3D12 places the engine's constant bytes in root constants or a constant
+buffer according to the root signature and its budget. Translate waits to
+transitions and ordering barriers. Choose resource flags when allocating.
+Translate indirect commands to signatures and `ExecuteIndirect`. Preserve the
+nonzero workgroup origin of a sliced dispatch through target shader lowering,
+since Dispatch has no base-group argument. The built
+scene consumes the DXR instance format, with the address patched inside the
+backend. [Resource flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_flags) and [DXR instance descriptors](https://learn.microsoft.com/en-us/windows/desktop/api/d3d12/ns-d3d12-d3d12_raytracing_instance_desc).
+
+Metal switches encoder kinds as work changes between blit, compute, render and
+acceleration builds. Use fences for untracked hazards between encoders and
+keep a completed prefix over any internal queues. Make indirect resources
+resident for their passes, including shapes referenced by a scene and resources
+inside argument buffers. Use a loop or indirect command buffer for a batch of
+draws. Preserve the sliced dispatch origin in the target shaders. Check whether
+timestamps, memory budget and queue priority provide the
+same observables before using them to pace work. Keep drawable ownership on the
+window thread. [Argument buffer residency](https://developer.apple.com/documentation/metal/tracking-the-resource-residency-of-argument-buffers) and [compute passes](https://developer.apple.com/documentation/metal/compute-passes).
+
+### One Fast frame on the MacBook Air
+
+Pin the engine commit, fixture, camera, sample time, seed, resolution, quality
+and Slang release. The current pin is `slang-2026.24.2` in the shader build
+script. Draw headless. Keep the two scenes of the shared sequence as a small
+check on shape ordering, then use a fixed real Fast frame with a moving skinned
+body and a MASK leaf whose holes have a visible receiver behind them.
+
+- **Record layout.** The reference consumes 64 bytes per instance. The first
+  48 are the 3×4 row-major transform, then row ID and mask at byte 48
+  (24/8 bits), object and flags at byte 52 (24/8 bits), and the backend's
+  shape address at byte 56. This is the output of the reference target's
+  `place_instance`; engine code never writes the address. On the Air use
+  the SDK's user-ID descriptor with the packed 4×3 transform in column order
+  at bytes 0–47, then 32-bit options, mask, intersection table offset,
+  acceleration-structure index and user ID at offsets 48, 52, 56, 60 and
+  64. Use a 68-byte stride if the SDK's `sizeof` and `offsetof` agree.
+  Check those values with a native probe before emitting descriptors. Carry
+  RENDOM's object metadata in a side table addressed by the corresponding
+  instance ordinal, exposed through the target's hit accessors. Use the user
+  ID for the row ID. Keep the intersection table offset available for the API. Translate opacity to native option bits.
+  Reserve an inert mask-zero entry for an absent shape. Check two instances
+  with different transforms, IDs and shapes so an index swap is observable.
+  [User-ID instance descriptor](https://developer.apple.com/documentation/metal/mtlaccelerationstructureuseridinstancedescriptor).
+- **Bindings and refit.** The caller provides vertex and index streams, the
+  ordered shape list and logical slots. The backend allocates and binds the
+  native instance buffer, resolves each shape-table entry, and binds the
+  ordered child structures to the scene descriptor. The placement shader binds the
+  instance output, shape table and placement parameters, and writes transforms,
+  masks, IDs and opacity through `place_instance`. Bind the built scenes as
+  `landed` and `flying` for the shadow stage with the plane and cutout data.
+  Run the existing skin shader, wait for its corner writes, and refit
+  the mesh built with update support and the same index data and geometry
+  ordering. Wait for refit before building the placed scene and for the
+  scene build before the visibility query. Compare a position hit before
+  the motion, a position hit after the motion, and the post-refit result
+  against a full rebuild at the second pose.
+- **Leaf and shadow.** Keep opaque triangles first and candidate triangles
+  second in the same index stream. Use their geometry identity and
+  primitive-local index to find the original triangle, interpolate UVs with
+  the candidate barycentrics, and call the real `cutThereRay` from
+  `fast_cuts.slang`. Select the exact cutout mode. Commit a triangle only
+  if that predicate says it blocks. A ray through a known hole must reach the
+  receiver or miss, according to the fixture. The paired solid-leaf ray must
+  be blocked. On both machines use the real `traceShadow` from
+  `fast_shadows.slang` to emit a 0/1 visibility value for each of the same
+  10,000 stored rays. Record their inputs and first differing ray.
+- **Acceptance.** Require identical visibility bits for all 10,000 rays,
+  including the hole/solid and moving-body witnesses, and exact IDs on the
+  witnesses. Compare same-size final sRGB PNGs with `rendom compare` and
+  a per-channel diff. The Air proof allows one 8-bit code
+  value in any RGB channel at any pixel, with alpha exact. The same-card
+  seam check is zero changed pixels. Keep timings and memory separately
+  from parity, and report the first named failing step with its smallest
+  reproducible input.

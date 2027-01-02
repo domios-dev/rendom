@@ -14,6 +14,13 @@ pub enum Memory {
     Readback,
 }
 
+/// A temporary allocation request whose representation is chosen by the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferRequest {
+    Bytes(u64),
+    Instances(u32),
+}
+
 /// The format of an image. Colours are linear unless the name says otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -48,6 +55,9 @@ impl Format {
     pub fn is_depth(self) -> bool {
         self == Format::Depth32Float
     }
+    pub(crate) fn is_uint(self) -> bool {
+        matches!(self, Self::R32Uint | Self::Rg32Uint)
+    }
     pub(crate) fn aspect(self) -> vk::ImageAspectFlags {
         if self.is_depth() {
             vk::ImageAspectFlags::DEPTH
@@ -73,6 +83,30 @@ impl Format {
     }
 }
 
+/// The uses requested when allocating an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageUsage(u8);
+
+impl ImageUsage {
+    pub const SAMPLED: Self = Self(1);
+    pub const STORAGE: Self = Self(2);
+    pub const COPY_FROM: Self = Self(4);
+    pub const COPY_TO: Self = Self(8);
+    pub const ATTACHMENT: Self = Self(16);
+
+    pub fn contains(self, usage: Self) -> bool {
+        self.0 & usage.0 == usage.0
+    }
+}
+
+impl std::ops::BitOr for ImageUsage {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageDesc {
     pub width: u32,
@@ -80,6 +114,8 @@ pub struct ImageDesc {
     pub depth: u32,
     pub format: Format,
     pub samples: u32,
+    /// Defaults to the supported uses for the format, shape and sample count.
+    pub usage: Option<ImageUsage>,
 }
 
 impl ImageDesc {
@@ -90,6 +126,7 @@ impl ImageDesc {
             depth: 1,
             format,
             samples: 1,
+            usage: None,
         }
     }
     pub fn volume(width: u32, height: u32, depth: u32, format: Format) -> Self {
@@ -99,6 +136,7 @@ impl ImageDesc {
             depth,
             format,
             samples: 1,
+            usage: None,
         }
     }
     pub fn msaa(width: u32, height: u32, format: Format, samples: u32) -> Self {
@@ -108,8 +146,46 @@ impl ImageDesc {
             depth: 1,
             format,
             samples: samples.max(1),
+            usage: None,
         }
     }
+    pub fn usage(self) -> ImageUsage {
+        self.usage.unwrap_or_else(|| self.supported_usage())
+    }
+
+    fn supported_usage(self) -> ImageUsage {
+        use ImageUsage as U;
+        if self.format.is_depth() || self.samples > 1 {
+            U::ATTACHMENT | U::SAMPLED
+        } else {
+            let uses = U::STORAGE | U::SAMPLED | U::COPY_FROM | U::COPY_TO;
+            if self.is_3d() { uses } else { uses | U::ATTACHMENT }
+        }
+    }
+
+    /// A transfer clear of a single-sampled color image.
+    pub fn can_clear_color(self) -> bool {
+        !self.format.is_depth() && self.samples <= 1 && self.usage().contains(ImageUsage::COPY_TO)
+    }
+
+    pub(crate) fn require_blit_to(self, name: &str, to: Self, destination: &str) -> Result<()> {
+        if self.format.is_depth() || to.format.is_depth()
+            || self.format.is_uint() != to.format.is_uint()
+            || self.samples > 1 || to.samples > 1
+            || self.is_3d() || to.is_3d()
+        {
+            return Err(Error::new(
+                "gpu.blit",
+                format!(
+                    "Cannot blit '{name}' ({:?}, {}x) into '{destination}' ({:?}, {}x)",
+                    self.format, self.samples, to.format, to.samples,
+                ),
+                "Blit single-sampled two-dimensional colour images. Use integer formats on both ends when blitting integer values.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_3d(&self) -> bool {
         self.depth > 1
     }
@@ -311,6 +387,7 @@ pub(crate) struct BufferInner {
     pub addr: u64,
     pub ptr: *mut u8,
     kind: Memory,
+    pub(crate) instances: Option<u32>,
     pub touched: Mutex<Touched>,
 }
 // SAFETY: `ptr` is mapped memory that lives as long as the buffer. A shared buffer is written through it only in
@@ -387,6 +464,16 @@ impl Core {
 }
 
 impl Device {
+    /// Tests whether a device-local allocation can be used for a new temporary resource.
+    pub fn can_reuse_buffer(&self, buffer: &Buffer, request: BufferRequest) -> bool {
+        Arc::ptr_eq(&self.0.core, &buffer.0.core)
+            && buffer.0.kind == Memory::Device
+            && match request {
+                BufferRequest::Bytes(bytes) => buffer.0.instances.is_none() && buffer.size() == bytes,
+                BufferRequest::Instances(count) => buffer.0.instances == Some(count),
+            }
+    }
+
     /// New buffer. The bytes are undefined until something writes them.
     pub fn buffer(&self, name: &str, size: u64, memory: Memory) -> Result<Buffer> {
         self.0
@@ -455,6 +542,7 @@ impl Core {
                 addr: 0,
                 ptr: std::ptr::null_mut(),
                 kind,
+                instances: None,
                 touched: Mutex::default(),
             };
             b.mem = self.allocate(
@@ -518,15 +606,23 @@ impl Core {
                 ));
             }
         };
-        let usage = if desc.format.is_depth() {
-            U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
-        } else if desc.samples > 1 {
-            U::COLOR_ATTACHMENT | U::SAMPLED
-        } else if is_3d {
-            U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST
-        } else {
-            U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST | U::COLOR_ATTACHMENT
-        };
+        let intent = desc.usage();
+        if !desc.supported_usage().contains(intent) || (is_3d && (desc.format.is_depth() || desc.samples > 1)) {
+            return Err(Error::new(
+                "gpu.image_usage",
+                format!("The format, dimensions and samples of '{name}' do not support the requested uses"),
+                "Choose uses that fit the format and sample count. Use two-dimensional depth and multisampled images.",
+            ));
+        }
+        let attachment = if desc.format.is_depth() { U::DEPTH_STENCIL_ATTACHMENT } else { U::COLOR_ATTACHMENT };
+        let usage = [
+            (ImageUsage::SAMPLED, U::SAMPLED),
+            (ImageUsage::STORAGE, U::STORAGE),
+            (ImageUsage::COPY_FROM, U::TRANSFER_SRC),
+            (ImageUsage::COPY_TO, U::TRANSFER_DST),
+            (ImageUsage::ATTACHMENT, attachment),
+        ].into_iter().filter(|(wanted, _)| intent.contains(*wanted))
+            .fold(U::empty(), |usage, (_, flag)| usage | flag);
         let range = vk::ImageSubresourceRange {
             aspect_mask: desc.format.aspect(),
             ..WHOLE
@@ -572,7 +668,8 @@ impl Core {
             self.dev
                 .bind_image_memory(image, i.mem, 0)
                 .map_err(|r| self.error(&what, r))?;
-            i.view = self
+            if usage.intersects(U::SAMPLED | U::STORAGE | attachment) {
+                i.view = self
                 .dev
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -586,7 +683,8 @@ impl Core {
                         .subresource_range(range),
                     None,
                 )
-                .map_err(|r| self.error(&what, r))?;
+                    .map_err(|r| self.error(&what, r))?;
+            }
             Ok(i)
         }
     }
@@ -701,6 +799,17 @@ impl Buffer {
 }
 
 impl Image {
+    pub(crate) fn require_usage(&self, usage: ImageUsage) -> Result<()> {
+        if !self.desc().usage().contains(usage) {
+            return Err(Error::new(
+                "gpu.image_usage",
+                format!("The image '{}' was not allocated for this use", self.name()),
+                "Declare all uses in the image description before allocating it.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Are both handles of the same image?
     pub fn is(&self, other: &Image) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

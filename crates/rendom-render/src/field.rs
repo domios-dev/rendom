@@ -583,7 +583,7 @@ mod tests {
         let source = rendom_shader::ShaderSource::file("<rendom>/render/ask_pattern.slang")
             .include_dir(rendom_core::SLANG_FOLDER)
             .with_file("film_field.slang", stub);
-        let shader = compiler.compile(&source).expect("ask_pattern.slang compiles to valid SPIR-V");
-        assert!(!shader.spirv.is_empty());
+        let shader = compiler.compile(&source).expect("ask_pattern.slang compiles");
+        assert!(!shader.binary(Default::default()).unwrap().is_empty());
     }
 }

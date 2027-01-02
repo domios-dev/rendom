@@ -348,7 +348,8 @@ uint4 four(uint i) {{ return FOUR[i]; }}
     assert_eq!(tables.words.len(), 100 * 8 + 100 * 4 + 300);
     assert_eq!(shader.layout.params.len(), 2, "the tables are no input");
     // the program itself is short now
-    assert!(shader.spirv.len() < 2000, "{}", shader.spirv.len());
+    let bytes = shader.binary(gpu.target()).unwrap().len();
+    assert!(bytes < 8000, "{bytes}");
 
     let order: Vec<u32> = (0..100).map(|n| n * 37 % 100).collect();
     let from = gpu.upload("order", &order).unwrap();

@@ -3,7 +3,7 @@
 //! Isolated from compute passes in `commands.rs`: uses core Vulkan 1.3 `vkCmdBeginRendering`
 //! with hardware 4x MSAA color/depth attachments and vertex-pulling indexed/instanced draws.
 
-use crate::commands::{BindingValues, Held};
+use crate::commands::Held;
 use crate::device::Core;
 use crate::kernel::descriptor;
 use crate::{Binding, Buffer, Commands, Device, Error, Format, Image, Result};
@@ -122,25 +122,25 @@ impl ClearColor {
 
 /// One colour attachment of a dynamic rendering pass.
 #[derive(Clone)]
-pub struct ColorAttachment {
-    pub image: Image,
+pub struct ColorAttachment<I = Image> {
+    pub image: I,
     pub clear: Option<ClearColor>,
     pub store: bool,
 }
 
 /// Depth attachment of a dynamic rendering pass.
 #[derive(Clone)]
-pub struct DepthAttachment {
-    pub image: Image,
+pub struct DepthAttachment<I = Image> {
+    pub image: I,
     pub clear: Option<f32>,
     pub store: bool,
 }
 
 /// Indexed, indirect, or non-indexed draw geometry inside a dynamic rendering pass.
 #[derive(Clone)]
-pub enum DrawGeometry {
+pub enum DrawGeometry<B = Buffer> {
     Indexed {
-        index_buffer: Buffer,
+        index_buffer: B,
         index_offset: u32,
         index_count: u32,
         vertex_offset: i32,
@@ -148,14 +148,14 @@ pub enum DrawGeometry {
         first_instance: u32,
     },
     IndexedIndirect {
-        index_buffer: Buffer,
-        indirect_buffer: Buffer,
+        index_buffer: B,
+        indirect_buffer: B,
         offset: u64,
         draw_count: u32,
         stride: u32,
     },
     Indirect {
-        indirect_buffer: Buffer,
+        indirect_buffer: B,
         offset: u64,
         draw_count: u32,
         stride: u32,
@@ -168,12 +168,19 @@ pub enum DrawGeometry {
     },
 }
 
-/// One draw call inside a dynamic rendering pass.
-#[derive(Clone)]
-pub struct DrawCall {
-    pub pipeline: GraphicsPipeline,
-    pub bindings: Vec<(String, Binding)>,
-    pub geometry: DrawGeometry,
+impl<B> DrawGeometry<B> {
+    pub(crate) fn try_map<T>(&self, mut map: impl FnMut(&B) -> Result<T>) -> Result<DrawGeometry<T>> {
+        Ok(match *self {
+            Self::Indexed { ref index_buffer, index_offset, index_count, vertex_offset, instance_count, first_instance } =>
+                DrawGeometry::Indexed { index_buffer: map(index_buffer)?, index_offset, index_count, vertex_offset, instance_count, first_instance },
+            Self::IndexedIndirect { ref index_buffer, ref indirect_buffer, offset, draw_count, stride } =>
+                DrawGeometry::IndexedIndirect { index_buffer: map(index_buffer)?, indirect_buffer: map(indirect_buffer)?, offset, draw_count, stride },
+            Self::Indirect { ref indirect_buffer, offset, draw_count, stride } =>
+                DrawGeometry::Indirect { indirect_buffer: map(indirect_buffer)?, offset, draw_count, stride },
+            Self::Direct { vertex_count, instance_count, first_vertex, first_instance } =>
+                DrawGeometry::Direct { vertex_count, instance_count, first_vertex, first_instance },
+        })
+    }
 }
 
 const DIGEST: usize = 64;
@@ -499,28 +506,13 @@ struct PreparedDraw {
 }
 
 impl Commands {
-    /// Records one Vulkan 1.3 dynamic rendering pass (`vkCmdBeginRendering` .. `vkCmdEndRendering`)
-    /// with all barriers emitted cleanly beforehand so synchronization validation passes cleanly.
-    pub fn render_pass(
-        &mut self,
-        width: u32,
-        height: u32,
-        colors: &[ColorAttachment],
-        depth: Option<&DepthAttachment>,
-        draws: &[DrawCall],
-    ) -> Result<()> {
-        self.render_with(width, height, colors, depth, draws.iter().map(|draw| {
-            (&draw.pipeline, BindingValues::NamedDraw(&draw.bindings), &draw.geometry)
-        }))
-    }
-
     pub(crate) fn render_with<'a>(
         &mut self,
         width: u32,
         height: u32,
         colors: &[ColorAttachment],
         depth: Option<&DepthAttachment>,
-        draws: impl ExactSizeIterator<Item = (&'a GraphicsPipeline, BindingValues<'a>, &'a DrawGeometry)>,
+        draws: impl ExactSizeIterator<Item = (&'a GraphicsPipeline, &'a [Option<Binding>], &'a DrawGeometry)>,
     ) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -545,7 +537,7 @@ impl Commands {
                     )
                 };
                 let given = bindings
-                    .get(index, &param.name)
+                    .get(index).and_then(Option::as_ref)
                     .ok_or_else(|| missing("got nothing"))?;
                 match (param.kind, given) {
                     (ParamKind::Push { size } | ParamKind::Constants { size }, Binding::Constants(bytes)) => {
