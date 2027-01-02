@@ -373,7 +373,7 @@ pub fn update_state_at(
 }
 
 /// `true` when `space_at` is guaranteed constant (`Ok(own)`) for every tick.
-fn is_static_rest_object(object: &Object) -> bool {
+pub(crate) fn is_static_rest_object(object: &Object) -> bool {
     if !object.keys.is_empty() {
         return false;
     }

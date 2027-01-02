@@ -54,6 +54,10 @@ pub(crate) fn rounded(points: &[Vec3], trim_limit: f32) -> Vec<(Vec3, f64)> {
         if turn > 0.99999 {
             continue;
         }
+        if turn <= -0.99999 {
+            route.push((at, 0.0));
+            continue;
+        }
         let speed = 0.45 + 0.55 * f64::from((turn + 1.0) * 0.5).sqrt();
         if trim_limit == 0.0 {
             route.push((at, speed));
@@ -277,5 +281,19 @@ mod tests {
             );
         }
         assert_eq!(walk.place(first.at), path[2]);
+    }
+    #[test]
+    fn a_reversal_walks_all_the_way_and_stops_before_turning_back() {
+        let points = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let route = rounded(&points, 0.18);
+        assert_eq!(
+            route,
+            vec![(points[0], 1.0), (points[1], 0.0), (points[2], 1.0)]
+        );
+        let walk = Walk::along(Tick(0), &route, 1.4).unwrap();
+        assert_eq!(walk.path[0].exit, 0.0);
+        assert_eq!(walk.path[1].entry, 0.0);
+        assert!((walk.place(Tick(walk.ends().0 / 2))[0] - 2.0).abs() < 1.0e-5);
+        assert_eq!(walk.place(walk.ends()), points[2]);
     }
 }

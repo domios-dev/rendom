@@ -37,7 +37,7 @@ fn draft_with_clock(value: &Value, time: FilmTime) -> Draft {
 }
 
 #[test]
-fn camera_and_track_wait_for_the_walk_but_a_destination_key_can_form_a_circle() {
+fn camera_and_track_wait_for_the_walk_and_a_destination_can_use_its_start() {
     let mut value = authored();
     let scene = draft(&value);
     let mut strikes = scene.time().strikes.clone();
@@ -49,14 +49,117 @@ fn camera_and_track_wait_for_the_walk_but_a_destination_key_can_form_a_circle() 
     assert!(order.next(&scene, &strikes).unwrap().is_none());
 
     value["objects"][1]["keys"] = json!([{"at":"to_lamp.starts","pos":[4,0,0.2]}]);
-    let scene = draft(&value);
-    let fault = Order::new(&scene)
+    let scene = perform_scene(&value).unwrap();
+    assert!(scene.performance_notes().held.is_empty());
+}
+
+#[test]
+fn two_walkers_can_plan_past_doors_that_wait_for_either_walker() {
+    let mut raw = authored();
+    for (name, y, strike) in [
+        ("arrival_door", 10.0, "to_lamp.ends"),
+        ("other_arrival_door", 11.0, "z_walk.ends"),
+        ("start_door", 12.0, "to_lamp.starts"),
+        ("other_start_door", 13.0, "z_walk.starts"),
+    ] {
+        raw["objects"].as_array_mut().unwrap().push(json!({
+            "name":name,"class":"block","size":[0.2,0.2,0.5],"at":[1, y, 0.25],"look":"dark_floor",
+            "keys":[{"at":strike,"pos":[2, y, 0.25]}]
+        }));
+    }
+    raw["objects"].as_array_mut().unwrap().push(json!({
+        "name":"other","class":"block","size":[0.4,0.4,0.4],"at":[0,-5,0.2],"look":"dark_floor"
+    }));
+    raw["acts"].as_array_mut().unwrap().push(Value::Null);
+    for from in [json!(0), json!(0.5), json!("to_lamp.ends")] {
+        raw["acts"][1] = json!({
+            "name":"z_walk","who":"other","do":"walk_to","from":from,"to":[2,-5,0.2]
+        });
+        let a = perform_scene(&raw).unwrap();
+        let held = &a.performance_notes().held;
+        for name in ["arrival_door", "other_arrival_door", "other_start_door"] {
+            assert!(held.iter().any(|item| item.as_str() == name), "{name}");
+        }
+        assert!(!held.iter().any(|item| item.as_str() == "start_door"));
+        raw["acts"].as_array_mut().unwrap().reverse();
+        let b = perform_scene(&raw).unwrap();
+        assert_eq!(shot_bytes(&a), shot_bytes(&b));
+        raw["acts"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
+fn an_unresolved_goal_requires_an_exact_or_held_previous_key() {
+    for field in ["to", "by"] {
+        let mut raw = authored();
+        raw["acts"][0]["from"] = json!(0.4);
+        if field == "by" {
+            raw["acts"][0]["by"] = json!([[1, 0.7, 0.2], [1.9, 0.7, 0.2], "lamp"]);
+            raw["acts"][0]["to"] = json!([4, 1, 0.2]);
+            raw["objects"][1]["hidden"] = json!(true);
+        }
+        raw["objects"][1]["keys"] = json!([
+            {"at":0,"pos":[3,0,0.2]},
+            {"at":"to_lamp.ends","pos":[3,2,0.2]}
+        ]);
+        let error = perform_scene(&raw).unwrap_err();
+        assert_eq!(error.code, "act.circle");
+        assert!(error.message.contains("lamp"));
+        raw["objects"][1]["keys"][0]["ease"] = json!("hold");
+        perform_scene(&raw).unwrap();
+        raw["objects"][1]["keys"][0]["ease"] = json!("line");
+        raw["objects"][1]["keys"][0]["at"] = json!(0.4);
+        perform_scene(&raw).unwrap();
+    }
+}
+
+#[test]
+fn stand_and_walk_at_the_same_tick_refuse_before_planning_the_path() {
+    let mut raw = authored();
+    raw["acts"][0]["pace"] = json!(0);
+    raw["acts"]
+        .as_array_mut()
         .unwrap()
-        .next(&scene, &scene.time().strikes)
-        .unwrap_err();
-    assert_eq!(fault.code, "act.circle");
-    assert!(fault.message.contains("lamp.keys[0]"));
-    assert_ne!(fault.place, fault.more[0].place);
+        .push(json!({"name":"stance","who":"box","do":"stand","from":0}));
+    for _ in 0..2 {
+        let error = perform_scene(&raw).unwrap_err();
+        assert_eq!(error.code, "perform.two_writers");
+        assert!(error.message.contains("stance"));
+        raw["acts"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
+#[ignore = "release CPU planning measurement"]
+fn planning_four_hundred_walks() {
+    let mut raw = authored();
+    raw["shots"][0]["camera"][1]["at"] = json!(4);
+    raw["tracks"]["window_light"][1]["at"] = json!(4);
+    raw["acts"] = json!(
+        (0..400)
+            .map(|row| json!({
+                "name":format!("walk_{row:04}"), "who":format!("body_{row:04}"),
+                "do":"walk_to", "from":(row % 12) as f32 * 0.25, "to":[1,row*3,0.2]
+            }))
+            .collect::<Vec<_>>()
+    );
+    for count in [400, 1000] {
+        raw["objects"] = json!(
+            (0..count)
+                .map(|row| json!({
+                    "name":format!("body_{row:04}"),"class":"block","size":[0.4,0.4,0.4],
+                    "at":[0,row*3,0.2],"look":"dark_floor"
+                }))
+                .collect::<Vec<_>>()
+        );
+        let draft = draft(&raw);
+        let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+        let start = std::time::Instant::now();
+        let play = crate::Play::new(draft, &solid).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(play.actions.len(), 400);
+        eprintln!("400 walks among {count} bodies, planning: {elapsed:?}");
+    }
 }
 
 #[test]
@@ -540,8 +643,12 @@ fn the_authored_rest_is_in_the_shot_key_and_old_parts_are_collected() {
     let (updated, report) = sample(&scene);
     assert_eq!((report.performed, report.reused), (2, 0));
     assert_ne!(shot_bytes(&original), shot_bytes(&updated));
-    assert_eq!(shot_bytes(&updated), shot_bytes(&perform_scene(&scene).unwrap()));
-    let parts = std::fs::read_dir(home.path()).unwrap()
+    assert_eq!(
+        shot_bytes(&updated),
+        shot_bytes(&perform_scene(&scene).unwrap())
+    );
+    let parts = std::fs::read_dir(home.path())
+        .unwrap()
         .filter_map(Result::ok)
         .filter(|file| file.file_name().to_string_lossy().starts_with("shot."))
         .count();
@@ -553,7 +660,10 @@ fn kept_and_frozen_rows_retain_route_diagnostics() {
     let mut raw = authored();
     raw["objects"][2]["hidden"] = json!(true);
     let snapshot = perform_scene(&raw).unwrap();
-    assert_eq!(snapshot.performance_notes().omitted, [Name::new("stone").unwrap()]);
+    assert_eq!(
+        snapshot.performance_notes().omitted,
+        [Name::new("stone").unwrap()]
+    );
     let draft = draft(&raw);
     let home = tempfile::tempdir().unwrap();
     crate::freeze(&snapshot, draft.time(), &home.path().join("kept")).unwrap();
@@ -561,6 +671,10 @@ fn kept_and_frozen_rows_retain_route_diagnostics() {
     let (reopened, report) = crate::perform_cached(draft.clone(), &solid, home.path()).unwrap();
     assert_eq!(report.omitted, snapshot.performance_notes().omitted);
     assert_eq!(reopened.performance_notes(), snapshot.performance_notes());
-    assert_eq!(crate::open_frozen(draft, &home.path().join("kept")).unwrap().performance_notes(),
-        snapshot.performance_notes());
+    assert_eq!(
+        crate::open_frozen(draft, &home.path().join("kept"))
+            .unwrap()
+            .performance_notes(),
+        snapshot.performance_notes()
+    );
 }

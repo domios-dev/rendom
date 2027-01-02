@@ -19,18 +19,25 @@ pub(crate) struct Order {
     pose: BTreeMap<Name, Vec<usize>>,
     base: BTreeMap<Name, Vec<usize>>,
     remaining: BTreeSet<usize>,
+    name_order: Vec<usize>,
+    act_times: Vec<[Name; 2]>,
 }
 
 impl Order {
     pub(crate) fn new(draft: &Draft) -> Result<Self, Error> {
         let scene = draft.scene();
         let acts = scene.acts.clone();
+        let mut name_order: Vec<_> = (0..acts.len()).collect();
+        name_order.sort_by_key(|&index| &acts[index].name);
+        let act_times = acts.iter().map(|act| act_strikes(&act.name)).collect();
         let mut order = Self {
             nodes: Vec::new(),
             strikes: BTreeMap::new(),
             pose: BTreeMap::new(),
             base: BTreeMap::new(),
             remaining: (0..acts.len()).collect(),
+            name_order,
+            act_times,
             acts,
         };
         for (index, act) in order.acts.iter().enumerate() {
@@ -46,8 +53,8 @@ impl Order {
                     })
                     .collect(),
             });
-            for name in act_strikes(&act.name) {
-                if draft.time().strikes.0.contains_key(&name) {
+            for name in &order.act_times[index] {
+                if draft.time().strikes.0.contains_key(name) {
                     let fault = refused(
                         "perform.two_writers",
                         format!("the clock and act {} both write {name}", act.name),
@@ -55,7 +62,7 @@ impl Order {
                     );
                     return Err(located(fault, draft.place(&path)));
                 }
-                order.strikes.insert(name, index);
+                order.strikes.insert(name.clone(), index);
             }
             let subject = scene.object(act.who.as_str()).expect("checked act subject");
             if act.deed.layers(subject).contains(&Layer::Base) {
@@ -164,11 +171,16 @@ impl Order {
             Deed::WalkTo { .. } => 1,
             _ => 2,
         };
-        let mut indices: Vec<_> = self.remaining.iter().copied().collect();
-        indices.sort_by_key(|&index| &self.acts[index].name);
+        let indices: Vec<_> = self
+            .name_order
+            .iter()
+            .copied()
+            .filter(|index| self.remaining.contains(index))
+            .collect();
         for &index in &indices {
             let act = &self.acts[index];
             let start = act.from.resolve(strikes).ok();
+            let own_start = &self.act_times[index][0];
             let mut needs = Vec::new();
             for node in [index].into_iter().chain(self.read_nodes(index)) {
                 for when in &self.nodes[node].times {
@@ -178,7 +190,10 @@ impl Order {
                         else {
                             return Err(located(fault, draft.place(&self.nodes[node].path)));
                         };
-                        if node == index || !self.at_or_after_end(when, index) {
+                        if node == index
+                            || (when.strike.as_ref() != Some(own_start)
+                                && !self.at_or_after_end(when, index))
+                        {
                             needs.push((*writer, node));
                         }
                     }
@@ -208,10 +223,10 @@ impl Order {
                         continue;
                     }
                     let from = &self.acts[writer].from;
-                    if self.at_or_after_end(from, index) {
+                    let other = from.resolve(strikes).ok();
+                    if other.is_none() && self.at_or_after_end(from, index) {
                         continue;
                     }
-                    let other = from.resolve(strikes).ok();
                     if start.zip(other).is_some_and(|(start, other)| {
                         other > start
                             || (other == start
@@ -302,7 +317,7 @@ impl Order {
     }
 
     fn at_or_after_end<'a>(&'a self, mut when: &'a When, index: usize) -> bool {
-        let end = act_strikes(&self.acts[index].name)[1].clone();
+        let end = &self.act_times[index][1];
         for _ in 0..=self.acts.len() {
             if when.plus.0 < 0 {
                 return false;
@@ -310,7 +325,7 @@ impl Order {
             let Some(name) = &when.strike else {
                 return false;
             };
-            if name == &end {
+            if name == end {
                 return true;
             }
             let Some(&writer) = self.strikes.get(name) else {

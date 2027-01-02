@@ -22,7 +22,7 @@ rendom scene act add to_lamp box walk_to lamp from=0 stop=0.9 --by anna
 - `by` lists waypoints and defaults to straight. `stop` defaults to zero metres. `pace` defaults to 1.4 m/s. Turns slow the walk. Omitted fields stay omitted.
 - Use `to_lamp.starts` and `to_lamp.ends` in light tracks or camera keys. A look follows its named target. An authored limb target lasts until its first act.
 - Use `scene act set`, `rm` and `list` to edit the line. `--dry-run` checks the change before writing.
-- `rendom act keep` pins rows. Retake after edits. The same build and platform produce the same rows; farm nodes draw frozen rows.
+- `rendom act keep` pins rows. An edit or engine update can make them stale. Run it again to replace them.
 
 ## Picture
 

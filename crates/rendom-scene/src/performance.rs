@@ -329,6 +329,13 @@ impl Draft {
 
     /// Checks the authored writers together with the spans supplied by the performer.
     pub fn check_writers(&self, strikes: Option<&Strikes>, performed: &[crate::WriterSpan]) -> Result<(), Error> {
+        let mut spans = self.authored_writers(strikes)?;
+        spans.extend_from_slice(performed);
+        crate::check_writers(&spans)
+    }
+
+    /// The authored pose writers and their source locations, before adding performed spans.
+    pub fn authored_writers(&self, strikes: Option<&Strikes>) -> Result<Vec<crate::WriterSpan>, Error> {
         let mut spans = crate::writers::existing_writers(&self.scene, strikes)?;
         for span in &mut spans {
             let path = if self.scene.tracks.contains_key(&span.writer) {
@@ -342,8 +349,7 @@ impl Draft {
             };
             span.place = Some(self.place(&path));
         }
-        spans.extend_from_slice(performed);
-        crate::check_writers(&spans)
+        Ok(spans)
     }
 
     /// An act may depend on another act whose strike the performer has yet to supply.
@@ -373,6 +379,14 @@ impl Draft {
         &self, object: &crate::Object, strikes: &Strikes, tick: Tick, base: Option<Base>,
     ) -> Result<crate::ObjectState, Error> {
         crate::state::draft_body_at(object, strikes, tick, base)
+    }
+
+    /// An authored body whose box is independent of the clock.
+    pub fn resting_body(&self, object: &crate::Object) -> Option<crate::ObjectState> {
+        crate::state::is_static_rest_object(object).then(|| {
+            self.body_at(object, &self.time.strikes, Tick(0), None)
+                .expect("a rest body has no time dependencies")
+        })
     }
 
     /// Combines the two strike sources and checks all dependent times against the resulting clock.

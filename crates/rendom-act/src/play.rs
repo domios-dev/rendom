@@ -4,8 +4,8 @@ use crate::walk::{Walk, length, rounded};
 use rendom_core::math::{Vec3, add, scale, sub, turn_around};
 use rendom_core::{Error, Name, Place, Strikes, Tick};
 use rendom_scene::{
-    Act, Base, BaseStep, Build, Channel, Deed, Draft, Goal, Layer, Object, Performance,
-    PerformanceNotes, Performed, Snapshot, WorldBox, WriterSpan, act_strikes,
+    Act, Base, BaseStep, Build, Channel, Deed, Draft, Ease, Goal, Layer, Object, ObjectState,
+    Performance, PerformanceNotes, Performed, Snapshot, WorldBox, WriterSpan, act_strikes,
 };
 use rendom_solid::{Capsule, Solid, What};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +66,65 @@ struct Read {
     place: Place,
 }
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    low: Vec3,
+    high: Vec3,
+}
+
+impl Bounds {
+    fn enclosing(points: impl IntoIterator<Item = Vec3>, below: Vec3, above: Vec3) -> Self {
+        let mut low = [f32::INFINITY; 3];
+        let mut high = [f32::NEG_INFINITY; 3];
+        for point in points {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(point[axis]);
+                high[axis] = high[axis].max(point[axis]);
+            }
+        }
+        let farthest = low
+            .into_iter()
+            .chain(high)
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        let pad = [0.001 + 8.0 * f32::EPSILON * farthest; 3];
+        Self {
+            low: sub(sub(low, below), pad),
+            high: add(add(high, above), pad),
+        }
+    }
+
+    fn body(space: WorldBox) -> Self {
+        Self::enclosing(space.corners(), [0.0; 3], [0.0; 3])
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        (0..3).all(|axis| self.low[axis] <= other.high[axis] && other.low[axis] <= self.high[axis])
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            low: std::array::from_fn(|axis| self.low[axis].min(other.low[axis])),
+            high: std::array::from_fn(|axis| self.high[axis].max(other.high[axis])),
+        }
+    }
+}
+
+struct RouteRead {
+    who: Name,
+    tick: Tick,
+    bounds: Vec<Bounds>,
+    place: Place,
+}
+
+enum PlanningPose<'a> {
+    Required {
+        order: Option<&'a Order>,
+        act: &'a Name,
+    },
+    Bystander,
+}
+
 /// Performs scene acts first, then accepts additional declarations in order.
 pub struct Play<'s> {
     pub(crate) draft: Draft,
@@ -75,6 +134,12 @@ pub struct Play<'s> {
     pub(crate) actions: BTreeMap<Name, Vec<Action>>,
     pub(crate) channels: BTreeMap<Name, BTreeMap<Name, Channel>>,
     reads: Vec<Read>,
+    routes: Vec<RouteRead>,
+    objects: BTreeMap<Name, usize>,
+    resting: Vec<Option<(ObjectState, Option<Bounds>)>>,
+    reachable: Vec<Option<Bounds>>,
+    unsupported: Vec<bool>,
+    authored_writers: BTreeMap<Name, Vec<WriterSpan>>,
     pub(crate) left_out: BTreeSet<Name>,
     pub(crate) held: BTreeSet<Name>,
     pub(crate) route_warnings: BTreeSet<String>,
@@ -84,6 +149,42 @@ pub struct Play<'s> {
 impl<'s> Play<'s> {
     pub fn new(draft: Draft, solid: &'s Solid) -> Result<Self, Error> {
         let mut order = Order::new(&draft)?;
+        let objects = draft
+            .scene()
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(row, object)| (object.name.clone(), row))
+            .collect();
+        let resting: Vec<_> = draft
+            .scene()
+            .objects
+            .iter()
+            .map(|object| {
+                draft.resting_body(object).map(|state| {
+                    let bounds = state.space().ok().map(Bounds::body);
+                    (state, bounds)
+                })
+            })
+            .collect();
+        let reachable = resting
+            .iter()
+            .map(|rest| rest.as_ref().and_then(|(_, bounds)| *bounds))
+            .collect();
+        let omitted: BTreeSet<_> = solid.left_out().iter().collect();
+        let unsupported = draft
+            .scene()
+            .objects
+            .iter()
+            .map(|object| omitted.contains(&object.name))
+            .collect();
+        let mut authored_writers = BTreeMap::<Name, Vec<_>>::new();
+        for span in draft.authored_writers(None)? {
+            authored_writers
+                .entry(span.who.clone())
+                .or_default()
+                .push(span);
+        }
         let mut play = Self {
             strikes: draft.time().strikes.clone(),
             draft,
@@ -92,6 +193,12 @@ impl<'s> Play<'s> {
             actions: BTreeMap::new(),
             channels: BTreeMap::new(),
             reads: Vec::new(),
+            routes: Vec::new(),
+            objects,
+            resting,
+            reachable,
+            unsupported,
+            authored_writers,
             left_out: BTreeSet::new(),
             held: BTreeSet::new(),
             route_warnings: BTreeSet::new(),
@@ -127,7 +234,6 @@ impl<'s> Play<'s> {
             );
             return Err(fault);
         }
-        let subject = self.object(&act.who)?;
         let starts = act.from.resolve(&self.strikes)?;
         let end = self.draft.time().end;
         if starts < Tick(0) || starts >= end {
@@ -141,21 +247,44 @@ impl<'s> Play<'s> {
                 "start the act inside the film",
             ));
         }
-        let mut spans = self.writer_spans();
-        if matches!(act.deed, Deed::WalkTo { .. }) {
-            spans.retain(|span| {
-                !self
-                    .actions
+        self.strikes.0.insert(starts_name.clone(), starts);
+        let result = self.plan_act(act, place, order, starts, end, ends_name);
+        if result.is_err() {
+            self.strikes.0.remove(&starts_name);
+        } else {
+            self.made.0.insert(starts_name, starts);
+        }
+        result
+    }
+
+    fn plan_act(
+        &mut self,
+        act: Act,
+        place: &Place,
+        order: Option<&Order>,
+        starts: Tick,
+        end: Tick,
+        ends_name: Name,
+    ) -> Result<Span, Error> {
+        let subject = self.object(&act.who)?;
+        let mut spans: Vec<_> = self
+            .authored_writers
+            .get(&act.who)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(
+                self.actions
                     .get(&act.who)
                     .into_iter()
                     .flatten()
-                    .any(|earlier| {
-                        earlier.starts == starts
-                            && matches!(earlier.movement, Movement::Stand(_))
-                            && earlier.act.name == span.writer
-                    })
-            });
-        }
+                    .map(Action::writer),
+            )
+            .chain(self.channel_places.iter().filter_map(|(name, place)| {
+                self.channel_writer(name, place)
+                    .filter(|span| span.who == act.who)
+            }))
+            .collect();
         let layers = act.deed.layers(subject);
         let first = spans.len();
         spans.extend(layers.into_iter().map(|layer| WriterSpan {
@@ -165,16 +294,25 @@ impl<'s> Play<'s> {
             writer: act.name.clone(),
             place: Some(place.clone()),
         }));
-        self.draft.check_writers(None, &spans)?;
+        rendom_scene::check_writers(&spans)?;
         spans.truncate(first);
         let mut read = Vec::new();
         let mut held = BTreeSet::new();
+        let mut route_read = Vec::new();
         let base = if matches!(act.deed, Deed::LookAt { .. }) {
             None
         } else {
-            self.planning_body(subject, starts, order, &act.name, &mut held)?
-                .pose
-                .base
+            self.planning_body(
+                subject,
+                starts,
+                PlanningPose::Required {
+                    order,
+                    act: &act.name,
+                },
+                &mut held,
+            )?
+            .pose
+            .base
         };
         let mut ends = starts;
         let mut omissions = BTreeSet::new();
@@ -230,7 +368,7 @@ impl<'s> Play<'s> {
                 let sharp = rounded(&points, 0.0);
                 let mut trims = [0.18, 0.045, 0.0].into_iter();
                 // Take the largest bend cleared by the same rigid sweep used on straights.
-                let (route, omitted, probes) = loop {
+                let (route, omitted) = loop {
                     let trim = trims.next().unwrap();
                     let route = if trim > 0.0 {
                         rounded(&points, trim)
@@ -238,26 +376,15 @@ impl<'s> Play<'s> {
                         sharp.clone()
                     };
                     let bend = route.iter().map(|(point, _)| *point).collect::<Vec<_>>();
-                    let mut probes = Vec::new();
-                    match self.check_path(
-                        subject,
-                        starts,
-                        &bend,
-                        order,
-                        &act.name,
-                        place,
-                        &mut held,
-                        &mut probes,
-                    ) {
+                    match self.check_path(subject, starts, &bend, &mut held, &mut route_read) {
                         Err(error)
                             if error.code == "act.blocked"
                                 && trim > 0.0
                                 && route.len() > sharp.len() => {}
-                        result => break (route, result?, probes),
+                        result => break (route, result?),
                     }
                 };
                 omissions = omitted;
-                read.extend(probes);
                 let walk = Walk::along(starts, &route, pace)?;
                 ends = walk.ends();
                 (Layer::Base, Movement::Walk { base, walk })
@@ -326,18 +453,34 @@ impl<'s> Play<'s> {
             entry: base,
         };
         spans.push(action.writer());
-        self.draft.check_writers(None, &spans)?;
+        rendom_scene::check_writers(&spans)?;
         let subject = self.object(&action.act.who)?;
         if let Some(base) = action.base(starts) {
             self.check_reads(subject, &action, base)?;
+            let row = self.objects[&action.act.who];
+            // A resting body has no clock-dependent shape. Accumulate every authored and
+            // performed place it can occupy, so a far-away walk never asks for its pose.
+            if let Some(reachable) = self.reachable[row] {
+                let at_start = Bounds::body(Self::body_with_base(subject, base));
+                self.reachable[row] = Some(
+                    route_read
+                        .iter()
+                        .copied()
+                        .fold(reachable.union(at_start), Bounds::union),
+                );
+            }
         }
-        self.strikes
-            .0
-            .extend([(starts_name.clone(), starts), (ends_name.clone(), ends)]);
-        self.made
-            .0
-            .extend([(starts_name, starts), (ends_name, ends)]);
+        self.strikes.0.insert(ends_name.clone(), ends);
+        self.made.0.insert(ends_name, ends);
         self.reads.extend(read);
+        if !route_read.is_empty() {
+            self.routes.push(RouteRead {
+                who: action.act.who.clone(),
+                tick: starts,
+                bounds: route_read,
+                place: place.clone(),
+            });
+        }
         self.left_out.extend(omissions);
         self.held.extend(held);
         let actions = self.actions.entry(action.act.who.clone()).or_default();
@@ -441,7 +584,71 @@ impl<'s> Play<'s> {
             ));
             return Err(error);
         }
+        let row = self.objects[&subject.name];
+        if self.unsupported[row] {
+            return Ok(());
+        }
+        for route in self
+            .routes
+            .iter()
+            .filter(|route| route.who != subject.name && route.tick >= newer.starts)
+        {
+            if self
+                .action_at(&subject.name, route.tick)
+                .is_some_and(|old| old.starts > newer.starts)
+            {
+                continue;
+            }
+            let candidate = newer.base(route.tick).unwrap_or(base);
+            let after = Self::body_with_base(subject, candidate);
+            let overlaps = |bounds| route.bounds.iter().any(|part| part.overlaps(bounds));
+            let after_near = overlaps(Bounds::body(after));
+            if !after_near && self.reachable[row].is_some_and(|bounds| !overlaps(bounds)) {
+                continue;
+            }
+            let before = self.box_at(subject, route.tick).ok();
+            if before == Some(after) {
+                continue;
+            }
+            if !after_near && !before.is_some_and(|space| overlaps(Bounds::body(space))) {
+                continue;
+            }
+            let next =
+                "declare the obstacle's motion before planning the walk, or use a different time";
+            let mut error = located(
+                refused(
+                    "perform.too_late",
+                    format!(
+                        "{} would change the route clearance of {} at tick {}",
+                        newer.act.name, route.who, route.tick.0
+                    ),
+                    next,
+                ),
+                newer.place.clone(),
+            );
+            error.more.push(located(
+                refused(
+                    "perform.too_late",
+                    format!(
+                        "{} already checked the way past {}",
+                        route.who, subject.name
+                    ),
+                    next,
+                ),
+                route.place.clone(),
+            ));
+            return Err(error);
+        }
         Ok(())
+    }
+
+    fn body_with_base(object: &Object, base: Base) -> WorldBox {
+        let size = object.body();
+        WorldBox {
+            middle: base.place,
+            turn: base.turn,
+            size: std::array::from_fn(|axis| size[axis] * base.scale[axis]),
+        }
     }
 
     fn check_path(
@@ -449,27 +656,13 @@ impl<'s> Play<'s> {
         object: &Object,
         tick: Tick,
         points: &[Vec3],
-        order: Option<&Order>,
-        act: &Name,
-        place: &Place,
         held: &mut BTreeSet<Name>,
-        reads: &mut Vec<Read>,
+        checked: &mut Vec<Bounds>,
     ) -> Result<BTreeSet<Name>, Error> {
         if points.len() <= 1 {
             return Ok(BTreeSet::new());
         }
-        let bodies = self
-            .draft
-            .scene()
-            .objects
-            .iter()
-            .map(|other| self.planning_body(other, tick, order, act, held))
-            .collect::<Result<Vec<_>, _>>()?;
-        let here = self.solid.at_draft(&self.draft, &bodies)?;
-        let left_out: BTreeSet<_> = here.left_out().cloned().collect();
-        let space = self
-            .planning_body(object, tick, order, act, held)?
-            .space()?;
+        let space = self.box_at(object, tick)?;
         let half = space
             .corners()
             .into_iter()
@@ -483,23 +676,71 @@ impl<'s> Play<'s> {
             height: (2.0 * half[2]).max(2.0 * radius),
         };
         let foot = |point| add(point, [0.0, 0.0, -half[2]]);
-        for (other, state) in self
-            .draft
-            .scene()
-            .objects
-            .iter()
-            .zip(&bodies)
-            .filter(|(other, _)| other.name != object.name && !left_out.contains(&other.name))
-        {
-            if let Ok(answer) = state.space() {
-                reads.push(Read {
-                    who: other.name.clone(),
-                    tick,
-                    answer,
-                    place: place.clone(),
-                });
+        let parts: Vec<_> = points
+            .windows(2)
+            .map(|pair| {
+                Bounds::enclosing(
+                    [foot(pair[0]), foot(pair[1])],
+                    [radius, radius, 0.0],
+                    [radius, radius, body.height],
+                )
+            })
+            .collect();
+        checked.extend_from_slice(&parts);
+        let objects = &self.draft.scene().objects;
+        let mut posed = BTreeMap::new();
+        let mut candidates = Vec::new();
+        let mut left_out: BTreeSet<_> = self.solid.left_out().iter().cloned().collect();
+        for (row, other) in objects.iter().enumerate() {
+            // Still objects keep their authored boxes. The keyed bodies are also checked for
+            // unknown times, including distant bodies that need to be named in act show.
+            if self.reachable[row]
+                .is_some_and(|bounds| !parts.iter().any(|part| part.overlaps(bounds)))
+            {
+                continue;
             }
-            for pair in points.windows(2) {
+            let bounds = if let Some((_, bounds)) = &self.resting[row]
+                && !self.actions.contains_key(&other.name)
+            {
+                *bounds
+            } else {
+                let state = self.planning_body(other, tick, PlanningPose::Bystander, held)?;
+                let bounds = state.space().ok().map(Bounds::body);
+                posed.insert(row, state);
+                bounds
+            };
+            if self.unsupported[row] || other.name == object.name {
+                continue;
+            }
+            if let Some(bounds) = bounds {
+                if parts.iter().any(|part| part.overlaps(bounds)) {
+                    candidates.push((row, bounds));
+                }
+            } else {
+                left_out.insert(other.name.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(left_out);
+        }
+        let bodies: Vec<_> = (0..objects.len())
+            .map(|row| {
+                posed
+                    .remove(&row)
+                    .unwrap_or_else(|| self.resting[row].as_ref().unwrap().0.clone())
+            })
+            .collect();
+        let here = self.solid.at_draft(&self.draft, &bodies)?;
+        left_out.extend(here.left_out().cloned());
+        for (row, bounds) in candidates {
+            let other = &objects[row];
+            if left_out.contains(&other.name) {
+                continue;
+            }
+            for (pair, part) in points.windows(2).zip(&parts) {
+                if !part.overlaps(bounds) {
+                    continue;
+                }
                 if let Some(hit) =
                     here.sweep(body, foot(pair[0]), foot(pair[1]), What::Only(&other.name))?
                 {
@@ -518,13 +759,16 @@ impl<'s> Play<'s> {
     }
 
     pub(crate) fn object(&self, who: &Name) -> Result<&Object, Error> {
-        self.draft.scene().object(who.as_str()).ok_or_else(|| {
-            refused(
-                "act.unknown_thing",
-                format!("no thing named {who}"),
-                "name a thing from the scene",
-            )
-        })
+        self.objects
+            .get(who)
+            .map(|&row| &self.draft.scene().objects[row])
+            .ok_or_else(|| {
+                refused(
+                    "act.unknown_thing",
+                    format!("no thing named {who}"),
+                    "name a thing from the scene",
+                )
+            })
     }
 
     fn goal(
@@ -548,7 +792,12 @@ impl<'s> Play<'s> {
             )),
             Goal::Thing(name) => {
                 let answer = self
-                    .planning_body(self.object(name)?, tick, order, act, held)?
+                    .planning_body(
+                        self.object(name)?,
+                        tick,
+                        PlanningPose::Required { order, act },
+                        held,
+                    )?
                     .space()?;
                 reads.push(Read {
                     who: name.clone(),
@@ -573,17 +822,50 @@ impl<'s> Play<'s> {
         &self,
         object: &Object,
         tick: Tick,
-        order: Option<&Order>,
-        act: &Name,
+        needed: PlanningPose<'_>,
         held: &mut BTreeSet<Name>,
     ) -> Result<rendom_scene::ObjectState, Error> {
         let base = self
             .action_at(&object.name, tick)
             .and_then(|action| action.base(tick));
-        if let Some(index) = object.keys.iter().position(|key| {
-            key.at.resolve(&self.strikes).is_err()
-                && order.is_some_and(|order| order.waits_until_end(&key.at, act))
-        }) {
+        if let Some(index) = object
+            .keys
+            .iter()
+            .position(|key| key.at.resolve(&self.strikes).is_err())
+        {
+            if let PlanningPose::Required { order, act } = needed {
+                let unknown = &object.keys[index].at;
+                let future = order.is_some_and(|order| order.waits_until_end(unknown, act))
+                    || (unknown.strike.as_ref() == Some(&act_strikes(act)[1])
+                        && unknown.plus.0 >= 0);
+                let same_pose = index.checked_sub(1).is_some_and(|previous| {
+                    let key = &object.keys[previous];
+                    key.at
+                        .resolve(&self.strikes)
+                        .is_ok_and(|at| at == tick || (at < tick && key.ease == Ease::Hold))
+                });
+                if !future || !same_pose {
+                    let next = "set the preceding key to hold, start on that key, or give the moving key a clock time";
+                    let mut error = refused(
+                        "act.circle",
+                        format!(
+                            "{} needs the pose of {} before its key {} is known",
+                            act, object.name, index
+                        ),
+                        next,
+                    );
+                    let key_path = format!("/objects/{}/keys/{index}", self.objects[&object.name]);
+                    error.more.push(located(
+                        refused(
+                            "act.circle",
+                            format!("the time of this key on {} is still unknown", object.name),
+                            next,
+                        ),
+                        self.draft.place(&key_path),
+                    ));
+                    return Err(error);
+                }
+            }
             let mut last_known = object.clone();
             last_known.keys.truncate(index);
             held.insert(object.name.clone());
