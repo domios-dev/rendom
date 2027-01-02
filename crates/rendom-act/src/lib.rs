@@ -3,13 +3,18 @@
 mod feet;
 mod float;
 mod order;
+mod pelvis;
 mod play;
 mod rows;
+mod shoe;
+mod steps;
 mod stored;
+mod swing;
 mod walk;
 
+pub use feet::Walker as WalkProfile;
 pub use play::{Play, Span};
-pub use feet::{FootstepState, StepPlan, StepPose, WalkStep, Walker as WalkProfile};
+pub use steps::{FootstepState, StepPlan, StepPose, WalkStep};
 pub use stored::{Stored, freeze, home, open_frozen, perform_cached, perform_cached_with, preview, preview_with};
 pub use walk::{Walk as WalkPath, WalkState};
 
