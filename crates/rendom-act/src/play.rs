@@ -1172,7 +1172,16 @@ impl<'s> Play<'s> {
     }
 
     pub(crate) fn notes(&self) -> PerformanceNotes {
+        let authored: BTreeSet<_> = self.draft.scene().acts.iter().map(|act| &act.name).collect();
+        let directed_acts = self.actions.values().flatten()
+            .filter(|action| !authored.contains(&action.act.name))
+            .map(|action| rendom_scene::DirectedAct {
+                name: action.act.name.clone(),
+                who: action.act.who.clone(),
+                source: action.place.clone(),
+            }).collect();
         PerformanceNotes {
+            directed_acts,
             omitted: self.left_out.iter().cloned().collect(),
             held: self.held.iter().cloned().collect(),
             route_warnings: self.route_warnings.iter().cloned().collect(),

@@ -279,6 +279,7 @@ fn sheet(words: &Words) -> Answer {
     let snapshot = load::snapshot(scene, &time, folder, Some(&path))?;
     let film = snapshot.film();
     let (scene, time) = (film.scene, film.time);
+    let quality = quality.for_frame(scene.frame);
     let frame_dir = words.get("--dir").map(PathBuf::from);
 
     let strike_by_frame = strikes_by_frame(&time, total);
@@ -529,6 +530,7 @@ fn run_knob_sheet(words: &Words) -> Answer {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     let snapshot = load::snapshot(&base_loaded.scene, &authored_time, folder, Some(&path))?;
     let film = snapshot.film();
+    let quality = quality.for_frame(film.scene.frame);
     let time = film.time;
     let frame_idx = resolve_frame(at_raw, time)?;
 

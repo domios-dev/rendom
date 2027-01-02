@@ -389,6 +389,12 @@ fn fault(code: &str, message: impl Into<String>) -> mlua::Error {
 fn film_guide(mut error: Error) -> Error {
     if error.next == "rendom guide script" {
         error.next = "rendom guide film-scripts".into();
+    } else if error.code == "clock.unknown_strike" {
+        error.next =
+            "use a clock strike, or declare the act first and use its starts or ends".into();
+    } else if error.next == "give each layer one writer at each tick" {
+        error.next =
+            "start the next act at the previous act's ends, or change its from time".into();
     }
     error.more = error.more.into_iter().map(film_guide).collect();
     error

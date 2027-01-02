@@ -577,6 +577,11 @@ mod tests {
         let there = node.path().join(bundle.rel_scene);
         let loaded = crate::load::scene(&there, || Ok(clock.strikes.clone())).unwrap();
         let frozen = crate::load::frozen(&loaded.scene, &clock, &there).unwrap();
+        let directed = &frozen.performance_notes().directed_acts;
+        assert_eq!(directed.len(), 1);
+        assert_eq!(directed[0].name.as_str(), "glide");
+        assert_eq!(directed[0].source.file, "arrive.luau");
+        assert_eq!(directed[0].source.line, 1);
         let end = frozen.strike("glide.ends").unwrap();
         assert_eq!(frozen.film().state_at(end).unwrap(), source.film().state_at(end).unwrap());
         let manifest = rendom_act::home(&there).join("frozen/performance.json");

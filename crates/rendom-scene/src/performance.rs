@@ -726,6 +726,15 @@ pub struct Event {
     pub ground: Option<rendom_core::ObjectId>,
 }
 
+/// A script declaration that supplied act strikes in this performance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectedAct {
+    pub name: Name,
+    pub who: Name,
+    pub source: Place,
+}
+
 /// Diagnostics from planning, carried with kept and frozen rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -733,6 +742,8 @@ pub struct PerformanceNotes {
     pub omitted: Vec<Name>,
     pub held: Vec<Name>,
     pub route_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directed_acts: Vec<DirectedAct>,
 }
 
 /// A ready film, held for the duration of a read.
