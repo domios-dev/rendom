@@ -747,10 +747,11 @@ fn load_live(asked: &Asked, selection: &Selection) -> Result<LiveScene, Error> {
     let folder = asked.scene.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let snapshot = load::snapshot(&loaded.scene, &time.time, folder, Some(&asked.scene))?;
-    if let Some(err) = Error::all(quality.check(snapshot.film().scene)) {
+    let film = snapshot.film();
+    if let Some(err) = Error::all(quality.check(film.scene)) {
         return Err(err);
     }
-    let span = resolve_shot(&loaded.scene, &time.time, asked.shot.as_deref())?;
+    let span = resolve_shot(film.scene, film.time, asked.shot.as_deref())?;
     Ok(LiveScene {
         snapshot,
         made: loaded.made,
