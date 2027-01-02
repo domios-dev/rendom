@@ -113,11 +113,47 @@ fn film_look_at_writes_the_same_gaze_rows_as_an_authored_act() {
 }
 
 #[test]
+fn film_play_writes_the_same_clip_blend_as_an_authored_act() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert");
+    let bytes = std::fs::read(folder.join("traveller_far.glb")).unwrap();
+    let mut raw: Json = serde_json::from_str(example("json scene")).unwrap();
+    raw.as_object_mut().unwrap().remove("scripts");
+    raw["shots"][0]["camera"].as_array_mut().unwrap().truncate(1);
+    raw["objects"][1]["build"] = json!({
+        "kind":"mesh", "file":"traveller_far.glb", "digest":rendom_core::Digest::of(&bytes)
+    });
+    let make = |raw: &Json| {
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime::read("time.json", example("json time")).unwrap();
+        Draft::new(SceneId::of(0, &scene, &time), scene, time, &folder).unwrap()
+    };
+    let scripted = make(&raw);
+    let solid = Solid::prepare_draft(&scripted).unwrap();
+    let mut play = Play::new(scripted, &solid).unwrap();
+    film_script(&Source {
+        api: 1,
+        file: "play.luau",
+        text: "actor('box'):play('walk', {name='step_clip', from=1.005, lasts=0.6, blend=0.25})",
+    }, &mut play).unwrap();
+    let scripted = play.finish().unwrap();
+
+    raw["acts"] = json!([{
+        "name":"step_clip", "who":"box", "do":"play", "clip":"walk",
+        "from":1.005, "lasts":0.6, "blend":0.25
+    }]);
+    let authored = make(&raw);
+    let solid = Solid::prepare_draft(&authored).unwrap();
+    let authored = Play::new(authored, &solid).unwrap().finish().unwrap();
+    assert_eq!(scripted.film().rows.unwrap().shots, authored.film().rows.unwrap().shots);
+    assert_eq!(scripted.strike("step_clip.ends").unwrap(), Tick::from_seconds(1.605));
+}
+
+#[test]
 fn refusals_report_the_source_and_the_machine_can_be_used_again() {
     let vm = Vm::new(false).unwrap();
     let error = run(&vm, "local box = actor 'box'\nbox:play('stand')").unwrap_err();
-    assert_eq!(error.code, "scene.not_yet");
-    assert_eq!(error.next, "rendom guide film-scripts");
+    assert_eq!(error.code, "act.not_yet");
+    assert!(error.message.contains("without a local skeletal clip"));
     assert_eq!(error.place.unwrap().line, 2);
     let error = run(&vm, "local box = actor 'box'\nbox:look_at(thing 'lamp')").unwrap_err();
     assert_eq!(error.code, "act.not_yet");
