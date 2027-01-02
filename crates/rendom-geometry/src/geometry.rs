@@ -12,7 +12,7 @@ use crate::{Plane, SLANG_FOLDER};
 use bytemuck::{Pod, Zeroable};
 use rendom_core::math::Vec3;
 use rendom_core::{Digest, Hit, PieceNow, PieceRest, Ray, Tick};
-use rendom_gpu::{Accel, Buffer, Device, Instance, Kernel, Memory, Result};
+use rendom_gpu::{Accel, Buffer, Device, InstanceShapes, Kernel, Memory, Result, ShapeRef, ShapeTable};
 use rendom_graph::{AccelId, BufferId, Finished, Graph, Kernels, Readback};
 use rendom_shader::ShaderSource;
 use rendom_shading::Stone;
@@ -181,7 +181,7 @@ pub(crate) struct Range {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InstanceParams {
-    shape: u64,
+    shape: ShapeRef,
     count: u32,
     range_count: u32,
 }
@@ -221,7 +221,7 @@ pub struct Geometry {
     /// Bits of a body in the row of a hit in a copy, 0 without copies.
     copy_bits: u32,
     kernels: FrameKernels,
-    shape: Accel,
+    shape: ShapeRef,
     empty: Accel,
     rest: Buffer,
     /// Depth of the relief and the stone of each object.
@@ -252,7 +252,7 @@ pub struct Geometry {
     /// Does a look ask which triangle was met?
     skins: bool,
     /// What an instance may point to: the unit box and every model.
-    shapes: Vec<Accel>,
+    shapes: InstanceShapes,
     steps: u32,
     /// Whether this geometry was opened for `Way::Fast` (skipping ray-traced `trace`/`layers`/`mask`, and `shadow` unless points need it).
     fast_only: bool,
@@ -304,7 +304,8 @@ pub struct Now {
     pub(crate) landed_ranges: Vec<Range>,
     pub(crate) unused_now: Buffer,
     pub(crate) now: Option<BufferId>,
-    shape: u64,
+    shape: ShapeRef,
+    shape_table: BufferId,
     flying: AccelId,
     landed: AccelId,
     unlit: AccelId,
@@ -658,7 +659,8 @@ impl Geometry {
         world.check()?;
         let bodies = Bodies::new(gpu, world)?;
         let meshes = Meshes::new_cached(gpu, world, cache.as_deref_mut())?;
-        let copies = Copies::new(gpu, world, meshes.as_deref())?;
+        let mut shapes = meshes.as_ref().map_or_else(ShapeTable::default, |m| m.shapes.clone());
+        let copies = Copies::new(gpu, world, meshes.as_deref(), &mut shapes)?;
         let bits = copies.as_ref().map_or(0, |c| c.bits);
         let words = bodies.as_ref().is_some_and(|bodies| bodies.words.is_some());
         let patterns = meshes.as_ref().is_some_and(|m| m.patterns().is_some());
@@ -699,20 +701,14 @@ impl Geometry {
             (shape.clone(), empty.clone())
         } else {
             let shape = gpu.unit_box()?;
-            let empty = gpu.scene_accel("no pieces", 1, std::slice::from_ref(&shape))?;
-            let nothing = gpu.upload("no instance", &[Instance::zeroed()])?;
-            let mut commands = gpu.commands()?;
-            commands.build(&empty, Some((&nothing, 1)))?;
-            gpu.submit(commands)?;
+            let empty = gpu.empty_scene_accel()?;
             if let Some(c) = cache.as_deref_mut() {
                 c.unit_box = Some(shape.clone());
                 c.empty = Some(empty.clone());
             }
             (shape, empty)
         };
-        let models = copies.iter().flat_map(|c| &c.models);
-        let of_meshes = meshes.iter().flat_map(|m| &m.shapes);
-        let shapes = std::iter::once(&shape).chain(models).chain(of_meshes).cloned().collect();
+        let shape = shapes.push(shape);
         Ok(Self {
             sources,
             copy_bits: bits,
@@ -742,7 +738,7 @@ impl Geometry {
             copies,
             skins: world.skins && meshes.is_some(),
             meshes,
-            shapes,
+            shapes: gpu.upload_shapes(shapes)?,
             landed: Landed {
                 accel: None,
                 rows: Vec::new(),
@@ -997,6 +993,7 @@ impl Geometry {
         let meshes = meshes.map(|m| m.buffers.each_ref().map(|b| g.buffer(b)));
         let copies = self.copies.as_ref();
         let copies = copies.map(|c| (c.buffers.each_ref().map(|b| g.buffer(b)), c.first_body));
+        let shape_table = g.buffer(self.shapes.buffer());
         let stamp = g.buffer(&self.landed.stamp);
         let rows: Vec<u32> = landed.iter().map(|n| *n as u32).collect();
         let l = &mut self.landed;
@@ -1027,7 +1024,8 @@ impl Geometry {
                     kernel: &kernels.landed,
                     names: ["place landed", "build landed"],
                     ranges: &down,
-                    shape: self.shape.address(),
+                    shape: self.shape,
+                    shape_table,
                     shape_of,
                     meshes,
                     copies,
@@ -1046,7 +1044,8 @@ impl Geometry {
             landed_ranges: down,
             unused_now: self.rest.clone(),
             now: None,
-            shape: self.shape.address(),
+            shape: self.shape,
+            shape_table,
             flying: g.accel(&flying),
             unlit: g.accel(&alone),
             unlit_ranges: unlit,
@@ -1136,7 +1135,7 @@ impl Geometry {
 /// much too large. True: it is new and empty.
 fn room(
     gpu: &Device,
-    shapes: &[Accel],
+    shapes: &InstanceShapes,
     name: &str,
     old: &mut Option<Accel>,
     need: u32,
@@ -1159,7 +1158,8 @@ struct Build<'a> {
     kernel: &'a Kernel,
     names: [&'a str; 2],
     ranges: &'a [Range],
-    shape: u64,
+    shape: ShapeRef,
+    shape_table: BufferId,
     shape_of: Option<BufferId>,
     meshes: Option<[BufferId; 6]>,
     copies: Option<([BufferId; 3], u32)>,
@@ -1170,7 +1170,7 @@ impl Build<'_> {
         let count = total(self.ranges);
         let list = g.temp_buffer("ranges of rows", size_of_val(self.ranges) as u64);
         g.upload(list, self.ranges);
-        let instances = g.temp_buffer("instances", 64 * u64::from(count));
+        let instances = g.temp_instances("instances", count);
         let params = InstanceParams {
             shape: self.shape,
             count,
@@ -1181,6 +1181,7 @@ impl Build<'_> {
             .constants("params", &params)
             .read("rest", rest)
             .read("ranges", list)
+            .read("shape_table", self.shape_table)
             .write("instances", instances);
         if let Some(now) = now {
             pass = pass.read("now", now);
@@ -1368,6 +1369,7 @@ impl Now {
                 names,
                 ranges,
                 shape: self.shape,
+                shape_table: self.shape_table,
                 shape_of: self.bodies.map(|(buffers, ..)| buffers[0]),
                 meshes: self.meshes,
                 copies: self.copies,

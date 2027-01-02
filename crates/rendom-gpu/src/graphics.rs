@@ -3,7 +3,7 @@
 //! Isolated from compute passes in `commands.rs`: uses core Vulkan 1.3 `vkCmdBeginRendering`
 //! with hardware 4x MSAA color/depth attachments and vertex-pulling indexed/instanced draws.
 
-use crate::commands::Held;
+use crate::commands::{BindingValues, Held};
 use crate::device::Core;
 use crate::kernel::descriptor;
 use crate::{Binding, Buffer, Commands, Device, Error, Format, Image, Result};
@@ -199,7 +199,7 @@ fn sample_count_flag(samples: u32, name: &str) -> Result<vk::SampleCountFlags> {
 }
 
 /// Merges parameter layouts from vertex and fragment shaders, validating matching bindings.
-fn merge_layouts(name: &str, vertex: &Layout, fragment: &Layout) -> Result<(Layout, u32)> {
+pub(crate) fn merge_layouts(name: &str, vertex: &Layout, fragment: &Layout) -> Result<(Layout, u32)> {
     let mut params: Vec<Param> = Vec::new();
     let mut push_size = 0u32;
     for p in vertex.params.iter().chain(&fragment.params) {
@@ -235,6 +235,8 @@ impl Device {
     pub fn graphics_pipeline(&self, desc: &GraphicsPipelineDesc<'_>) -> Result<GraphicsPipeline> {
         let core = &self.0.core;
         core.alive()?;
+        let vertex = self.shader_words(desc.vertex)?;
+        let fragment = self.shader_words(desc.fragment)?;
         let samples = sample_count_flag(desc.samples, desc.name)?;
         let (layout, push_size) = merge_layouts(desc.name, &desc.vertex.layout, &desc.fragment.layout)?;
         let most = core.limits.max_push_constants_size;
@@ -340,7 +342,7 @@ impl Device {
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None)
                     .map_err(err)
             };
-            let vs_mod = match make_module(&desc.vertex.spirv) {
+            let vs_mod = match make_module(vertex) {
                 Ok(m) => m,
                 Err(e) => {
                     core.dev.destroy_pipeline_layout(pipe_layout, None);
@@ -350,7 +352,7 @@ impl Device {
                     return Err(e);
                 }
             };
-            let fs_mod = match make_module(&desc.fragment.spirv) {
+            let fs_mod = match make_module(fragment) {
                 Ok(m) => m,
                 Err(e) => {
                     core.dev.destroy_shader_module(vs_mod, None);
@@ -507,18 +509,34 @@ impl Commands {
         depth: Option<&DepthAttachment>,
         draws: &[DrawCall],
     ) -> Result<()> {
+        self.render_with(width, height, colors, depth, draws.iter().map(|draw| {
+            (&draw.pipeline, BindingValues::NamedDraw(&draw.bindings), &draw.geometry)
+        }))
+    }
+
+    pub(crate) fn render_with<'a>(
+        &mut self,
+        width: u32,
+        height: u32,
+        colors: &[ColorAttachment],
+        depth: Option<&DepthAttachment>,
+        draws: impl ExactSizeIterator<Item = (&'a GraphicsPipeline, BindingValues<'a>, &'a DrawGeometry)>,
+    ) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
         let core = self.core.clone();
         let gfx_stages = S::VERTEX_SHADER | S::FRAGMENT_SHADER;
         let mut prepared = Vec::with_capacity(draws.len());
+        let mut input_images = Vec::new();
+        let mut matched = Vec::new();
 
         // Phase 1: validate, hold, allocate descriptors, update descriptors, and record barriers BEFORE begin_rendering.
-        for draw in draws {
-            let p_inner = &draw.pipeline.0;
-            let mut matched = Vec::with_capacity(p_inner.layout.params.len());
-            for param in &p_inner.layout.params {
+        for (pipeline, bindings, geometry) in draws {
+            let p_inner = &pipeline.0;
+            matched.clear();
+            matched.reserve(p_inner.layout.params.len());
+            for (index, param) in p_inner.layout.params.iter().enumerate() {
                 let missing = |has: &str| {
                     Error::new(
                         "gpu.binding",
@@ -526,11 +544,8 @@ impl Commands {
                         format!("Give it a value under the name '{}'.", param.name),
                     )
                 };
-                let given = draw
-                    .bindings
-                    .iter()
-                    .find(|(n, _)| n == &param.name)
-                    .map(|(_, b)| b)
+                let given = bindings
+                    .get(index, &param.name)
                     .ok_or_else(|| missing("got nothing"))?;
                 match (param.kind, given) {
                     (ParamKind::Push { size } | ParamKind::Constants { size }, Binding::Constants(bytes)) => {
@@ -606,7 +621,7 @@ impl Commands {
                         } else {
                             vk::ImageLayout::GENERAL
                         };
-                        self.touch_image_layout(
+                        input_images.push((
                             img,
                             gfx_stages,
                             if storage {
@@ -616,7 +631,7 @@ impl Commands {
                             },
                             storage,
                             layout,
-                        );
+                        ));
                         done(write.image_info(&[vk::DescriptorImageInfo {
                             sampler: vk::Sampler::null(),
                             image_view: img.0.view,
@@ -639,7 +654,7 @@ impl Commands {
                     _ => unreachable!(),
                 }
             }
-            match &draw.geometry {
+            match geometry {
                 DrawGeometry::Indexed { index_buffer, .. } => {
                     self.hold(index_buffer, false)?;
                     self.touch_buffer(index_buffer, S::INDEX_INPUT, A::INDEX_READ, false);
@@ -721,15 +736,18 @@ impl Commands {
                 }
                 DrawGeometry::Direct { .. } => {}
             }
-            self.keep.push(Held::GraphicsPipeline(draw.pipeline.0.clone()));
+            self.keep.push(Held::GraphicsPipeline(pipeline.0.clone()));
             prepared.push(PreparedDraw {
-                pipeline: draw.pipeline.clone(),
+                pipeline: pipeline.clone(),
                 sets,
                 push,
-                geometry: draw.geometry.clone(),
+                geometry: geometry.clone(),
             });
         }
 
+        for (image, stage, access, write, layout) in input_images {
+            self.touch_image_layout(image, stage, access, write, layout);
+        }
         // Transition attachments into optimal render-target layouts.
         for att in colors {
             let access = if att.clear.is_some() {

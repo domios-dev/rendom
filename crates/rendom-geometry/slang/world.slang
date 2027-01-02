@@ -26,6 +26,7 @@
 #define PATTERNS 0
 #endif
 #include "carve.slang"
+#include "rendom/hit_metadata.slang"
 #if LETTERS || FORMS
 #include "body.slang"
 #endif
@@ -75,7 +76,7 @@ struct WorldParams
     uint goes_on;        // 1: each ray starts at a hit that is known
     uint first_body;     // with copies: the row of the first body of a model
 };
-[[vk::push_constant]] ConstantBuffer<WorldParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<WorldParams> params;
 
 // The bit of the ray at hand.
 static uint seen_by = params.seen;
@@ -905,7 +906,7 @@ void nearestShapes(uint kind, Ray ray, bool any, inout Found best, inout Carving
             if (all(asked != row) && !(known && !comes_inside))
             {
                 asked = uint4(row, asked.xyz);
-                uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
+                uint object = objectMet(row, candidateObject(q));
                 Shaped s = shapedAt(ray, row, at_rest, object);
                 Meeting m = meetShape(s, ray, known);
                 if (m.met && !m.walks)
@@ -1003,7 +1004,7 @@ uint anyPiece(RaytracingAccelerationStructure pieces, bool at_rest, Ray ray)
         uint row = rowMet(q.CandidateInstanceID(), q.CandidatePrimitiveIndex());
         if (row == seen_row) continue;
         seen_row = row;
-        uint object = objectMet(row, q.CandidateInstanceContributionToHitGroupIndex());
+        uint object = objectMet(row, candidateObject(q));
 #if SHAPES
         // shapes are searched by nearestShapes, which ends as soon as one is surely met
         if (shape_of[storedRow(row)] != 0 && params.only_unlit == 0) continue;
@@ -1080,7 +1081,7 @@ Found nearestPieces(Ray ray, bool any, inout Carving carving)
             else
             {
 #endif
-            uint object = objectMet(row, q.CommittedInstanceContributionToHitGroupIndex());
+            uint object = objectMet(row, committedObject(q));
             float depth = depths[object], way_there = ray.travelled + q.CommittedRayT();
             bool plain = carvedShare(depth, params.pixel * way_there) <= 0.0;
             if (plain && any)

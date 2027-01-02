@@ -20,7 +20,7 @@ struct ImpostorDrawPush
     uint shadow_pass;
     uint max_per_bucket;
 };
-[[vk::push_constant]] ConstantBuffer<ImpostorDrawPush> ipush;
+RENDOM_PUSH_CONSTANT ConstantBuffer<ImpostorDrawPush> ipush;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;

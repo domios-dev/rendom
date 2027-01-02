@@ -5,7 +5,7 @@
 
 struct MeshRest
 {
-    uint64_t shape;          // its ray structure
+    uint64_t shape_ref;      // reference in the instance shape table
     uint first_triangle;
     uint first_corner;
     float3 size;             // of its box in the unit of its normals

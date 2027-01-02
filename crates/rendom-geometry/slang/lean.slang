@@ -1,6 +1,6 @@
 // The copies at this moment: what is known of them at rest, with the lean that the wind gives them now.
 struct LeanParams { uint count; };
-[[vk::push_constant]] ConstantBuffer<LeanParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<LeanParams> params;
 #include "rest.slang"
 StructuredBuffer<float3> lean;              // for each row of the world
 RWStructuredBuffer<CopyRest> copies_now;

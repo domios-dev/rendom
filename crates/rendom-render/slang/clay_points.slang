@@ -18,7 +18,7 @@ struct Params
     float2 aside;        // the shift of the camera, in halves of the picture
     uint2 size;
 };
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 StructuredBuffer<PointRest> rest;
 StructuredBuffer<PointNow> now;
 StructuredBuffer<Hit> hits;

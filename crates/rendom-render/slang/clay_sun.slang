@@ -8,7 +8,7 @@ struct Params
     float3 light;
     uint pixels;
 };
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 
 #if ASK
 StructuredBuffer<Hit> hits;

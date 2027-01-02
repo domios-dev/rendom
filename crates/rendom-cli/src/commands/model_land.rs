@@ -1193,7 +1193,7 @@ struct ErosionParams {
     float tan_talus;
     float thermal_rate;
 };
-[[vk::push_constant]] ConstantBuffer<ErosionParams> p;
+RENDOM_PUSH_CONSTANT ConstantBuffer<ErosionParams> p;
 "#;
 
 /// Pass 1: rainfall + hydrostatic outflow flux update.
@@ -1687,7 +1687,7 @@ struct LandSlangParams {{
     uint _pad0;
     uint _pad1;
 }};
-[[vk::push_constant]] ConstantBuffer<LandSlangParams> p;
+RENDOM_PUSH_CONSTANT ConstantBuffer<LandSlangParams> p;
 StructuredBuffer<float> current_z;
 RWStructuredBuffer<float> out_z;
 

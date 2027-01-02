@@ -18,7 +18,7 @@ struct CullParams
     float grass_near_px; // default 14.0
     float grass_min_px;  // default 3.5
 };
-[[vk::push_constant]] ConstantBuffer<CullParams> cparams;
+RENDOM_PUSH_CONSTANT ConstantBuffer<CullParams> cparams;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;

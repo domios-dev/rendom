@@ -13,7 +13,7 @@ struct Params
     uint unused2;
     uint2 size;
 };
-[[vk::push_constant]] ConstantBuffer<Params> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
 RWStructuredBuffer<Ray> rays;
 
 static const float2 PLACES[4] = { float2(0.375, 0.125), float2(0.875, 0.375), float2(0.125, 0.625), float2(0.625, 0.875) };

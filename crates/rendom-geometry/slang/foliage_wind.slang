@@ -67,7 +67,7 @@ struct FoliageActorParams
     float gust_boost;        // optional gust multiplier
     uint _pad;
 };
-[[vk::push_constant]] ConstantBuffer<FoliageActorParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<FoliageActorParams> params;
 
 ConstantBuffer<FoliageWindState> wind_state;
 StructuredBuffer<float3> rest_places;
