@@ -2,6 +2,7 @@
 
 use super::finish::RenderView;
 use super::foliage::{FastFoliage, FoliageStyleTargets, FoliageTargets};
+use super::hidden::{DepthDraw, Hidden, Occluder};
 use super::kernels::ShaderBatch;
 use super::kernels::{NamedKernels, ShaderName};
 use super::{Bind, FrameData, instances};
@@ -99,8 +100,8 @@ pub(super) struct DrawPush {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct LodDrawPush {
-    base_draw: u32,
+pub(super) struct LodDrawPush {
+    pub(super) base_draw: u32,
 }
 
 #[repr(C)]
@@ -153,6 +154,7 @@ pub(super) struct FastSurfacePass {
 }
 
 pub(super) struct Surfaces {
+    hidden: Option<Hidden>,
     pipe_mesh: GraphicsPipeline,
     pipe_mesh_instanced: GraphicsPipeline,
     pipe_mesh_cutout: Option<GraphicsPipeline>,
@@ -258,6 +260,7 @@ pub(super) struct RasterSources {
 }
 
 pub(super) struct RasterPipelines {
+    hidden: Option<Hidden>,
     pub(super) pipe_mesh: GraphicsPipeline,
     pub(super) pipe_mesh_instanced: GraphicsPipeline,
     pub(super) pipe_mesh_cutout: Option<GraphicsPipeline>,
@@ -367,6 +370,12 @@ impl RasterSources {
         let vs_boxes = shaders.compile(vs_boxes_src)?;
         let vs_planes = shaders.compile(vs_planes_src)?;
         let fs_vis = shaders.compile(fs_vis_src)?;
+        // The depth-only prototype has no consumers until the pyramid is recorded.
+        let hidden = if std::env::var("RENDOM_HIDDEN").as_deref() == Ok("depth") {
+            Some(Hidden::compile(shaders, &vs_mesh, &vs_mesh_lod)?)
+        } else {
+            None
+        };
         let make_pipe_with = |name: &'static str,
                               vertex: &rendom_shader::Shader,
                               fragment: &rendom_shader::Shader| {
@@ -411,6 +420,7 @@ impl RasterSources {
             };
 
         Ok(RasterPipelines {
+            hidden,
             pipe_mesh,
             pipe_mesh_instanced,
             pipe_mesh_cutout,
@@ -682,6 +692,7 @@ impl Surfaces {
             ..
         } = sources;
         let RasterPipelines {
+            hidden,
             pipe_mesh,
             pipe_mesh_instanced,
             pipe_mesh_cutout,
@@ -700,6 +711,7 @@ impl Surfaces {
         } = bounds;
         (
             Self {
+                hidden,
                 pipe_mesh,
                 pipe_mesh_instanced,
                 pipe_mesh_cutout,
@@ -948,6 +960,7 @@ impl Surfaces {
             },
         }
         let mut mesh_plan: Vec<MeshDrawPlan> = Vec::with_capacity(raster.mesh_draws.len());
+        let mut occluders = Vec::new();
         let mut lod_stats = FastLodStats::default();
         self.lod_cmds_scratch.clear();
         self.lod_meta_scratch.clear();
@@ -1047,6 +1060,12 @@ impl Surfaces {
             let mut sel_iter = selections.into_iter().peekable();
             for &(_, idx) in &sorted_draws {
                 let d = &raster.mesh_draws[idx];
+                let occluder_rest =
+                    if self.hidden.is_some() && d.is_static && d.solid_count == d.triangle_count {
+                        self.mesh_rest.get(&d.row)
+                    } else {
+                        None
+                    };
                 if sel_iter.peek().is_some_and(|(sidx, _)| *sidx == idx) {
                     let (_, sel) = sel_iter.next().unwrap();
                     let lod = d.meshlets.as_ref().expect("candidate has meshlets");
@@ -1133,6 +1152,18 @@ impl Surfaces {
                     }
                     let added_draws = self.lod_cmds_scratch.len() as u32 - first_draw;
                     if added_draws > 0 {
+                        if let Some(rest) = occluder_rest
+                            && let Some(candidate) = Occluder::new(
+                                &cam,
+                                rest,
+                                DepthDraw::Lod {
+                                    first_draw,
+                                    draw_count: added_draws,
+                                },
+                            )
+                        {
+                            occluders.push(candidate);
+                        }
                         if let Some(MeshDrawPlan::LodIndirect { draw_count, .. }) =
                             mesh_plan.last_mut()
                         {
@@ -1145,6 +1176,20 @@ impl Surfaces {
                         }
                     }
                 } else {
+                    if let Some(rest) = occluder_rest
+                        && let Some(candidate) = Occluder::new(
+                            &cam,
+                            rest,
+                            DepthDraw::Mesh {
+                                row: d.row,
+                                first_triangle: d.first_triangle,
+                                triangle_count: d.triangle_count,
+                                first_corner: d.first_corner,
+                            },
+                        )
+                    {
+                        occluders.push(candidate);
+                    }
                     mesh_plan.push(MeshDrawPlan::Full {
                         row: d.row,
                         first_triangle: d.first_triangle,
@@ -1247,6 +1292,16 @@ impl Surfaces {
             .instances
             .as_ref()
             .map(|inst| inst.record_cull(passes, camera, &cam, raster.now, forest_light));
+        if let Some(hidden) = &self.hidden {
+            hidden.record(
+                passes,
+                raster,
+                &cam,
+                size,
+                lod_indirect_bufs,
+                &mut occluders,
+            );
+        }
 
         let vis_ms = passes.temp_image(
             "vis msaa",

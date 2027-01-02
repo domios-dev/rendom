@@ -10,6 +10,7 @@ mod air;
 mod binding_names;
 mod finish;
 mod foliage;
+mod hidden;
 mod instances;
 mod kernels;
 mod light;
@@ -223,9 +224,6 @@ struct FrameData<'a> {
     stage: &'a FastStage,
     rest: BufferId,
 }
-
-// Visibility culling will record here before the main raster.
-fn record_hidden(_passes: &mut Passes, _data: &FrameData<'_>, _view: View) {}
 
 impl FrameData<'_> {
     fn has_shadow_geometry(&self) -> bool {
@@ -670,7 +668,6 @@ impl<'a> Fast<'a> {
             stage: &stage,
             rest,
         };
-        record_hidden(&mut passes, &data, self.view);
         let rasterized = self.surfaces.record_raster(&mut passes, &data);
         let view = self.finish.render_view(self.view, self.quality.file);
         let surfaces = self.surfaces.resolve_surfaces(
