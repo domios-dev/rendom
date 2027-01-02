@@ -9,6 +9,7 @@ use rendom_scene::{
     Performance, PerformanceNotes, Performed, Snapshot, WorldBox, WriterSpan, act_strikes,
 };
 use rendom_solid::{Capsule, Route, RouteBlock, Solid, What};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -168,6 +169,7 @@ pub struct Play<'s> {
     reads: Vec<Read>,
     routes: Vec<RouteRead>,
     objects: BTreeMap<Name, usize>,
+    walkers: RefCell<BTreeMap<(Name, [u32; 3]), Option<Arc<Walker>>>>,
     resting: Vec<Option<(ObjectState, Option<Bounds>)>>,
     reachable: Vec<Option<Bounds>>,
     unsupported: Vec<bool>,
@@ -227,6 +229,7 @@ impl<'s> Play<'s> {
             reads: Vec::new(),
             routes: Vec::new(),
             objects,
+            walkers: RefCell::new(BTreeMap::new()),
             resting,
             reachable,
             unsupported,
@@ -392,7 +395,7 @@ impl<'s> Play<'s> {
                 let base = require_base(subject, base)?;
                 let space = Self::body_with_base(subject, base);
                 let walker = self.walker(subject, space)?;
-                let pace = pace.unwrap_or_else(|| walker.as_ref().map_or(1.4, Walker::speed));
+                let pace = pace.unwrap_or_else(|| walker.as_ref().map_or(1.4, |walker| walker.speed()));
                 let tread_margin = if walker.is_some() { (space.size[2] * 0.10).min(0.18) } else { 0.0 };
                 if !pace.is_finite() || pace <= 0.0 || !stop.is_finite() || *stop < 0.0 {
                     return Err(refused(
@@ -452,23 +455,37 @@ impl<'s> Play<'s> {
                     }
                 };
                 omissions = omitted;
-                let pace = walker.as_ref().map_or(pace, |walker| {
+                let mut pace = walker.as_ref().map_or(pace, |walker| {
                     let distance = route.windows(2)
                         .map(|pair| length(sub(pair[1].0, pair[0].0)))
                         .sum();
                     walker.pace_for(distance, pace)
                 });
-                let walk = Walk::along(starts, &route, pace)?;
-                ends = walk.ends();
+                let mut walk = Walk::along(starts, &route, pace)?;
                 let feet = if let Some(walker) = walker {
                     let nearby: Vec<_> = self.draft.scene().objects.iter().map(|object| {
                         self.planning_body(object, starts, PlanningPose::Bystander, &mut held)
                     }).collect::<Result<_, _>>()?;
                     let here = self.solid.at_draft(&self.draft, &nearby)?;
-                    Some(Box::new(walker.plan(&walk, starts, base, space.size, &here, subject.id())?))
+                    let mut feet = walker.plan(&walk, starts, base, space.size, &here, subject.id())?;
+                    for _ in 0..3 {
+                        if feet.speed_ratio() <= 1.01 { break; }
+                        pace /= feet.speed_ratio() * 1.02;
+                        walk = Walk::along(starts, &route, pace)?;
+                        feet = walker.plan(&walk, starts, base, space.size, &here, subject.id())?;
+                    }
+                    if feet.speed_ratio() > 1.01 {
+                        return Err(refused(
+                            "act.swing_speed",
+                            format!("{} cannot reach a planned footfall at the clip's swing speed", subject.name),
+                            "lower the pace or choose closer support",
+                        ));
+                    }
+                    Some(Box::new(feet))
                 } else {
                     None
                 };
+                ends = feet.as_ref().map_or_else(|| walk.ends(), |feet| feet.ends().max(walk.ends()));
                 (Layer::Base, Movement::Walk { base, walk, feet })
             }
             Deed::LookAt { at, lasts, share } => {
@@ -725,16 +742,22 @@ impl<'s> Play<'s> {
         Ok(())
     }
 
-    fn walker(&self, object: &Object, space: WorldBox) -> Result<Option<Walker>, Error> {
+    fn walker(&self, object: &Object, space: WorldBox) -> Result<Option<Arc<Walker>>, Error> {
         let Build::Mesh { file, ik, retarget: None, .. } = &object.build else {
             return Ok(None);
         };
+        let key = (object.name.clone(), space.size.map(f32::to_bits));
+        if let Some(walker) = self.walkers.borrow().get(&key) {
+            return Ok(walker.clone());
+        }
         let asset = rendom_mesh::Mesh::read(&self.draft.folder().join(file))?;
         let limbs = ["foot_l", "foot_r"].map(|foot| {
             ik.iter().find(|ik| ik.bone.eq_ignore_ascii_case(foot) && rendom_scene::is_foot(&ik.name))
                 .map_or_else(|| Name::new(foot).unwrap(), |ik| ik.name.clone())
         });
-        Walker::from_mesh(asset, space, limbs)
+        let walker = Walker::from_mesh(asset, space, limbs)?.map(Arc::new);
+        self.walkers.borrow_mut().insert(key, walker.clone());
+        Ok(walker)
     }
 
     fn body_with_base(object: &Object, base: Base) -> WorldBox {

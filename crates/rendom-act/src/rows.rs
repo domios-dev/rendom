@@ -93,7 +93,7 @@ pub(crate) fn body_rows(
                         };
                         let place = walk.step(state, delta);
                         feet.as_ref().map_or(rendom_scene::Base { place, ..*base }, |feet| {
-                            feet.base(walk, *base, state.tick())
+                            feet.base(walk, *base, tick)
                         })
                     }
                     Movement::Gaze { .. } => unreachable!(),

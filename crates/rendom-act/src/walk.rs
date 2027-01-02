@@ -25,6 +25,7 @@ pub(crate) struct Walk {
     path: Vec<Leg>,
     seconds: f64,
     metres: f64,
+    peak: f32,
     acceleration: f64,
     final_place: Vec3,
 }
@@ -172,6 +173,7 @@ impl Walk {
         Ok(Self {
             starts,
             ends,
+            peak: path.iter().map(|leg| leg.peak as f32).fold(0.0, f32::max),
             path,
             seconds,
             metres: total_metres,
@@ -265,11 +267,19 @@ impl Walk {
         }
     }
 
-    /// The first film tick at or beyond a distance along this path.
-    pub(crate) fn peak_speed(&self) -> f32 {
-        self.path.iter().map(|leg| leg.peak as f32).fold(0.0, f32::max)
+    pub(crate) fn point_at_distance(&self, distance: f32) -> Vec3 {
+        let distance = f64::from(distance).max(0.0);
+        let index = self.path.partition_point(|leg| leg.before + leg.metres <= distance);
+        self.path.get(index).map_or(self.final_place, |leg| {
+            add(leg.from, scale(sub(leg.to, leg.from), ((distance - leg.before) / leg.metres).clamp(0.0, 1.0) as f32))
+        })
     }
 
+    pub(crate) fn peak_speed(&self) -> f32 {
+        self.peak
+    }
+
+    /// The first film tick at or beyond a distance along this path.
     pub(crate) fn at_distance(&self, distance: f32) -> Tick {
         let (mut low, mut high) = (self.starts.0, self.ends.0);
         while low < high {
