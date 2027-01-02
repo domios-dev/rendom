@@ -461,20 +461,36 @@ impl<'s> Play<'s> {
                         .sum();
                     walker.pace_for(distance, pace)
                 });
-                let mut walk = Walk::along(starts, &route, pace)?;
+                let departure = if walker.is_some() {
+                    starts + Tick::from_seconds(crate::feet::WEIGHT_SHIFT_SECONDS)
+                } else {
+                    starts
+                };
+                let mut walk = Walk::along(departure, &route, pace)?;
                 let feet = if let Some(walker) = walker {
                     let nearby: Vec<_> = self.draft.scene().objects.iter().map(|object| {
                         self.planning_body(object, starts, PlanningPose::Bystander, &mut held)
                     }).collect::<Result<_, _>>()?;
                     let here = self.solid.at_draft(&self.draft, &nearby)?;
-                    let mut feet = walker.plan(&walk, starts, base, space.size, &here, subject.id())?;
+                    let mut origins: Vec<_> = self.draft.scene().shots.iter()
+                        .filter_map(|shot| shot.from.resolve(&self.strikes).ok())
+                        .collect();
+                    origins.sort_unstable();
+                    let snap = |at: Tick| {
+                        let step = rendom_scene::ROW_STEP.0;
+                        let n = origins.partition_point(|origin| *origin <= at);
+                        let origin = n.checked_sub(1).map_or(Tick(0), |i| origins[i]);
+                        let row = origin + Tick(((at - origin).0 + step / 2).div_euclid(step) * step);
+                        origins.get(n).map_or(row, |&next| row.min(next))
+                    };
+                    let mut feet = walker.plan(&walk, starts, base, space.size, &here, subject.id(), snap)?;
                     for _ in 0..3 {
-                        if feet.speed_ratio() <= 1.01 { break; }
+                        if feet.speed_ratio() <= 1.0 { break; }
                         pace /= feet.speed_ratio() * 1.02;
-                        walk = Walk::along(starts, &route, pace)?;
-                        feet = walker.plan(&walk, starts, base, space.size, &here, subject.id())?;
+                        walk = Walk::along(departure, &route, pace)?;
+                        feet = walker.plan(&walk, starts, base, space.size, &here, subject.id(), snap)?;
                     }
-                    if feet.speed_ratio() > 1.01 {
+                    if feet.speed_ratio() > 1.0 {
                         return Err(refused(
                             "act.swing_speed",
                             format!("{} cannot reach a planned footfall at the clip's swing speed", subject.name),

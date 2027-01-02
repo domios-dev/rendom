@@ -724,6 +724,7 @@ fn a_skin_walk_publishes_alternating_contacts_on_the_scene_terrain() {
     let events = film.events("body.step").unwrap();
     assert!(events.len() >= 4, "{events:?}");
     assert!(events.windows(2).all(|pair| pair[0].foot != pair[1].foot));
+    assert!(events.iter().all(|event| event.tick.0 % rendom_scene::ROW_STEP.0 == 0));
     assert!(events.iter().any(|e| (e.place[2] - 0.05).abs() < 0.001), "{events:?}");
     assert!(events.iter().all(|e| e.ground.is_some() && e.strength > 0.0));
     let arrives = film.strike("crosses.ends").unwrap();
