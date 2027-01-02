@@ -1027,6 +1027,12 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
     let height = size[2] * 0.5;
     let skeleton = mesh.skeleton.as_ref().unwrap();
     let gait = GaitRig::from_skeleton(skeleton).unwrap();
+    let walker = crate::feet::Walker::from_mesh(
+        mesh.clone(), rendom_scene::WorldBox {
+            middle: [0.0, 0.0, height], turn: rendom_core::math::UPRIGHT, size,
+        }, ["foot_l", "foot_r"].map(|name| Name::new(name).unwrap()),
+    ).unwrap().unwrap();
+    let pace = 0.42_f32.min(walker.pace_limit(2.7));
     let clip_peak = ["stand", "walk", "run"].into_iter()
         .filter_map(|name| gait.measure(skeleton, skeleton.clip_index(name)?))
         .map(|facts| facts.max_joint_speed)
@@ -1074,7 +1080,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             [2.7, 0.0, height]
         };
         raw["acts"][0]["to"] = json!(destination);
-        raw["acts"][0]["pace"] = json!(0.42);
+        raw["acts"][0]["pace"] = json!(pace);
         let objects = raw["objects"].as_array_mut().unwrap();
         objects.truncate(2);
         for (i, &(x, y, z, width, depth)) in stones.iter().enumerate() {
@@ -1376,7 +1382,7 @@ fn timing_an_incremental_footstep() {
     let points = [base.place, [19.2, 0.0, base.place[2]]];
     let world = |_| solid.at_draft(&draft, &bodies);
     let begin = world(Tick(0)).unwrap();
-    for pace in [profile.pace_for(19.2, profile.speed()), 0.335] {
+    for pace in [profile.pace_limit(19.2).min(profile.speed()), 0.335] {
         let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &points, pace).unwrap();
         let (plan, start) = profile.prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &begin).unwrap();
         let mut timings = Vec::new();

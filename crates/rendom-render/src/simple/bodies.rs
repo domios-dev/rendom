@@ -5,7 +5,7 @@ use super::{ActorLink, SkinnedActor};
 use rendom_core::math::{Vec3, rotate, rotate_back, turn_after};
 use rendom_core::{Name, Tick};
 use rendom_mesh::{
-    ClipSample, GaitRig, HandLinkParams, IkConstraint, ResolvedIk, RigTransform, Skeleton,
+    ClipSample, GaitRig, HandLinkParams, ResolvedIk, RigTransform, Skeleton,
     solve_two_rig_hand_link_locals, world_to_mesh_point,
 };
 use rendom_scene::{FrameState, IkSpace, LimbGoal, WorldBox};
@@ -17,7 +17,7 @@ mod tests {
     use super::super::ActorIk;
     use rendom_core::math::{UPRIGHT, add, dot, mix, normalize, sub, turn_around};
     use rendom_core::{FilmTime, FrameRate, Strikes};
-    use rendom_mesh::Mesh;
+    use rendom_mesh::{IkConstraint, Mesh};
     use rendom_scene::{ClipShare, Scene, Snapshot};
     use serde_json::json;
     use std::cell::{OnceCell, RefCell};
@@ -300,15 +300,146 @@ fn walking_ik<'a>(actor: &'a SkinnedActor, limb: &Name) -> Option<&'a ResolvedIk
     let constraints = actor.walking_ik.get_or_init(|| {
         let skeleton = actor.mesh.skeleton.as_ref()?;
         let rig = GaitRig::from_skeleton(skeleton)?;
-        let resolve = |side: usize| {
-            let name = &skeleton.nodes[rig.legs[side].chain[2]].name;
-            skeleton
-                .resolve_ik(&IkConstraint::two_bone(name, [0.0; 3]))
-                .ok()
-        };
+            let resolve = |side: usize| rig.legs[side].constraint(skeleton);
         Some([resolve(0)?, resolve(1)?])
     });
     constraints.as_ref().map(|constraints| &constraints[foot])
+}
+
+pub(super) fn actor_draw_space(actor: &SkinnedActor, state: &FrameState) -> WorldBox {
+    let object = state.object(&actor.name);
+    if actor.ik.is_empty() && !actor.cloth && actor.hang.is_none()
+        && object.is_none_or(|object| object.pose.goals.is_empty())
+    {
+        return actor.rest_box;
+    }
+    object.and_then(|object| object.space().ok()).unwrap_or(actor.rest_box)
+}
+
+#[cfg(test)]
+mod walking_tests {
+    use super::*;
+    use rendom_core::math::{dot, sub, turn_around};
+    use rendom_core::{FilmTime, FrameRate, Strikes};
+    use rendom_mesh::{Mesh, mesh_to_world_point};
+    use rendom_scene::{ClipShare, Scene, Snapshot};
+    use serde_json::json;
+    use std::{cell::{OnceCell, RefCell}, path::{Path, PathBuf}, sync::Arc};
+
+    fn check_poses(file: &Path) {
+        let mesh = Arc::new(Mesh::read(file).unwrap());
+        let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(file).unwrap());
+        let skeleton = mesh.skeleton.as_ref().unwrap();
+        let gait = GaitRig::from_skeleton(skeleton).unwrap();
+        let clip = skeleton.clip_index("walk").unwrap();
+        let stand = skeleton.clip_index("stand").unwrap();
+        let joint = |matrix: &Matrix| std::array::from_fn(|axis| matrix[3][axis] as f32);
+        let shoes = gait.legs.each_ref().map(|leg| {
+            let joints: Vec<_> = skeleton.joints.iter().enumerate()
+                .filter(|(_, joint)| joint.node as usize == leg.chain[2] || Some(joint.node as usize) == leg.toe)
+                .map(|(index, _)| index as u16).collect();
+            let corners: Vec<_> = skeleton.weights.iter().enumerate().filter(|(_, skin)| {
+                skin.joints.iter().zip(skin.weights).filter(|(index, _)| joints.contains(index))
+                    .map(|(_, weight)| weight).sum::<f32>() >= 0.5
+            }).map(|(index, _)| index).collect();
+            assert!(!corners.is_empty());
+            corners
+        });
+        for height in [1.50, 1.967] {
+            for yaw in [0.0_f32, 90.0] {
+                let size = mesh.size().map(|value| value * height / mesh.size()[2]);
+                let turn = turn_around([0.0, 0.0, 1.0], yaw.to_radians());
+                let forward = rotate(turn, gait.forward);
+                let actor = SkinnedActor {
+                    name: "walker".into(), group_index: None, ik: Vec::new(), walking_ik: OnceCell::new(),
+                    rest_box: WorldBox { middle: [0.0, 0.0, height / 2.0], turn, size },
+                    mesh: mesh.clone(), layers: Vec::new(), retarget: None, cloth: false, hang: None,
+                    sheet: None, free: None, cloth_history: RefCell::new(None), retarget_assets: None,
+                };
+                let place = [2.4 * forward[0], 2.4 * forward[1], height / 2.0];
+                let mut raw = json!({
+                    "schema": "rendom.scene/1", "name": "moving", "frame": [320,180], "seed": 1,
+                    "objects": [{"name": "walker", "class": "person", "size": size, "at": place, "yaw": yaw,
+                        "build": {"kind": "mesh", "file": file.file_name().unwrap().to_str().unwrap(), "digest": digest}}],
+                    "looks": {}, "shots": [{"name": "s1", "from": 0, "to": 2,
+                        "camera": [{"at": 0, "pos": [3,-4,1.5], "target": [0,0,1], "vfov": 40}]}]
+                });
+                let time = FilmTime {
+                    rate: FrameRate::new(24, 1).unwrap(), end: Tick::from_seconds(2.0), strikes: Strikes::default(),
+                };
+                let world = |p, place| mesh_to_world_point(p, place, turn, size, mesh.middle(), mesh.size());
+                let low = |shoe: &[usize], places: &[Vec3], place| {
+                    shoe.iter().map(|&i| world(places[i], place)[2]).fold(f32::INFINITY, f32::min)
+                };
+                let mut coverage = [0; 2];
+                let mut max_knee = 0.0_f32;
+                let mut max_sole = 0.0_f32;
+                let mut min_drop = f32::INFINITY;
+                for sample in 0..=24 {
+                    let (index, t) = if sample == 0 { (stand, 0.0) } else {
+                        (clip, skeleton.clips[clip].duration * (sample - 1) as f32 / 24.0)
+                    };
+                    let (_, source) = skeleton.mix(&ClipSample::single(Some(index), t), true);
+                    let source_skin = skeleton.skin(&skeleton.worlds_to_skin_bones(&source));
+                    // Set this sample's root height so its lower shoe meets the floor.
+                    // The view of an uncorrected leg must be reachable by its own rig.
+                    let floor = shoes.iter().map(|shoe| low(shoe, &source_skin.places, place)).fold(f32::INFINITY, f32::min);
+                    let placed = [place[0], place[1], place[2] - floor];
+                    let point = |p| world(p, placed);
+                    raw["objects"][0]["at"] = json!(placed);
+                    let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+                    let film = Snapshot::unperformed(scene, time.clone(), file.parent().unwrap(), 0).unwrap();
+                    let mut state = film.film().state_at(Tick(0)).unwrap();
+                    state.objects[0].pose.base.as_mut().unwrap().clips[0] =
+                        ClipShare { clip: index as u32, time: t, weight: 1.0 };
+                    for (side, shoe) in shoes.iter().enumerate() {
+                        let gap = low(shoe, &source_skin.places, placed);
+                        if gap.abs() <= 0.004 {
+                            let ankle = &source[gait.legs[side].chain[2]];
+                            let mut target = point(joint(ankle));
+                            target[2] -= gap;
+                            state.objects[0].pose.goals.push(LimbGoal {
+                                limb: Name::new(["foot_l", "foot_r"][side]).unwrap(),
+                                target, pole: None, turn: Some(turn_after(turn, node_turn(ankle))), weight: 1.0,
+                            });
+                            coverage[side] += 1;
+                        }
+                    }
+                    let space = actor_draw_space(&actor, &state);
+                    let (_, solved, _) = actor_locals_and_worlds(&actor, &state, space, false);
+                    let skin = skeleton.skin(&skeleton.worlds_to_skin_bones(&solved));
+                    for (side, leg) in gait.legs.iter().enumerate() {
+                        let [hip, knee, foot] = leg.chain.map(|node| point(joint(&solved[node])));
+                        let (upper, lower) = (sub(hip, knee), sub(foot, knee));
+                        let bend = 180.0 - (dot(upper, lower) / (dot(upper, upper) * dot(lower, lower)).sqrt())
+                            .clamp(-1.0, 1.0).acos().to_degrees();
+                        min_drop = min_drop.min(hip[2] - foot[2]);
+                        max_knee = max_knee.max(bend);
+                        assert!(hip[2] - foot[2] > 0.25 * height && bend < 105.0,
+                            "{file:?} height {height}, yaw {yaw}, time {t}, side {side}: hip {hip:?}, foot {foot:?}, knee {bend}");
+                        if state.objects[0].pose.goals.iter().any(|goal| goal.limb.as_str() == ["foot_l", "foot_r"][side]) {
+                            let gap = low(&shoes[side], &skin.places, placed);
+                            max_sole = max_sole.max(gap.abs());
+                            assert!(gap.abs() <= 0.010, "{file:?} height {height}, yaw {yaw}, time {t}, side {side}: sole {gap} m");
+                        }
+                    }
+                }
+                assert!(coverage.into_iter().all(|frames| frames >= 2), "{file:?} height {height}, yaw {yaw}: {coverage:?}");
+                eprintln!("{file:?} height {height}, yaw {yaw}: {coverage:?} contact samples, sole {max_sole:.4} m, knee {max_knee:.1} deg, hip above foot at least {min_drop:.3} m");
+            }
+        }
+    }
+
+    #[test]
+    fn traveller_automatic_feet_follow_the_drawn_body_at_both_heights_and_headings() {
+        check_poses(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert/traveller_far.glb"));
+    }
+
+    #[test]
+    #[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+    fn hero_automatic_feet_follow_the_drawn_body_at_both_heights_and_headings() {
+        check_poses(&PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").unwrap()));
+    }
 }
 
 type Matrix = [[f64; 4]; 4];

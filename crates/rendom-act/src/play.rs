@@ -415,6 +415,7 @@ impl<'s> Play<'s> {
                 (Layer::Base, Movement::Stand(base))
             }
             Deed::WalkTo { to, by, stop, pace } => {
+                let asked_pace = *pace;
                 let base = require_base(subject, base)?;
                 let space = Self::body_with_base(subject, base);
                 let walker = self.walker(subject, space)?;
@@ -494,12 +495,22 @@ impl<'s> Play<'s> {
                     }
                 };
                 omissions = omitted;
-                let pace = walker.as_ref().map_or(pace, |walker| {
+                let mut pace = pace;
+                if let Some(walker) = &walker {
                     let distance = route.windows(2)
                         .map(|pair| length(sub(pair[1].0, pair[0].0)))
                         .sum();
-                    walker.pace_for(distance, pace)
-                });
+                    let limit = walker.pace_limit(distance);
+                    if asked_pace.is_some() && pace > limit {
+                        return Err(refused(
+                            "act.pace_too_fast",
+                            format!("{} requests {pace} m/s; {}'s clip and stride allow at most {:.3} m/s on this route",
+                                act.name, subject.name, (limit * 1000.0).floor() / 1000.0),
+                            "lower pace or omit it to use the clip's pace",
+                        ));
+                    }
+                    pace = pace.min(limit);
+                }
                 let departure = if walker.is_some() {
                     starts + Tick::from_seconds(crate::feet::WEIGHT_SHIFT_SECONDS)
                 } else {
@@ -841,9 +852,16 @@ impl<'s> Play<'s> {
     }
 
     fn walker(&self, object: &Object, space: WorldBox) -> Result<Option<Arc<Walker>>, Error> {
-        let Build::Mesh { file, ik, retarget: None, .. } = &object.build else {
+        let Build::Mesh { file, ik, retarget, .. } = &object.build else {
             return Ok(None);
         };
+        if retarget.is_some() {
+            return Err(refused(
+                "act.walk_rig",
+                format!("{} uses live retargeting, which cannot supply the walk's planted leg pose", object.name),
+                "bake the retargeted stand and walk clips into the body mesh first",
+            ));
+        }
         let key = (object.name.clone(), space.size.map(f32::to_bits));
         if let Some(walker) = self.walkers.borrow().get(&key) {
             return Ok(walker.clone());

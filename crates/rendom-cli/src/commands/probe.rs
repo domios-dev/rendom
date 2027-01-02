@@ -12,7 +12,7 @@ use rendom_layout::{
     probe_film_range, probe_film_shot, probe_layout_state,
 };
 use rendom_render::{Film, Quality, Renderer};
-use rendom_scene::{CameraKey, FrameState, Scene, state_at};
+use rendom_scene::{CameraKey, FrameState, Scene};
 use rendom_sheet::canvas::{Canvas, image_to_srgb_rgb8_bytes};
 use rendom_solid::{Capsule, What};
 #[cfg(test)]
@@ -876,8 +876,16 @@ fn solve(words: &Words) -> Answer {
     if words.plain.len() > 1 {
         return Err(words.wrong("one shot at a time"));
     }
-    let laid = Laid::read(&words.scene(), &words.strikes()?)?;
-    let time = film_time(words, &laid.solved.scene)?;
+    let path = words.scene();
+    let laid = Laid::read(&path, &words.strikes()?)?;
+    let authored_time = film_time(words, &laid.solved.scene)?;
+    let snapshot = if words.has("--at") && load::needs_performance(&laid.solved.scene) {
+        let folder = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(load::snapshot(&laid.solved.scene, &authored_time, folder, Some(&path))?)
+    } else {
+        None
+    };
+    let time = snapshot.as_ref().map_or(&authored_time, |snapshot| snapshot.film().time);
     let shots = &laid.solved.scene.shots;
     let named = words.plain.first();
     let shot = match named {
@@ -898,8 +906,12 @@ fn solve(words: &Words) -> Answer {
     let mut data = match words.get("--at") {
         None => json!(reports.first()),
         Some(at) => {
-            let tick = moment(at, Some(&time))?.resolve(&time.strikes)?;
-            let state = state_at(&laid.solved.scene, &time.strikes, tick)?;
+            let tick = moment(at, Some(time))?.resolve(&time.strikes)?;
+            let state = if let Some(snapshot) = &snapshot {
+                snapshot.film().state_at(tick)?
+            } else {
+                rendom_scene::state_at(&laid.solved.scene, &time.strikes, tick)?
+            };
             if state.shot != shot.name {
                 return Err(Error::new(
                     Failure::NotFound,
@@ -925,8 +937,8 @@ fn solve(words: &Words) -> Answer {
             .collect();
     }
     data["shot"] = json!(shot.name);
-    let at = words.get("--at").map(|at| moment(at, Some(&time))?.resolve(&time.strikes)).transpose()?;
-    let (cut, mut next) = cut_off(&laid, &words.scene(), shot, at)?;
+    let at = words.get("--at").map(|at| moment(at, Some(time))?.resolve(&time.strikes)).transpose()?;
+    let (cut, mut next) = cut_off(&laid, &path, shot, at)?;
     if !cut.is_empty() {
         data["cut_by_the_edge"] = json!(cut);
         data["note"] = json!("all wishes are met, and still the picture does not show the whole of it");

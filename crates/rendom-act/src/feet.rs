@@ -641,7 +641,11 @@ impl Walker {
                 "choose a recorded walking rig with stand and walk clips",
             )
         };
-        let rig = GaitRig::from_skeleton(&skeleton).ok_or_else(missing)?;
+        let rig = GaitRig::from_skeleton(&skeleton).ok_or_else(|| refused(
+            "act.walk_rig",
+            "cannot resolve two upright thigh, shin and foot chains with skinned soles",
+            "use a rig with two direct thigh–shin–foot chains and vertices weighted to each shoe",
+        ))?;
         let stand = skeleton.clip_index("stand").ok_or_else(missing)?;
         let walk = skeleton.clip_index("walk").ok_or_else(missing)?;
         let gait = rig
@@ -874,14 +878,14 @@ impl Walker {
             .max(1.0) as usize
     }
 
-    pub fn pace_for(&self, distance: f32, requested: f32) -> f32 {
+    pub fn pace_limit(&self, distance: f32) -> f32 {
         if distance <= 0.0 {
-            return requested;
+            return f32::INFINITY;
         }
         let intervals = self.steps_for(distance) as f32 - 1.0 + 2.0 * EDGE_STEP;
         let stride = distance / intervals;
         // A shorter stride has a slower maximum pace instead of a faster cycle.
-        requested.min(stride / self.phase_step)
+        stride / self.phase_step
     }
 
     /// Prepares the immutable route and initializes the saved stance from the current world.
