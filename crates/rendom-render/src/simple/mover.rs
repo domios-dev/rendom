@@ -297,11 +297,11 @@ struct CopyGroupPose {
 }
 
 impl CopyGroupPose {
-    fn new(group: &KeyedPieces, pose: rendom_scene::Base) -> Self {
+    fn new(group: &KeyedPieces, pose: rendom_scene::Base, rows: u32) -> Self {
         let inverse_rest_turn = group.rest_inverse();
         Self {
             place: pose.place,
-            end_row: group.first + group.rest.len() as u32,
+            end_row: group.first + rows,
             scale: pose.scale,
             _pad0: 0,
             rest_place: group.object.at,
@@ -343,12 +343,14 @@ impl CopyPoseBatch {
         let mut batched = Vec::new();
         let mut points = Vec::with_capacity(count);
         let mut individual = Vec::new();
-        for (group, mover) in groups.into_iter().zip(movers) {
+        for (group, mut mover) in groups.into_iter().zip(movers) {
             if uses_batch(&(group, &mover)) {
                 let group_index = batched.len() as u32;
                 let end = group.first + group.table.rows() as u32;
                 points.extend((group.first..end).step_by(COPY_POSE_TILE as usize)
                     .map(|row| [group_index, row]));
+                // These movers use PieceRest on the card. They only need the row count here.
+                mover.keyed.as_mut().expect("batched keyed mover").pieces.rest = Vec::new();
                 batched.push(mover);
             } else {
                 individual.push(mover);
@@ -609,7 +611,7 @@ impl Object {
             }
             if let Some(pose) = keyed.pieces.pose(moment, tick)? {
                 if let Some(copy_pose) = copy_pose {
-                    *copy_pose = CopyGroupPose::new(&keyed.pieces, pose);
+                    *copy_pose = CopyGroupPose::new(&keyed.pieces, pose, self.mover.rows());
                     return Ok(());
                 }
                 let mut now = Vec::new();
@@ -650,5 +652,106 @@ impl Object {
             return Ok(());
         }
         move_rows(passes, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Quality, Renderer};
+    use rendom_core::FilmTime;
+    use rendom_gpu::{Device, DeviceOptions};
+    use rendom_graph::Runner;
+    use rendom_scene::Scene;
+    use serde_json::json;
+
+    #[test]
+    fn fast_poses_survive_seeks_and_match_the_cpu_copy_rows() {
+        let gpu = Device::new(DeviceOptions {
+            validation: std::env::var_os("RENDOM_VALIDATION").is_some_and(|v| v != "0"),
+            ..DeviceOptions::default()
+        }).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let rows = 257;
+        let points: Vec<_> = (0..rows).map(|i| [
+            (i % 23) as f32 * 0.075 - 0.825,
+            (i / 23) as f32 * 0.075 - 0.375,
+            0.015,
+        ]).collect();
+        let births: Vec<_> = (0..rows).map(|i| if i % 3 == 0 { 48_000 } else { 0 }).collect();
+        let scene = Scene::read("scene.json", &json!({
+            "schema": "rendom.scene/1", "name": "fast_poses", "frame": [96, 72], "seed": 3,
+            "looks": {
+                "paint": {"kind": "material.plain", "values": {"colour": [0.6, 0.3, 0.1]}},
+                "key": {"kind": "light.key", "values": {"direction": [-0.6, -0.8, 0.7]}}
+            },
+            "models": {"chip": [{
+                "name": "stone", "class": "wall", "at": [0, 0, 0], "size": [0.04, 0.035, 0.03],
+                "look": "paint"
+            }]},
+            "objects": [
+                {"name": "still", "class": "wall", "size": [0.3, 0.3, 0.7], "at": [-0.8, 0.3, 0.35], "look": "paint"},
+                {"name": "late", "class": "wall", "size": [0.2, 0.2, 0.5], "at": [0.8, 0.3, 0.25], "look": "paint",
+                 "build": {"kind": "solid", "extra": {"birth": {"i32": [36000]}}}},
+                {"name": "moving", "class": "wall", "size": [0.22, 0.2, 0.6], "at": [-0.4, -0.3, 0.3], "look": "paint",
+                 "keys": [{"at": 0}, {"at": 0.5, "pos": [0, -0.3, 0.3], "ease": "hold"},
+                          {"at": 1.3, "pos": [0, -0.3, 0.3]}, {"at": 2, "pos": [0.5, -0.3, 0.3]}]},
+                {"name": "chips", "class": "wall", "size": [2, 1, 0.2], "at": [0, 0, 0.1], "yaw": 11, "look": "paint",
+                 "keys": [{"at": 0}, {"at": 1.5, "pos": [0.1, 0.2, 0.3], "yaw": 37,
+                           "pitch": 13, "roll": -15, "scale": [1.25, 0.7, 1.15]}],
+                 "build": {"kind": "copies", "of": ["chip"], "table": {
+                     "id": {"u32": (1..=rows).collect::<Vec<_>>()},
+                     "rest_place": {"vec3": points}, "birth": {"i32": births}
+                 }}}
+            ],
+            "shots": [{"name": "a", "from": 0, "to": 2.5, "shutter": 0,
+                       "camera": [{"at": 0, "pos": [0,-5,1.9], "target": [0,0,0.3], "vfov": 38}]}]
+        }).to_string()).unwrap();
+        let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":120000,"strikes":{}}"#).unwrap();
+        let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
+        let quality = Quality { size: [96, 72], ..Quality::named(Quality::FAST).unwrap() };
+        let mut used = Renderer::new(&gpu, film, &quality).unwrap();
+        let mut shaders = Shaders::new(&gpu, folder.path());
+        let world = World::for_film(&shaders, film).unwrap();
+        let mut fast = FastMovers::new(&mut shaders, &world, film).unwrap();
+        assert!(fast.template.is_some());
+        assert_eq!(fast.copies.as_ref().unwrap().tile_count, 2);
+        let reference = movers(&mut shaders, &world, film).unwrap();
+        let mut runner = Runner::new(&gpu);
+
+        for frame in [5, 28, 47, 5] {
+            let tick = time.rate.frame_to_tick(i64::from(frame));
+            let state = film.state_at(tick).unwrap();
+            let moment = Moment { film, state: &state, tick: tick.0 as i32, frame, sample: 0, size: quality.size };
+            let mut passes = Passes::new("compare poses");
+            let rest = passes.buffer(&world.rest);
+            let now = fast.now(&mut passes, "fast poses", world.rows);
+            let old = passes.temp_buffer("cpu poses", size_of::<PieceNow>() as u64 * u64::from(world.rows));
+            passes.fill(old, 0);
+            let pieces = Pieces { rest, now, rows: world.rows, values: &[] };
+            fast.record(&mut passes, pieces, &moment).unwrap();
+            // The individual keyed mover uses KeyedPieces::append on the host.
+            for mover in &reference {
+                mover.record(&mut passes, Pieces { now: old, ..pieces }, &moment).unwrap();
+            }
+            let actual = passes.read_back(now);
+            let expected = passes.read_back(old);
+            let poses = runner.run(passes).unwrap();
+            let actual = poses.values::<PieceNow>(actual).unwrap();
+            let expected = poses.values::<PieceNow>(expected).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(actual, expected, "pose row {row} differs in frame {frame}");
+            }
+
+            let picture = |renderer: &mut Renderer<'_>| {
+                let started = renderer.start(frame).unwrap();
+                renderer.finish(started).unwrap().picture
+            };
+            let mut fresh = Renderer::new(&gpu, film, &quality).unwrap();
+            let (now, alone) = (picture(&mut used), picture(&mut fresh));
+            assert_eq!(now.pixels().as_u8().unwrap(), alone.pixels().as_u8().unwrap(),
+                "fresh Fast frame {frame} differs after seeks");
+        }
     }
 }

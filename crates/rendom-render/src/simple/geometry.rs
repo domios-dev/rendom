@@ -543,9 +543,37 @@ fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
 }
 
 /// Default values and channel names in the row order used by the card's forms.
+#[derive(Default)]
 struct FormTracks {
     defaults: Vec<f32>,
     bindings: Vec<(usize, Name)>,
+}
+
+impl FormTracks {
+    fn add(&mut self, object: &Object, shape: &rendom_kit::Shape, values: &[f32]) {
+        for (offset, knob) in shape.values.iter().enumerate() {
+            if let Ok(name) = Name::new(&format!("{}.{}", object.name, knob.name)) {
+                self.bindings.push((self.defaults.len() + offset, name));
+            }
+        }
+        self.defaults.extend_from_slice(values);
+    }
+
+    fn keep_for(self, film: Film<'_>) -> Option<Self> {
+        let has_shape_channel = self.bindings.iter()
+            .any(|(_, name)| film.has_track_matching(|track| track == name));
+        has_shape_channel.then_some(self)
+    }
+
+    fn sample(&self, state: &FrameState) -> Vec<f32> {
+        let mut values = self.defaults.clone();
+        for (index, name) in &self.bindings {
+            if let Some(value) = state.values.get(name) {
+                values[*index] = *value;
+            }
+        }
+        values
+    }
 }
 
 /// Hits and shadows of a film.
@@ -1162,20 +1190,12 @@ impl Geometry {
         // Only the kinds this film uses are compiled, in the order of their names.
         let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
         let mut named = Vec::new();
-        let mut defaults = Vec::new();
-        let mut bindings = Vec::new();
-        let mut has_shape_channel = false;
+        let mut form_tracks = FormTracks::default();
         for group in &world.groups {
             let own = if let Some(object) = object(group) {
                 let own = scene.shape_of(object, &BTreeMap::new())?;
                 if let Some((shape, values)) = &own {
-                    for (offset, knob) in shape.values.iter().enumerate() {
-                        if let Ok(name) = Name::new(&format!("{}.{}", object.name, knob.name)) {
-                            has_shape_channel |= film.has_track_matching(|track| track == &name);
-                            bindings.push((defaults.len() + offset, name));
-                        }
-                    }
-                    defaults.extend_from_slice(values);
+                    form_tracks.add(object, shape, values);
                 }
                 own
             } else {
@@ -1194,7 +1214,7 @@ impl Geometry {
             named.push(own);
         }
         // Both authored tracks and performed channels can change named shapes.
-        let form_tracks = has_shape_channel.then_some(FormTracks { defaults, bindings });
+        let form_tracks = form_tracks.keep_for(film);
         let form = |own: &Option<(rendom_kit::Shape, Vec<f32>)>| -> Option<usize> {
             let (shape, _) = own.as_ref()?;
             kinds.keys().position(|name| *name == shape.name)
@@ -1691,14 +1711,7 @@ impl Geometry {
 
     /// Resample track values without looking up objects or rebuilding the shape layout.
     fn form_values(&self, state: &FrameState) -> Option<Vec<f32>> {
-        let tracks = self.form_tracks.as_ref()?;
-        let mut values = tracks.defaults.clone();
-        for (index, name) in &tracks.bindings {
-            if let Some(value) = state.values.get(name) {
-                values[*index] = *value;
-            }
-        }
-        Some(values)
+        self.form_tracks.as_ref().map(|tracks| tracks.sample(state))
     }
 
     fn now(&self) -> &Now {
@@ -2150,6 +2163,41 @@ mod tests {
     use super::*;
     use rendom_image::{ColorSpace, Extent2D, Frame, FrameMetadata, Image, PixelFormat};
     use rendom_output::{ExrWriteOptions, write_exr};
+
+    #[test]
+    fn named_shape_values_can_come_from_performed_channels_alone() {
+        use rendom_core::{FilmTime, Table};
+        use rendom_scene::{Channel, Performance, Performed, ROW_STEP, SceneId};
+
+        let scene = Scene::read("scene.json", r#"{
+            "schema": "rendom.scene/1", "name": "channel_shape", "frame": [96,72], "seed": 3,
+            "looks": {"paint": {"kind": "material.plain"}},
+            "objects": [{"name": "crag", "class": "free", "at": [0,0,0.5], "size": [1,1,1],
+                         "look": "paint", "build": {"kind":"field", "shape":"rock", "set":{"sharp":0.2}}}],
+            "shots": [{"name":"a", "from":0, "to":1,
+                       "camera":[{"at":0, "pos":[0,-6,2], "target":[0,0,0.5], "vfov":38}]}]
+        }"#).unwrap();
+        let time = FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap();
+        let channel = Name::new("crag.sharp").unwrap();
+        let rows = Performed::new(
+            Tick(0), ROW_STEP, Some(Tick(48_000)), BTreeMap::new(),
+            BTreeMap::from([(channel.clone(), Channel { values: vec![0.25, 0.8], steps: false })]),
+            Table::default(), Tick(0),
+        );
+        let rows = Performance {
+            of: SceneId::of(0, &scene, &time),
+            shots: BTreeMap::from([(scene.shots[0].name.clone(), Arc::new(rows))]),
+        };
+        let film = Film { scene: &scene, time: &time, folder: Path::new("."), rows: Some(&rows) };
+        let object = &scene.objects[0];
+        let (shape, defaults) = scene.shape_of(object, &BTreeMap::new()).unwrap().unwrap();
+        let mut tracks = FormTracks::default();
+        tracks.add(object, &shape, &defaults);
+        let tracks = tracks.keep_for(film).expect("a performed shape channel enables sampling");
+        let index = tracks.bindings.iter().find(|(_, name)| name == &channel).unwrap().0;
+        assert_eq!(tracks.sample(&film.state_at(Tick(0)).unwrap())[index], 0.25);
+        assert_eq!(tracks.sample(&film.state_at(ROW_STEP).unwrap())[index], 0.8);
+    }
 
     #[test]
     fn a_layer_of_an_image_comes_as_it_was_written() {
