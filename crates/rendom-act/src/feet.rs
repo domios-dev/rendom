@@ -835,7 +835,7 @@ impl Walker {
         self.speed
     }
 
-    pub fn check_turns(&self, points: &[Vec3], turn: Turn) -> Result<(), Error> {
+    pub(crate) fn needs_turn(&self, points: &[Vec3], turn: Turn) -> bool {
         let facing = rotate(turn, self.rig.forward);
         let directions = points
             .windows(2)
@@ -846,15 +846,22 @@ impl Walker {
         let mut previous = normalize([facing[0], facing[1], 0.0]);
         for direction in directions {
             if dot(previous, direction) < 0.5 {
-                return Err(refused(
-                    "act.turn_required",
-                    "a turn greater than 60 degrees needs a separate turn between planted steps",
-                    "split the walk and face the new direction with stand, or give gentler waypoints",
-                ));
+                return true;
             }
             previous = direction;
         }
-        Ok(())
+        false
+    }
+
+    pub(crate) fn turning_path(
+        &self,
+        starts: Tick,
+        route: &[(Vec3, f64)],
+        pace: f32,
+        turn: Turn,
+    ) -> Result<Walk, Error> {
+        let facing = rotate(turn, self.rig.forward);
+        Walk::along_turns(starts, route, pace, facing, self.step_m)
     }
 
     fn steps_for(&self, distance: f32) -> usize {
@@ -1479,13 +1486,15 @@ impl StepPlan<'_> {
         let previous = &previous_step.at;
         let standing_z = state.contacts[1 - foot].at.sole[2];
         let landing_world = world(land)?;
-        let at = self.plant(
+        let motion = walk.motion(land);
+        let turning = motion.turning;
+        let mut at = self.plant(
             foot,
             if terminal { ends } else { land },
             land,
             &landing_world,
             false,
-            if terminal {
+            if terminal || turning {
                 0.0
             } else if i == 0 {
                 0.50
@@ -1494,6 +1503,11 @@ impl StepPlan<'_> {
             },
             Some(standing_z.max(previous.sole[2])),
         )?;
+        if (turning || walk.turn_ahead(motion.distance, 0.90 * distance_step)) && !at.descends {
+            // Turning in place transfers weight across a full planted sole.
+            // The heel-to-ball roll is for travelling over a planted shoe.
+            at.level = true;
+        }
         if at.descends && i > 0 {
             let standing = state.contacts[1 - foot].land + ROW_STEP;
             let release = (lift - Tick::from_seconds(0.10)).max(standing);
@@ -1847,7 +1861,12 @@ impl Footwork {
             };
             // With split support heights, favour the upper end of the reachable
             // band. The lower leg's extension is still a hard ceiling.
-            let bias = (heights[0] - heights[1]).abs() * 0.10;
+            let turn_lift = if motion.turning {
+                0.016 * ease(motion.speed / walk.peak_speed().max(0.01))
+            } else {
+                0.0
+            };
+            let bias = (heights[0] - heights[1]).abs() * 0.10 + turn_lift;
             (
                 base.place[2],
                 bound,

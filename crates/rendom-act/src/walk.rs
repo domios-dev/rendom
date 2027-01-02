@@ -15,7 +15,9 @@ pub struct WalkState {
 
 impl WalkState {
     /// The latest step on the film clock. The immutable path supplies its pose.
-    pub fn tick(self) -> Tick { self.at }
+    pub fn tick(self) -> Tick {
+        self.at
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +45,26 @@ struct Leg {
     peak: f64,
     metres: f64,
     before: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<StationTurn>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct StationTurn {
+    from: Vec3,
+    angle: f32,
+    length: f32,
+}
+
+impl StationTurn {
+    fn direction(self, progress: f32) -> Vec3 {
+        let (sin, cos) = (self.angle * progress).sin_cos();
+        [
+            cos * self.from[0] - sin * self.from[1],
+            sin * self.from[0] + cos * self.from[1],
+            0.0,
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +73,7 @@ pub(crate) struct Motion {
     pub direction: Vec3,
     pub distance: f32,
     pub speed: f32,
+    pub turning: bool,
 }
 
 pub(crate) fn rounded(points: &[Vec3], trim_limit: f32) -> Vec<(Vec3, f64)> {
@@ -105,18 +128,87 @@ impl Walk {
     /// Builds a timed path through already-cleared waypoints.
     pub fn new(starts: Tick, points: &[Vec3], pace: f32) -> Result<Self, Error> {
         if points.is_empty() || points.iter().flatten().any(|axis| !axis.is_finite()) {
-            return Err(refused("act.bad_walk", "the path must contain finite points", "give finite route points"));
+            return Err(refused(
+                "act.bad_walk",
+                "the path must contain finite points",
+                "give finite route points",
+            ));
         }
         Self::along(starts, &rounded(points, 0.18), pace)
     }
 
     pub(crate) fn along(starts: Tick, route: &[(Vec3, f64)], pace: f32) -> Result<Self, Error> {
+        Self::along_segments(starts, route, &[], pace)
+    }
+
+    pub(crate) fn along_turns(
+        starts: Tick,
+        route: &[(Vec3, f64)],
+        pace: f32,
+        facing: Vec3,
+        stride: f32,
+    ) -> Result<Self, Error> {
+        let horizontal = |v: Vec3| {
+            let v = [v[0], v[1], 0.0];
+            scale(v, length(v).max(1e-8).recip())
+        };
+        let mut points = vec![route[0]];
+        let mut turns = Vec::new();
+        let mut previous = horizontal(facing);
+        for pair in route.windows(2) {
+            let direction = horizontal(sub(pair[1].0, pair[0].0));
+            if direction == [0.0; 3] {
+                points.push(pair[1]);
+                turns.push(None);
+                continue;
+            }
+            let cosine = dot(previous, direction);
+            if cosine < 0.5 {
+                let sine = previous[0] * direction[1] - previous[1] * direction[0];
+                let angle = if sine.abs() < 1e-6 && cosine < 0.0 {
+                    std::f32::consts::PI
+                } else {
+                    sine.atan2(cosine)
+                };
+                // A turn occupies several ordinary swing periods while its
+                // ground position stays fixed. Leave room for roughly 30°
+                // of heading per captured swing.
+                let length = stride * (angle.abs() / std::f32::consts::FRAC_PI_6).ceil();
+                points.last_mut().unwrap().1 = 0.0;
+                points.push((pair[0].0, 0.0));
+                turns.push(Some(StationTurn {
+                    from: previous,
+                    angle,
+                    length,
+                }));
+            }
+            previous = direction;
+            points.push(pair[1]);
+            turns.push(None);
+        }
+        Self::along_segments(starts, &points, &turns, pace)
+    }
+
+    fn along_segments(
+        starts: Tick,
+        route: &[(Vec3, f64)],
+        turns: &[Option<StationTurn>],
+        pace: f32,
+    ) -> Result<Self, Error> {
         let pace = f64::from(pace);
         let acceleration = pace / ACCEL_SECONDS;
         let mut speed: Vec<_> = route.iter().map(|(_, limit)| pace * limit).collect();
         let distances: Vec<_> = route
             .windows(2)
-            .map(|p| f64::from(length(sub(p[1].0, p[0].0))))
+            .enumerate()
+            .map(|(i, p)| {
+                f64::from(
+                    turns
+                        .get(i)
+                        .and_then(|turn| *turn)
+                        .map_or_else(|| length(sub(p[1].0, p[0].0)), |turn| turn.length),
+                )
+            })
             .collect();
         speed[0] = 0.0;
         for (i, &distance) in distances.iter().enumerate() {
@@ -157,6 +249,7 @@ impl Walk {
                 peak,
                 metres,
                 before: total_metres,
+                turn: turns.get(i).and_then(|turn| *turn),
             });
             seconds = end;
             total_metres += metres;
@@ -229,10 +322,14 @@ impl Walk {
         let finish = || Motion {
             place: self.final_place,
             direction: self.path.last().map_or([0.0; 3], |leg| {
-                scale(sub(leg.to, leg.from), (1.0 / leg.metres) as f32)
+                leg.turn.map_or_else(
+                    || scale(sub(leg.to, leg.from), (1.0 / leg.metres) as f32),
+                    |turn| turn.direction(1.0),
+                )
             }),
             distance: self.metres as f32,
             speed: 0.0,
+            turning: false,
         };
         if tick >= self.ends {
             return finish();
@@ -262,24 +359,45 @@ impl Walk {
             )
         };
         let delta = sub(leg.to, leg.from);
+        let progress = (travelled / leg.metres).clamp(0.0, 1.0) as f32;
         Motion {
-            place: add(leg.from, scale(delta, (travelled / leg.metres).clamp(0.0, 1.0) as f32)),
-            direction: scale(delta, (1.0 / leg.metres) as f32),
+            place: add(leg.from, scale(delta, progress)),
+            direction: leg.turn.map_or_else(
+                || scale(delta, (1.0 / leg.metres) as f32),
+                |turn| turn.direction(progress),
+            ),
             distance: (leg.before + travelled) as f32,
             speed: speed as f32,
+            turning: leg.turn.is_some(),
         }
     }
 
     pub(crate) fn point_at_distance(&self, distance: f32) -> Vec3 {
         let distance = f64::from(distance).max(0.0);
-        let index = self.path.partition_point(|leg| leg.before + leg.metres <= distance);
+        let index = self
+            .path
+            .partition_point(|leg| leg.before + leg.metres <= distance);
         self.path.get(index).map_or(self.final_place, |leg| {
-            add(leg.from, scale(sub(leg.to, leg.from), ((distance - leg.before) / leg.metres).clamp(0.0, 1.0) as f32))
+            add(
+                leg.from,
+                scale(
+                    sub(leg.to, leg.from),
+                    ((distance - leg.before) / leg.metres).clamp(0.0, 1.0) as f32,
+                ),
+            )
         })
     }
 
     pub(crate) fn peak_speed(&self) -> f32 {
         self.peak
+    }
+
+    pub(crate) fn turn_ahead(&self, distance: f32, reach: f32) -> bool {
+        let distance = f64::from(distance);
+        let next = self.path.partition_point(|leg| leg.before <= distance);
+        self.path
+            .get(next)
+            .is_some_and(|leg| leg.turn.is_some() && leg.before - distance <= f64::from(reach))
     }
 
     /// The first film tick at or beyond a distance along this path.
@@ -295,7 +413,6 @@ impl Walk {
         }
         Tick(low)
     }
-
 }
 
 pub(crate) fn length(vector: Vec3) -> f32 {

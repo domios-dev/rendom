@@ -916,13 +916,38 @@ fn a_millimetre_tail_keeps_the_arrival_and_heading() {
 }
 
 #[test]
-fn a_walk_refuses_to_reverse_on_planted_feet() {
+fn a_reversal_takes_small_alternating_steps_in_place() {
     let (mut raw, folder) = traveller_walk_scene();
-    raw["acts"][0]["by"] = json!([[2.5, 0, 0.9835]]);
+    raw["shots"][0]["to"] = json!(20.0);
+    raw["objects"].as_array_mut().unwrap().truncate(2);
+    raw["acts"][0]["by"] = json!([[1.1, 0, 0.9835]]);
+    raw["acts"][0]["to"] = json!([0.3, 0, 0.9835]);
+    raw["acts"][0]["pace"] = json!(0.40);
     let draft = traveller_walk_draft(&raw, &folder);
     let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-    let error = crate::perform(draft, &solid).unwrap_err();
-    assert_eq!(error.code, "act.turn_required");
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let arrived = snapshot.strike("crosses.ends").unwrap();
+    let pose = |tick| film.pose_at(actor, tick).unwrap().base.unwrap();
+    let mut previous = pose(Tick(0)).turn;
+    for frame in (400..arrived.0).step_by(400) {
+        let current = pose(Tick(frame)).turn;
+        let dot = (0..4).map(|i| current[i] * previous[i]).sum::<f32>().abs().min(1.0);
+        assert!(2.0 * dot.acos() * 120.0 < 2.0, "heading snaps at {frame}");
+        previous = current;
+    }
+    let feet = snapshot.events("body.step").unwrap();
+    let turning = feet.iter().filter(|event| (pose(event.tick).place[0] - 1.1).abs() < 0.03)
+        .collect::<Vec<_>>();
+    assert!(turning.len() >= 4, "{feet:?}");
+    assert!(turning.windows(2).all(|p| p[0].foot != p[1].foot));
+    let start = pose(Tick(0));
+    let end = pose(arrived);
+    assert!((end.place[0] - 0.3).abs() < 0.02);
+    let facing = rendom_core::math::rotate(start.turn, [0.0,-1.0,0.0]);
+    let reversed = rendom_core::math::rotate(end.turn, [0.0,-1.0,0.0]);
+    assert!(rendom_core::math::dot(facing, reversed) < -0.99);
 }
 
 #[test]
@@ -1035,12 +1060,19 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..]),
         ("stones", &[(0.67, 0.05, 0.025, 0.42, 0.52), (1.2, -0.08, 0.07, 0.42, 0.52),
             (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..]),
+        ("half turn", &[][..]),
     ] {
         let (mut raw, _) = traveller_walk_scene();
         raw["objects"][0] = json!({"name":"body","class":"free","size_reason":"measured actor",
             "at":[0,0,height],"yaw":-90,"size":size,"look":"dark_floor",
             "build":{"kind":"mesh","file":path.file_name().unwrap().to_str().unwrap(),"digest":digest}});
-        let destination = [2.7, 0.0, height];
+        let destination = if surface == "half turn" {
+            raw["shots"][0]["to"] = json!(16.0);
+            raw["acts"][0]["by"] = json!([[1.2, 0.0, height]]);
+            [0.35, 0.0, height]
+        } else {
+            [2.7, 0.0, height]
+        };
         raw["acts"][0]["to"] = json!(destination);
         raw["acts"][0]["pace"] = json!(0.42);
         let objects = raw["objects"].as_array_mut().unwrap();
@@ -1085,6 +1117,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let mut speed_at = Tick(0);
         let mut knee = [0.0_f32; 2];
         let mut knee_at = [Tick(0); 2];
+        let mut knee_peak = None;
         for time in (0..=ends.0).step_by((rendom_scene::ROW_STEP.0 / 2) as usize) {
             let tick = Tick(time);
             let pose = film.pose_at(actor, tick).unwrap();
@@ -1143,6 +1176,9 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
                     if added > knee[start] {
                         knee[start] = added;
                         knee_at[start] = tick;
+                        if start == 0 {
+                            knee_peak = Some((side, base, pose.goals.clone()));
+                        }
                     }
                     let sole = points.iter().copied().map(gap).fold(f32::INFINITY, f32::min);
                     if sole.abs() > sole_error {
@@ -1161,11 +1197,19 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             }
         }
         let drift = slide.iter().map(|plant| plant.metres).fold(0.0, f32::max);
-        let (steady_knee, first_knee) = if stones.is_empty() { (12.0, 20.0) } else { (28.0, 28.0) };
+        let (steady_knee, first_knee) = match surface {
+            "flat" => (12.0, 20.0),
+            "half turn" => (28.0, 20.0),
+            _ => (28.0, 28.0),
+        };
         eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
         eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s; knees at {:?}", sole_at.seconds(), speed_at.seconds(), knee_at.map(Tick::seconds));
         if slide.iter().any(|plant| !plant.passes()) {
             eprintln!("  contacts: {falls:?}");
+        }
+        if surface == "half turn" && knee[0] > steady_knee {
+            eprintln!("turn peak {knee_peak:?}");
+            eprintln!("turn contacts: {:?}", falls.iter().map(|event| (event.tick.seconds(), event.place)).collect::<Vec<_>>());
         }
         // The floor uses the 10 mm sole budget. A raised lip has only 1 mm of
         // tolerance so sliding the toe through a stair cannot pass the test.
@@ -1189,6 +1233,7 @@ fn solver_version_tracks_the_golden_walk_rows() {
         2 => "3346867fe167403e590d130cbfce34553a8f623b9658eff9ff588019c2531ac5",
         3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
         4 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        5 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");

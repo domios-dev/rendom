@@ -451,7 +451,7 @@ impl<'s> Play<'s> {
                         )),
                     }
                 }
-                if let Some(walker) = &walker {
+                if walker.is_some() {
                     while points.len() > 2 {
                         let last = points.len() - 1;
                         if length(sub(points[last], points[last - 1])) > 0.002 {
@@ -459,10 +459,11 @@ impl<'s> Play<'s> {
                         }
                         points.remove(last - 1);
                     }
-                    walker.check_turns(&points, base.turn)?;
                 }
+                let turning = walker.as_ref().filter(|walker| walker.needs_turn(&points, base.turn));
                 let sharp = rounded(&points, 0.0);
-                let mut trims = [0.18, 0.045, 0.0].into_iter();
+                let limits: &[f32] = if turning.is_some() { &[0.0] } else { &[0.18, 0.045, 0.0] };
+                let mut trims = limits.iter().copied();
                 // Take the largest bend cleared by the same rigid sweep used on straights.
                 let (route, omitted) = loop {
                     let trim = trims.next().unwrap();
@@ -490,7 +491,11 @@ impl<'s> Play<'s> {
                 } else {
                     starts
                 };
-                let walk = Walk::along(departure, &route, pace)?;
+                let walk = if let Some(walker) = turning {
+                    walker.turning_path(departure, &route, pace, base.turn)?
+                } else {
+                    Walk::along(departure, &route, pace)?
+                };
                 let feet = if let Some(walker) = walker {
                     let mut world = |tick| {
                         let nearby = self.draft.scene().objects.iter().map(|object| {
