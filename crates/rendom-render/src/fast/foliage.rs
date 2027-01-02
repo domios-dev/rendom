@@ -5,7 +5,6 @@
 //! Activates only when a scene has `Build::Copies` whose models carry a `rendom.foliage/1` map.
 //! Non-foliage scenes compile zero shaders and incur zero runtime cost.
 
-use super::hidden::{self, HiddenPyramid};
 use crate::error::of_card;
 use crate::parts::{Film, Moment, World};
 use crate::shaders::Shaders;
@@ -240,7 +239,6 @@ pub(crate) struct FastFoliage {
     entries_buf: Buffer,
     textures: Vec<Image>,
     cull_kernel: Kernel,
-    hidden_cull_kernel: Option<Kernel>,
     indirect_kernel: Kernel,
     composite_kernel: Kernel,
     pipe_mesh_color: GraphicsPipeline,
@@ -533,7 +531,6 @@ pub(super) struct FoliageTargets {
     pub(super) hits: BufferId,
     pub(super) mean_image: ImageId,
     pub(super) style: Option<FoliageStyleTargets>,
-    pub(super) pyramid: Option<HiddenPyramid>,
 }
 
 pub(super) struct FoliageStyleTargets {
@@ -544,10 +541,6 @@ pub(super) struct FoliageStyleTargets {
 }
 
 impl FastFoliage {
-    pub(super) fn count(&self) -> u32 {
-        self.instance_count
-    }
-
     /// Inspects `scene` and builds GPU-resident instanced foliage structures when any `Build::Copies`
     /// object instances models carrying a `rendom.foliage/1` map. Returns `Ok(None)` otherwise.
     pub(crate) fn new(
@@ -1214,11 +1207,6 @@ impl FastFoliage {
         shaders.ahead(&all_ahead);
 
         let cull_kernel = shaders.kernel(&cull_src)?;
-        let hidden_cull_kernel = if hidden::tests_enabled() {
-            Some(shaders.kernel(&cull_src.clone().define("HIDDEN_QUERY", 1))?)
-        } else {
-            None
-        };
         let indirect_kernel = shaders.kernel(&indirect_src)?;
         let composite_kernel = shaders.kernel(&comp_src)?;
 
@@ -1322,7 +1310,6 @@ impl FastFoliage {
             entries_buf,
             textures,
             cull_kernel,
-            hidden_cull_kernel,
             indirect_kernel,
             composite_kernel,
             pipe_mesh_color,
@@ -1349,7 +1336,7 @@ impl FastFoliage {
     /// Near/Middle/Far-Voxel/Impostor color pass, and HDR depth-aware composite onto `mean_image`
     /// (plus `hits`/`shown`/`linear`/`share`/`air` writeback when a `film.picture` style is active).
     pub(super) fn record(&self, passes: &mut Passes, moment: &Moment, targets: FoliageTargets) {
-        let FoliageTargets { hits, mean_image, style, pyramid } = targets;
+        let FoliageTargets { hits, mean_image, style } = targets;
         let size = moment.size;
         let camera = moment.camera();
         let [right, forward, up] = camera.axes();
@@ -1496,25 +1483,16 @@ impl FastFoliage {
             grass_near_px: 44.0 * res_scale,
             grass_min_px: 15.0 * res_scale,
         };
-        // Wind and brush interactions can move corners outside the rest sphere.
-        let pyramid = pyramid.as_ref().filter(|_| fw.counts[2] == 0 && obs_count == 0);
-        let cull_kernel = self.hidden_cull_kernel.as_ref()
-            .filter(|_| pyramid.is_some()).unwrap_or(&self.cull_kernel);
-        let cull = passes
-            .pass("foliage cull", cull_kernel)
+        passes
+            .pass("foliage cull", &self.cull_kernel)
             .constants("cparams", &cparams)
             .constants("cam", &cam)
             .constants("light", &light)
             .read("instances", instances_id)
             .read("species_info", species_id)
             .write("visible_lists", visible_lists)
-            .update("bucket_counts", bucket_counts);
-        let cull = if let Some(pyramid) = pyramid {
-            cull.constants("hidden_camera", &pyramid.camera).read("hidden_depth", pyramid.depth)
-        } else {
-            cull
-        };
-        cull.threads([self.instance_count, 1, 1]);
+            .update("bucket_counts", bucket_counts)
+            .threads([self.instance_count, 1, 1]);
 
         // Pass 2: Build indirect draw commands from atomic visible counts.
         let iparams = IndirectParams {
