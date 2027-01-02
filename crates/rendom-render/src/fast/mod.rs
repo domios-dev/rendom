@@ -323,6 +323,8 @@ impl<'a> Fast<'a> {
             froxel_spot_beams: has_spot_beams,
             light_grid: use_light_grid,
             foliage: foliage.is_some(),
+            compact_receiver_area: foliage_rows.iter().map(|(first, end)| end - first).sum::<u32>()
+                >= light::MIN_COMPACT_FOLIAGE_INSTANCES,
         };
         let air_features = air::AirFeatures {
             key_shafts: look.fast_key_shafts(),

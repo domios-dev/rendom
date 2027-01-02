@@ -215,17 +215,22 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
 }
 #endif
 
+#include "hit_area_emitters.slang"
+
 StructuredBuffer<Brief> briefs;
 StructuredBuffer<Cluster> clusters;
-#if SHARP_MIRRORS && !LIGHT_VIEW
+#if SHARP_MIRRORS && !LIGHT_VIEW && !AREA_SAMPLE_PASS
 RWStructuredBuffer<float> mirror_camera_air;
 #endif
 #if EDGE_PASS
 StructuredBuffer<uint> edge_counter;
 StructuredBuffer<uint> edge_pixels;
+#if !AREA_SAMPLE_PASS
 RWStructuredBuffer<float3> out_light;
+#endif
 #else
 StructuredBuffer<uint> msaa_meta;
+#if !AREA_SAMPLE_PASS
 StructuredBuffer<float3> edge_light;
 #if POINTS
 StructuredBuffer<uint> dust_low;
@@ -256,6 +261,7 @@ void writePrimaryPixel(uint2 pixel, uint at, uint meta, float3 c)
     mean_image[pixel] = float4(c, 1.0);
     if ((sparams.edge_mode & 1u) != 0u) linear_out[at] = c;
 }
+#endif
 #endif
 
 #if MESHES
@@ -670,6 +676,33 @@ void indirectAt(uint2 pixel, Hit h, out float3 sky, out float coverage)
     }
 }
 
+bool foliageCoversReceiver(uint2 pixel, uint at)
+{
+#if FOLIAGE_COVERAGE
+    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u)
+    {
+        float fol_d = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
+        if (fol_d < 1e30)
+        {
+#if EDGE_PASS
+            FastHit receiver = primary_hits[pixel.y * frame.size.x + pixel.x];
+#else
+            FastHit receiver = hits[at];
+#endif
+            return fol_d < foliageSceneDepth(foliage_cam, receiver.place, receiver.distance);
+        }
+    }
+#endif
+    return false;
+}
+
+#if AREA_SAMPLE_PASS
+#include "receiver_area_pass.slang"
+#else
+#if SOFT_SHADOWS && SEPARATE_AREA
+StructuredBuffer<float2> receiver_area;
+#endif
+
 #if EDGE_PASS
 [shader("compute")] [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -689,30 +722,16 @@ void main(uint3 id : SV_DispatchThreadID)
     uint meta = msaa_meta[at];
     Ray ray = fastPrimaryRay(pixel, meta);
 #endif
-#if FOLIAGE_COVERAGE
-    if ((sparams.edge_mode & FOLIAGE_COVERAGE_FLAG) != 0u)
+    if (foliageCoversReceiver(pixel, at))
     {
-        float fol_d = foliageViewDepth(foliage_depth.Load(int3(pixel, 0)), foliage_cam.z_near);
-        if (fol_d < 1e30)
-        {
+        // The foliage composite replaces the entire pixel after MSAA resolve.
 #if EDGE_PASS
-            FastHit receiver = primary_hits[pixel.y * frame.size.x + pixel.x];
+        out_light[at] = float3(0.0);
 #else
-            FastHit receiver = hits[at];
+        mean_image[pixel] = float4(0.0);
 #endif
-            if (fol_d < foliageSceneDepth(foliage_cam, receiver.place, receiver.distance))
-            {
-                // The foliage composite replaces the entire pixel after MSAA resolve.
-#if EDGE_PASS
-                out_light[at] = float3(0.0);
-#else
-                mean_image[pixel] = float4(0.0);
-#endif
-                return;
-            }
-        }
+        return;
     }
-#endif
     running = true;
     LookStage st = stage[0];
     float hit_dist = hits[at].distance;
@@ -847,3 +866,5 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 #endif
 }
+
+#endif // AREA_SAMPLE_PASS

@@ -913,7 +913,7 @@ impl Runner {
                     to: &Raw::from(buffer(*b)?), offset: 0, bytes,
                 })?;
             }
-            Work::Copy { from, to } => {
+            Work::Copy { from, to, region } => {
                 let pair = match (&real[from.index as usize], &real[to.index as usize]) {
                     (Real::Buffer(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
                     (Real::Image(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
@@ -921,7 +921,7 @@ impl Runner {
                     _ => return Err(kind_error(g, *to)),
                 };
                 self.gpu.record(c, Command::Copy {
-                    from: &pair.0, to: &pair.1, region: CopyRegion::Whole,
+                    from: &pair.0, to: &pair.1, region: *region,
                 })?;
             }
             Work::ReadBack { from, index } => {

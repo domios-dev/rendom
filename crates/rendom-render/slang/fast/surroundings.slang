@@ -267,6 +267,7 @@ float areaShadow(Hit h, uint2 pixel, uint slot, float3 from, float3 way, float e
     return acc / float(taps);
 }
 #endif
+#include "hit_area_emitters.slang"
 #include "hit_lighting.slang"
 #if USE_LIGHT_GRID
 #include "hit_contact.slang"
