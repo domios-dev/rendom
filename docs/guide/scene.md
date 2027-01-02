@@ -36,7 +36,7 @@ rendom frame --scene scene.json --at 0f
 - `scene set` & `size_reason`: `scene set` applies all-or-nothing; pass `size_reason="headland"` when an object exceeds its class size bounds.
 - `seen`, `casts`, `table`: `seen` (`"both"`, `"direct"`, `"mirror"`), `casts` (`false` for snow/dust), external `table` (`file` + `digest`, JSON or `.rtab`).
 
-Axes: `[right, away from the camera, up]` metres. Inspect `ground` and existing looks with `rendom scene show` before adding a sea plane. More: `rendom guide changing`, `rendom guide tables`.
+`frame` is `[width, height]` in any shape: `[1080, 1920]` upright, `[1920, 1080]` wide. Axes: `[right, away from the camera, up]` metres. Inspect `ground` and existing looks with `rendom scene show` before adding a sea plane. More: `rendom guide changing`, `rendom guide tables`.
 
 ## Picture
 
