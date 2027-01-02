@@ -81,10 +81,7 @@ impl PackOutput {
             PictureOut::Default => {}
             PictureOut::Rgba8 => {
                 if self.to_u8.is_none() {
-                    let shader = Compiler::new()
-                        .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", 0))
-                        .map_err(of_card)?;
-                    self.to_u8 = Some(self.gpu.kernel(&shader).map_err(of_card)?);
+                    self.to_u8 = Some(self.pack_kernel(0)?);
                 }
             }
             PictureOut::GpuImage => {
@@ -94,16 +91,21 @@ impl PackOutput {
                     } else {
                         1
                     };
-                    let shader = Compiler::new()
-                        .compile(&ShaderSource::file(PACK_SHADER).define("TO_IMAGE", precision))
-                        .map_err(of_card)?;
-                    self.to_image = Some(self.gpu.kernel(&shader).map_err(of_card)?);
+                    self.to_image = Some(self.pack_kernel(precision)?);
                 }
                 self.ensure_ring(size)?;
             }
         }
         self.mode = mode;
         Ok(())
+    }
+
+    fn pack_kernel(&self, to_image: u32) -> Result<Kernel, Error> {
+        let compiler = Compiler::new();
+        let source = ShaderSource::file(PACK_SHADER).define("TO_IMAGE", to_image);
+        crate::shaders::record_source(&compiler, &source);
+        let shader = compiler.compile(&source).map_err(of_card)?;
+        self.gpu.kernel(&shader).map_err(of_card)
     }
 
     fn ensure_ring(&mut self, size: [u32; 2]) -> Result<(), Error> {

@@ -140,6 +140,12 @@ impl ShaderSource {
         self
     }
 
+    /// Replace the main file text while keeping the request's original file name and settings.
+    pub fn with_text(mut self, text: impl Into<Arc<str>>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
     /// A generated file that `#include "name"` finds before it looks on disk.
     pub fn with_file(mut self, name: &str, text: impl Into<Arc<str>>) -> Self {
         self.files.insert(clean(name), FileText::new(text.into()));
@@ -175,6 +181,11 @@ impl ShaderSource {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    /// Ordered preprocessor definitions supplied by the caller.
+    pub fn definitions(&self) -> &[(String, String)] {
+        &self.defines
+    }
 }
 
 /// `#line` for generated code: the next line of the text is line `line` of `file`.
@@ -189,6 +200,8 @@ pub struct Shader {
     pub name: String,
     pub entry: String,
     pub(crate) spirv: Arc<[u32]>,
+    metal: Option<Arc<str>>,
+    reflection: Option<Arc<str>>,
     target: Target,
     pub layout: Layout,
     /// Large tables of constants that the kernel brings along; they are no input anybody has to give.
@@ -203,7 +216,28 @@ pub struct Shader {
     pub time: Duration,
 }
 
-/// Compiles Slang to SPIR-V, with a cache on disk.
+enum Code {
+    Spirv(Vec<u32>),
+    Metal(String),
+}
+
+impl Code {
+    fn cached(target: Target, binary: Vec<u8>) -> Option<Self> {
+        match target {
+            Target::Vulkan => target.cached_words(&binary).map(Self::Spirv),
+            Target::Metal => String::from_utf8(binary).ok().map(Self::Metal),
+        }
+    }
+
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Spirv(words) => words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().into(),
+            Self::Metal(text) => text.as_bytes().into(),
+        }
+    }
+}
+
+/// Compiles Slang for the requested target, with a cache on disk.
 #[derive(Clone, Debug)]
 pub struct Compiler {
     cache: Option<PathBuf>,
@@ -336,6 +370,16 @@ impl Compiler {
         )
     }
 
+    /// Cache request key before validation of file contents.
+    pub fn request_key(&self, s: &ShaderSource) -> String {
+        let places = if s.debug {
+            Places(vec![])
+        } else {
+            Places::new(s.dirs.iter().chain(&self.dirs))
+        };
+        self.request(s, &places)
+    }
+
     /// Compiles, or takes the result from the cache.
     pub fn compile(&self, s: &ShaderSource) -> Result<Shader> {
         self.attempt(s).1
@@ -370,11 +414,11 @@ impl Compiler {
         if let Some(dir) = &self.cache {
             for _ in 0..2 {
                 if let Some((v, binary)) = cache::find(dir, self.target, &request, |p| read(&places.long(p)).map(digest))
-                    && let Some(spirv) = self.target.cached_words(&binary)
+                    && let Some(code) = Code::cached(self.target, binary)
                 {
                     let v = v.map_paths(|path| places.long(path));
                     seen.clone_from(&v.files);
-                    return Ok(Shader::new(self.target, s, spirv, v, true, start, &mut read));
+                    return Ok(Shader::new(self.target, s, code, v, true, start, &mut read));
                 }
                 if turn.is_none() {
                     turn = cache::turn(dir, &request);
@@ -413,6 +457,7 @@ impl Compiler {
                 Stage::Vertex => 1,
                 Stage::Fragment => 2,
             },
+            target: self.target,
         };
         let (ok, out) = slang::compile(&input, &mut |path| {
             let bytes = read(path);
@@ -424,17 +469,27 @@ impl Compiler {
         })?;
         let diagnostics = diagnostics(&out.diagnostics);
         if !ok {
-            return Err(failure(s, &out.failure, &out.diagnostics, diagnostics));
+            let mut error = failure(s, &out.failure, &out.diagnostics, diagnostics);
+            if self.target == Target::Metal && error.place.is_none()
+                && let Some(place) = semantic_place(&error, seen, &mut read)
+            {
+                error.next_step = format!("Use a Metal-supported semantic at line {} of {}.", place.line, place.file);
+                error.place = Some(place);
+            }
+            return Err(error);
         }
-        let layout = Layout::read(&out.reflection, &s.entry, &s.path, s.stage)?;
-        let spirv = keep_infinities(&out.spirv).ok_or_else(|| {
-            Error::new(
-                "shader.spirv",
-                format!("Slang wrote SPIR-V for {} that cannot be read", s.path),
-                "This is a mistake in the engine; report it with the shader.",
-            )
-        })?;
-        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let layout = Layout::read(&out.reflection, &s.entry, &s.path, s.stage, self.target)?;
+        let code = match self.target {
+            Target::Vulkan => Code::Spirv(keep_infinities(&out.spirv).ok_or_else(|| {
+                Error::new(
+                    "shader.spirv",
+                    format!("Slang wrote SPIR-V for {} that cannot be read", s.path),
+                    "This is a mistake in the engine; report it with the shader.",
+                )
+            })?),
+            Target::Metal => Code::Metal(out.metal),
+        };
+        let bytes = code.bytes();
         // Slang remarks that ray queries raise the profile; nobody can do anything about it
         let warnings = diagnostics
             .into_iter()
@@ -445,6 +500,7 @@ impl Compiler {
             binary: cache::hash([&bytes[..]]),
             layout,
             warnings,
+            reflection: (self.target == Target::Metal).then_some(out.reflection),
         };
         if let Some(dir) = &self.cache
             && let Err(e) = cache::store(
@@ -466,13 +522,48 @@ impl Compiler {
             });
         }
         drop(turn);
-        Ok(Shader::new(self.target, s, spirv, version, false, start, &mut read))
+        Ok(Shader::new(self.target, s, code, version, false, start, &mut read))
     }
 
     /// Would a compile now see other text than before?
     pub(crate) fn differs(&self, s: &ShaderSource, seen: &Seen) -> bool {
         seen.iter().any(|(p, h)| self.load(s, p).map(digest) != *h)
     }
+}
+
+// Target code generation can diagnose a semantic after Slang has lost its source location.
+// Only report a recovered location when the named semantic has one declaration in the inputs.
+fn semantic_place(
+    error: &Error,
+    seen: &Seen,
+    mut read: impl FnMut(&str) -> Option<Arc<[u8]>>,
+) -> Option<Place> {
+    let diagnostic = error.diagnostics.iter().find(|d| d.code == "E40006")?;
+    let (_, semantic) = diagnostic.message.rsplit_once("system-value semantic '")?;
+    let semantic = semantic.strip_suffix('\'')?;
+    let mut found = None;
+    for (path, _) in seen {
+        let Some(bytes) = read(path) else { continue };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        for (line, text) in text.lines().enumerate() {
+            for (colon, _) in text.match_indices(':') {
+                let tail = &text[colon + 1..];
+                let name = tail.trim_start();
+                let token = name.split(|c: char| c != '_' && !c.is_ascii_alphanumeric()).next()?;
+                if token.eq_ignore_ascii_case(semantic) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(Place {
+                        file: engine::shown(path.clone()),
+                        line: line as u32 + 1,
+                        column: (text.len() - name.len()) as u32 + 1,
+                    });
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The folders on the disk that are searched, such as that of a film. The cache calls them by their place in the list,
@@ -535,51 +626,75 @@ impl Shader {
                 "Compile the shader for the device's target.",
             ));
         }
+        if let Some(text) = &self.metal {
+            return Ok(text.as_bytes());
+        }
         // SAFETY: every byte of a u32 is initialized and the slice retains the words' lifetime.
         Ok(unsafe {
             std::slice::from_raw_parts(self.spirv.as_ptr().cast(), size_of_val(self.spirv.as_ref()))
         })
     }
 
+    /// Metal source as emitted by Slang, before compiling with Apple's SDK.
+    pub fn metal_source(&self) -> Option<&str> {
+        self.metal.as_deref()
+    }
+
+    /// Slang's complete target layout for a Metal compile.
+    pub fn metal_reflection(&self) -> Option<&str> {
+        self.reflection.as_deref()
+    }
+
     fn new(
         target: Target,
         s: &ShaderSource,
-        spirv: Vec<u32>,
+        code: Code,
         v: Version,
         from_cache: bool,
         start: Instant,
         mut read: impl FnMut(&str) -> Option<Arc<[u8]>>,
     ) -> Shader {
-        // The files and the hash on the disk are those of the program as Slang wrote it, so the numbers of a table count,
-        // and what was kept before these steps existed is still good.
-        let (spirv, hash, unset) = match statics_from_zero(&spirv) {
-            Some(found) => match found.words {
-                Some(spirv) => {
-                    let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    (spirv, cache::hash([&bytes[..]]), found.unset)
-                }
-                None => (spirv, v.binary, found.unset),
-            },
-            None => (spirv, v.binary, vec![]),
-        };
-        let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
-            Some((spirv, tables)) => (spirv, Some(Arc::new(tables)), cache::hash([hash.as_bytes(), b"tables 1"])),
-            None => (spirv, None, hash),
-        };
         let mut warnings: Vec<Diagnostic> = v.warnings.into_iter().map(open_place).collect();
-        for name in unset {
-            let place = find_static(&name, &v.files, &mut read);
-            warnings.push(open_place(Diagnostic {
-                code: "shader.unset_static".into(),
-                severity: "warning".into(),
-                message: format!("static `{name}` may be read before it is set; give it a first value"),
-                place,
-            }));
-        }
+        let (spirv, metal, tables, hash) = match code {
+            Code::Metal(text) => (Arc::default(), Some(Arc::from(text)), None, v.binary),
+            Code::Spirv(spirv) => {
+                // Keep the original table data on disk so numbers count toward the hash.
+                let (spirv, hash, unset) = match statics_from_zero(&spirv) {
+                    Some(found) => match found.words {
+                        Some(spirv) => {
+                            let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            (spirv, cache::hash([&bytes[..]]), found.unset)
+                        }
+                        None => (spirv, v.binary, found.unset),
+                    },
+                    None => (spirv, v.binary, vec![]),
+                };
+                let (spirv, tables, hash) = match tables_to_buffer(&spirv, &v.layout) {
+                    Some((spirv, tables)) => (
+                        spirv,
+                        Some(Arc::new(tables)),
+                        cache::hash([hash.as_bytes(), b"tables 1"]),
+                    ),
+                    None => (spirv, None, hash),
+                };
+                for name in unset {
+                    let place = find_static(&name, &v.files, &mut read);
+                    warnings.push(open_place(Diagnostic {
+                        code: "shader.unset_static".into(),
+                        severity: "warning".into(),
+                        message: format!("static `{name}` may be read before it is set; give it a first value"),
+                        place,
+                    }));
+                }
+                (spirv.into(), None, tables, hash)
+            }
+        };
         Shader {
             name: s.name(),
             entry: s.entry.clone(),
-            spirv: spirv.into(),
+            spirv,
+            metal,
+            reflection: v.reflection.map(Arc::from),
             target,
             layout: v.layout,
             tables,
@@ -711,4 +826,112 @@ pub(crate) fn clean(path: &str) -> String {
         }
     }
     out.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metal(source: impl Into<Arc<str>>) -> Shader {
+        Compiler::new()
+            .cache_dir(None)
+            .target(Target::Metal)
+            .compile(&ShaderSource::text("metal_probe.slang", source))
+            .unwrap()
+    }
+
+    #[test]
+    fn metal_emits_both_signed_infinities() {
+        let shader = metal(r#"
+RWStructuredBuffer<float> output;
+[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+    output[2 * id.x] = 1.0 / 0.0;
+    output[2 * id.x + 1] = -1.0 / 0.0;
+}"#);
+        let text = shader.metal_source().unwrap();
+        assert!(text.contains("(1.0 / 0.0)") && text.contains("(-1.0 / 0.0)"), "{text}");
+    }
+
+    #[test]
+    fn metal_initializes_an_unset_static_before_the_first_branch() {
+        let shader = metal(r#"
+static uint unset;
+RWStructuredBuffer<uint> output;
+[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x > 0) unset = id.x;
+    output[id.x] = unset;
+}"#);
+        let text = shader.metal_source().unwrap();
+        let (before, _) = text.split_once("if(").expect("runtime branch");
+        assert!(before.contains("->unset_0 = 0U;"), "{text}");
+    }
+
+    #[test]
+    fn metal_keeps_a_large_indexed_table_in_global_constant_storage() {
+        let values = (0..256).map(|i| (i * 71 % 283).to_string()).collect::<Vec<_>>().join(", ");
+        let shader = metal(format!(r#"
+static const uint entries[256] = {{ {values} }};
+RWStructuredBuffer<uint> output;
+[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {{
+    output[id.x] = entries[id.x & 255];
+}}"#));
+        let text = shader.metal_source().unwrap();
+        let (global, kernel) = text.split_once("[[kernel]]").expect("entry point");
+        assert!(global.contains("constant array<uint, int(256)> entries_0"), "{text}");
+        assert!(kernel.contains("entries_0[") && !kernel.contains("array<uint"), "{text}");
+    }
+
+    #[test]
+    fn metal_places_68_byte_instances_and_writes_the_ordinal_side_table() {
+        let shader = metal(r#"
+#include "rendom/accel.slang"
+RWStructuredBuffer<RayInstance> instances;
+[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+    place_instance(instances, id.x, float3(1,2,3), float3(4,5,6), float3(7,8,9),
+        float3(10,11,12), id.x, 100 + id.x, 255, 200 + id.x, InstanceOpacity::NonOpaque);
+}
+"#);
+        let instance = shader.layout.param("instances").unwrap();
+        assert_eq!(instance.kind, crate::ParamKind::Buffer { writable: true, stride: 68 });
+        for (field, (name, offset)) in instance.fields.iter().zip([
+            ("transform", 0), ("options", 48), ("mask", 52),
+            ("intersection_table_offset", 56), ("acceleration_structure_index", 60), ("user_id", 64),
+        ]) {
+            assert_eq!((field.name.as_str(), field.offset), (name, offset));
+        }
+        assert_eq!(instance.fields.len(), 6);
+        assert!(shader.metal_source().unwrap().contains("instance_objects_"));
+    }
+
+    #[test]
+    fn metal_source_and_reflection_have_a_separate_cache() {
+        let source = ShaderSource::text("metal_target_test.slang", r#"
+struct Params { uint value; };
+RENDOM_PUSH_CONSTANT ConstantBuffer<Params> params;
+RWStructuredBuffer<uint> output;
+[numthreads(1,1,1)] void main() { output[0] = params.value; }
+"#);
+        let dir = std::env::temp_dir().join(format!("rendom-metal-target-{}", std::process::id()));
+        let vulkan = Compiler::new().cache_dir(Some(dir.clone()));
+        let metal = vulkan.clone().target(Target::Metal);
+        let request = |compiler: &Compiler| compiler.request(&source, &Places(vec![]));
+        assert_ne!(request(&vulkan), request(&metal));
+        let expected_vulkan = vulkan.compile(&source).unwrap();
+        let shader = metal.compile(&source).unwrap();
+        let text = shader.metal_source().unwrap();
+        assert!(text.contains("[[kernel]]") && text.contains("[[buffer("), "{text}");
+        assert!(shader.metal_reflection().unwrap().contains("\"entryPoints\""));
+        assert!(shader.binary(Target::Vulkan).is_err());
+        assert!(expected_vulkan.binary(Target::Metal).is_err());
+        let warm = metal.compile(&source).unwrap();
+        assert!(warm.from_cache);
+        assert_eq!(warm.metal_source(), Some(text));
+        assert_eq!(warm.metal_reflection(), shader.metal_reflection());
+        assert!(dir.join(format!("{}.metal", shader.hash)).is_file());
+        let warm_vulkan = vulkan.compile(&source).unwrap();
+        assert!(warm_vulkan.from_cache);
+        assert_eq!(warm_vulkan.hash, expected_vulkan.hash);
+        assert_eq!(warm_vulkan.binary(Target::Vulkan), expected_vulkan.binary(Target::Vulkan));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

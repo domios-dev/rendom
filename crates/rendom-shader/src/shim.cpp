@@ -25,7 +25,7 @@ typedef int (*Load)(void* user, const char* path, const void** data, size_t* siz
 // The one function of the reflection interface that is not behind a virtual call; looked up when the library opens.
 static SlangResult (*reflectionToJson)(SlangReflection*, SlangCompileRequest*, ISlangBlob**) = nullptr;
 
-enum What { SPIRV = 0, DIAGNOSTICS = 1, REFLECTION = 2, FAILURE = 3 };
+enum What { SPIRV = 0, DIAGNOSTICS = 1, REFLECTION = 2, FAILURE = 3, METAL = 4 };
 
 namespace {
 struct Blob final : ISlangBlob {
@@ -138,6 +138,7 @@ struct Request {
     int optimize;
     int debug;
     int stage;
+    int metal;
     void* user;
     Load load;
     Emit emit;
@@ -161,10 +162,20 @@ static int compile(void* global, const Request* r) {
         number(N::EnableMachineReadableDiagnostics, 1),
         number(N::DiagnosticColor, SLANG_DIAGNOSTIC_COLOR_NEVER),
     };
+    if (r->metal) {
+        o = {
+            number(N::Optimization, r->optimize),
+            number(N::DebugInformation, r->debug),
+            number(N::FloatingPointMode, SLANG_FLOATING_POINT_MODE_PRECISE),
+            number(N::ZeroInitialize, 1),
+            number(N::EnableMachineReadableDiagnostics, 1),
+            number(N::DiagnosticColor, SLANG_DIAGNOSTIC_COLOR_NEVER),
+        };
+    }
     Files files(r->user, r->load);
     slang::TargetDesc t = {};
-    t.format = SLANG_SPIRV;
-    t.profile = g->findProfile("spirv_1_6");
+    t.format = r->metal ? SLANG_METAL : SLANG_SPIRV;
+    if (!r->metal) t.profile = g->findProfile("spirv_1_6");
     t.compilerOptionEntries = o.data();
     t.compilerOptionEntryCount = (uint32_t)o.size();
     slang::SessionDesc sd = {};
@@ -208,11 +219,11 @@ static int compile(void* global, const Request* r) {
     ComPtr<slang::IBlob> code, json;
     linked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef());
     note();
-    if (!code) return fail("write SPIR-V");
+    if (!code) return fail(r->metal ? "write Metal source" : "write SPIR-V");
     slang::ProgramLayout* layout = linked->getLayout(0, diag.writeRef());
     note();
     if (!layout || SLANG_FAILED(reflectionToJson((SlangReflection*)layout, nullptr, json.writeRef()))) return fail("describe the parameters");
-    r->emit(r->user, SPIRV, code->getBufferPointer(), code->getBufferSize());
+    r->emit(r->user, r->metal ? METAL : SPIRV, code->getBufferPointer(), code->getBufferSize());
     r->emit(r->user, REFLECTION, json->getBufferPointer(), json->getBufferSize());
     return 1;
 }
