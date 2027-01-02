@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Error, TicketQueue, device::lock};
+use crate::{Error, ImageUsage, TicketQueue, device::lock};
 use rendom_shader::{Param, ParamKind};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -8,13 +8,16 @@ use std::sync::{Arc, Mutex, Weak};
 #[path = "../../examples/seam/frame.rs"]
 mod frame;
 
+const FAKE_PACKED_BYTES: u64 = 256;
+
 #[derive(Clone)]
 enum Kind {
     Buffer(Memory, usize),
     Image(ImageDesc),
     Instances(u32),
     ShapeTable(Vec<usize>),
-    Mesh([(usize, u64); 2]),
+    Mesh([(usize, u64); 2], MeshBuild),
+    PackedMesh(u64),
     Scene(Vec<usize>, u32),
     Kernel(Vec<Param>),
     Pipeline(Vec<Param>),
@@ -49,14 +52,23 @@ impl Resource {
                 | Use::BuildInput
                 | Use::ShaderRead
                 | Use::ShaderWrite
+                | Use::Index
+                | Use::Indirect
                 | Use::CopyFrom
                 | Use::CopyTo,
             ) => true,
-            (Kind::Image(_), Use::Color | Use::ShaderRead | Use::ShaderWrite | Use::CopyFrom) => {
-                true
+            (Kind::Image(desc), Use::Color) => {
+                !desc.format.is_depth() && desc.usage().contains(ImageUsage::ATTACHMENT)
             }
+            (Kind::Image(desc), Use::Depth) => {
+                desc.format.is_depth() && desc.usage().contains(ImageUsage::ATTACHMENT)
+            }
+            (Kind::Image(desc), Use::ShaderRead) => desc.usage().contains(ImageUsage::SAMPLED),
+            (Kind::Image(desc), Use::ShaderWrite) => desc.usage().contains(ImageUsage::STORAGE),
+            (Kind::Image(desc), Use::CopyFrom) => desc.usage().contains(ImageUsage::COPY_FROM),
+            (Kind::Image(desc), Use::CopyTo) => desc.usage().contains(ImageUsage::COPY_TO),
             (
-                Kind::Mesh(_) | Kind::Scene(..),
+                Kind::Mesh(..) | Kind::PackedMesh(_) | Kind::Scene(..),
                 Use::BuildInput | Use::BuildOutput | Use::ShaderRead,
             ) => true,
             (
@@ -113,7 +125,9 @@ struct Fake {
 
 enum Action {
     Live(usize),
-    Read(usize, Use, Option<u64>),
+    RequireBuilt(usize),
+    PackedSize(usize),
+    Read(usize, Use, Option<Range<u64>>),
     Write(usize, Use, Option<Range<u64>>),
     Wait(usize, Use, Use),
     Stamp,
@@ -191,7 +205,7 @@ fn shader_actions(
             (ParamKind::Accel, Input::Resource(id)) => {
                 if !matches!(
                     resource(resources, **id)?.kind,
-                    Kind::Mesh(_) | Kind::Scene(..)
+                    Kind::Mesh(..) | Kind::PackedMesh(_) | Kind::Scene(..)
                 ) {
                     return Err(fault("fake.wrong_use"));
                 }
@@ -268,6 +282,12 @@ impl Backend for Fake {
         Target::default()
     }
 
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            rays: Rays::Software,
+        }
+    }
+
     fn make(&self, thing: Thing<'_, usize>) -> Result<usize> {
         let kind = match thing {
             Thing::Buffer { size, memory, .. } => Kind::Buffer(memory, size as usize),
@@ -278,11 +298,20 @@ impl Backend for Fake {
                 corner_count,
                 indices,
                 triangles,
+                masked_triangles,
+                build,
                 ..
-            } => Kind::Mesh([
-                (*corners, u64::from(corner_count) * 12),
-                (*indices, u64::from(triangles) * 12),
-            ]),
+            } => Kind::Mesh(
+                [
+                    (*corners, u64::from(corner_count) * 12),
+                    (
+                        *indices,
+                        (u64::from(triangles) + u64::from(masked_triangles)) * 12,
+                    ),
+                ],
+                build,
+            ),
+            Thing::PackedMesh { bytes, .. } => Kind::PackedMesh(bytes),
             Thing::Scene { shapes, count, .. } => {
                 let state = lock(&self.state);
                 let Kind::ShapeTable(ordered) = &resource(&state.resources, *shapes)?.kind else {
@@ -320,7 +349,10 @@ impl Backend for Fake {
     fn shapes(&self, shapes: &[usize]) -> Result<(usize, Vec<ShapeRef>)> {
         let state = lock(&self.state);
         for &shape in shapes {
-            if !matches!(resource(&state.resources, shape)?.kind, Kind::Mesh(_)) {
+            if !matches!(
+                resource(&state.resources, shape)?.kind,
+                Kind::Mesh(..) | Kind::PackedMesh(_)
+            ) {
                 return Err(fault("fake.wrong_use"));
             }
         }
@@ -364,10 +396,10 @@ impl Backend for Fake {
             }
             Command::Build { to, instances } => {
                 match (&get(*to)?.kind, instances) {
-                    (Kind::Mesh(inputs), None) => recorded.extend(
+                    (Kind::Mesh(inputs, _), None) => recorded.extend(
                         inputs
                             .iter()
-                            .map(|&(id, bytes)| Action::Read(id, Use::BuildInput, Some(bytes))),
+                            .map(|&(id, bytes)| Action::Read(id, Use::BuildInput, Some(0..bytes))),
                     ),
                     (Kind::Scene(shapes, scene_capacity), Some((instances, count))) => {
                         let Kind::Instances(buffer_capacity) = get(*instances)?.kind else {
@@ -385,53 +417,216 @@ impl Backend for Fake {
                         recorded.push(Action::Read(
                             *instances,
                             Use::BuildInput,
-                            Some(u64::from(count) * 64),
+                            Some(0..u64::from(count) * 64),
                         ));
                     }
                     _ => return Err(fault("fake.wrong_use")),
                 }
                 recorded.push(Action::Write(*to, Use::BuildOutput, None));
             }
-            Command::Dispatch { kernel, inputs, .. } => {
+            Command::Refit { mesh } => {
+                let Kind::Mesh(inputs, MeshBuild::Refittable) = &get(*mesh)?.kind else {
+                    return Err(fault("fake.wrong_use"));
+                };
+                recorded.push(Action::RequireBuilt(*mesh));
+                recorded.extend(
+                    inputs
+                        .iter()
+                        .map(|&(id, bytes)| Action::Read(id, Use::BuildInput, Some(0..bytes))),
+                );
+                recorded.push(Action::Write(*mesh, Use::BuildOutput, None));
+            }
+            Command::AskPackedSizes { meshes } => {
+                for &mesh in meshes {
+                    if !matches!(get(mesh)?.kind, Kind::Mesh(_, MeshBuild::Compactable)) {
+                        return Err(fault("fake.wrong_use"));
+                    }
+                    recorded.push(Action::Read(mesh, Use::BuildInput, None));
+                    recorded.push(Action::PackedSize(mesh));
+                }
+            }
+            Command::Pack { from, to } => {
+                if !matches!(get(*from)?.kind, Kind::Mesh(_, MeshBuild::Compactable))
+                    || !matches!(get(*to)?.kind, Kind::PackedMesh(bytes) if bytes >= FAKE_PACKED_BYTES)
+                {
+                    return Err(fault("fake.wrong_use"));
+                }
+                recorded.push(Action::Read(*from, Use::BuildInput, None));
+                recorded.push(Action::Write(*to, Use::BuildOutput, None));
+            }
+            Command::Dispatch { kernel, inputs, .. }
+            | Command::DispatchIndirect { kernel, inputs, .. } => {
                 let Kind::Kernel(uses) = &get(*kernel)?.kind else {
                     return Err(fault("fake.wrong_use"));
                 };
+                if let Command::DispatchIndirect {
+                    arguments, offset, ..
+                } = command
+                {
+                    let end = offset.checked_add(12).ok_or_else(|| fault("fake.range"))?;
+                    if !offset.is_multiple_of(4)
+                        || get(*arguments)?.byte_len().is_none_or(|bytes| bytes < end)
+                    {
+                        return Err(fault("fake.range"));
+                    }
+                    recorded.push(Action::Read(*arguments, Use::Indirect, Some(offset..end)));
+                }
                 recorded.push(Action::Live(*kernel));
                 shader_actions(&mut recorded, uses, inputs, &state.resources)?;
             }
-            Command::Draw {
-                pipeline,
-                inputs,
-                color,
-                ..
+            Command::Render {
+                size,
+                colors,
+                depth,
+                draws,
             } => {
-                let Kind::Pipeline(uses) = &get(*pipeline)?.kind else {
-                    return Err(fault("fake.wrong_use"));
-                };
-                recorded.push(Action::Live(*pipeline));
-                shader_actions(&mut recorded, uses, inputs, &state.resources)?;
-                recorded.push(Action::Write(*color, Use::Color, None));
+                if size.contains(&0) {
+                    return Ok(());
+                }
+                for draw in draws {
+                    let Kind::Pipeline(uses) = &get(*draw.pipeline)?.kind else {
+                        return Err(fault("fake.wrong_use"));
+                    };
+                    recorded.push(Action::Live(*draw.pipeline));
+                    shader_actions(&mut recorded, uses, draw.inputs, &state.resources)?;
+                    let indirect_end = |offset: u64, count: u32, stride: u32, bytes: u64| {
+                        offset
+                            .checked_add(u64::from(count.saturating_sub(1)) * u64::from(stride))
+                            .and_then(|end| end.checked_add(bytes))
+                            .ok_or_else(|| fault("fake.range"))
+                    };
+                    match *draw.geometry {
+                        DrawGeometry::Indexed {
+                            index_buffer,
+                            index_offset,
+                            index_count,
+                            ..
+                        } => {
+                            let start = u64::from(index_offset) * 4;
+                            recorded.push(Action::Read(
+                                index_buffer,
+                                Use::Index,
+                                Some(start..start + u64::from(index_count) * 4),
+                            ));
+                        }
+                        DrawGeometry::IndexedIndirect {
+                            index_buffer,
+                            indirect_buffer,
+                            offset,
+                            draw_count,
+                            stride,
+                        } if draw_count != 0 => {
+                            recorded.push(Action::Read(index_buffer, Use::Index, None));
+                            let end = indirect_end(offset, draw_count, stride, 20)?;
+                            recorded.push(Action::Read(
+                                indirect_buffer,
+                                Use::Indirect,
+                                Some(offset..end),
+                            ));
+                        }
+                        DrawGeometry::Indirect {
+                            indirect_buffer,
+                            offset,
+                            draw_count,
+                            stride,
+                        } if draw_count != 0 => {
+                            let end = indirect_end(offset, draw_count, stride, 16)?;
+                            recorded.push(Action::Read(
+                                indirect_buffer,
+                                Use::Indirect,
+                                Some(offset..end),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                for (id, use_) in colors
+                    .iter()
+                    .map(|att| (*att.image, Use::Color))
+                    .chain(depth.map(|att| (*att.image, Use::Depth)))
+                {
+                    if !matches!(get(id)?.kind, Kind::Image(desc) if desc.format.is_depth() == (use_ == Use::Depth)
+                        && size[0] <= desc.width && size[1] <= desc.height)
+                    {
+                        return Err(fault("fake.wrong_use"));
+                    }
+                    recorded.push(Action::Write(id, use_, None));
+                }
             }
-            Command::CopyToBuffer { from, to } => {
+            Command::Fill { to, .. } => {
+                if get(*to)?.byte_len().is_none() {
+                    return Err(fault("fake.wrong_use"));
+                }
+                recorded.push(Action::Write(*to, Use::CopyTo, None));
+            }
+            Command::Clear { to, .. } => {
+                if !matches!(get(*to)?.kind, Kind::Image(desc) if !desc.format.is_depth() && desc.samples <= 1)
+                {
+                    return Err(fault("fake.wrong_use"));
+                }
+                recorded.push(Action::Write(*to, Use::CopyTo, None));
+            }
+            Command::Mark { to, offset, .. } => {
+                let end = offset.checked_add(8).ok_or_else(|| fault("fake.range"))?;
+                let capacity = get(*to)?
+                    .byte_len()
+                    .ok_or_else(|| fault("fake.wrong_use"))?;
+                if !offset.is_multiple_of(4) || end > capacity {
+                    return Err(fault("fake.range"));
+                }
+                recorded.push(Action::Write(*to, Use::CopyTo, Some(offset..end)));
+            }
+            Command::Copy { from, to, region } => {
                 if from == to {
                     return Err(fault("fake.wrong_use"));
                 }
                 let target = get(*to)?;
-                if !matches!(target.kind, Kind::Buffer(..) | Kind::Instances(_)) {
-                    return Err(fault("fake.wrong_use"));
-                }
-                let target_bytes = target.byte_len().unwrap();
                 let source = get(*from)?;
-                let copy_bytes = match source.kind {
-                    Kind::Image(desc) if desc.bytes() <= target_bytes => desc.bytes(),
-                    Kind::Image(_) => return Err(fault("fake.range")),
-                    Kind::Buffer(..) | Kind::Instances(_) => {
-                        source.byte_len().unwrap().min(target_bytes)
-                    }
-                    _ => return Err(fault("fake.wrong_use")),
+                let size_of = |r: &Resource| match r.kind {
+                    Kind::Image(desc) => Ok(desc.bytes()),
+                    Kind::Buffer(..) | Kind::Instances(_) => Ok(r.byte_len().unwrap()),
+                    _ => Err(fault("fake.wrong_use")),
                 };
-                recorded.push(Action::Read(*from, Use::CopyFrom, Some(copy_bytes)));
-                recorded.push(Action::Write(*to, Use::CopyTo, Some(0..copy_bytes)));
+                let src_bytes = size_of(source)?;
+                let dst_bytes = size_of(target)?;
+                let (src, dst) = match region {
+                    CopyRegion::Whole => match (&source.kind, &target.kind) {
+                        (Kind::Image(_), Kind::Image(_)) => (None, None),
+                        (Kind::Image(_), _) if src_bytes <= dst_bytes => (None, Some(0..src_bytes)),
+                        (_, Kind::Image(_)) if dst_bytes <= src_bytes => (Some(0..dst_bytes), None),
+                        (Kind::Image(_), _) | (_, Kind::Image(_)) => {
+                            return Err(fault("fake.range"));
+                        }
+                        _ => {
+                            let size = src_bytes.min(dst_bytes);
+                            (Some(0..size), Some(0..size))
+                        }
+                    },
+                    CopyRegion::Bytes {
+                        source: src,
+                        destination: dst,
+                        size,
+                    } => {
+                        if matches!(source.kind, Kind::Image(_))
+                            || matches!(target.kind, Kind::Image(_))
+                        {
+                            return Err(fault("fake.wrong_use"));
+                        }
+                        let end = |at: u64, capacity| {
+                            at.checked_add(size)
+                                .filter(|end| *end <= capacity)
+                                .ok_or_else(|| fault("fake.range"))
+                        };
+                        let src_end = end(src, src_bytes)?;
+                        let dst_end = end(dst, dst_bytes)?;
+                        if size == 0 {
+                            return Ok(());
+                        }
+                        (Some(src..src_end), Some(dst..dst_end))
+                    }
+                };
+                recorded.push(Action::Read(*from, Use::CopyFrom, src));
+                recorded.push(Action::Write(*to, Use::CopyTo, dst));
             }
             Command::Wait { on, from, to } => recorded.push(Action::Wait(*on, from, to)),
             Command::Stamp => recorded.push(Action::Stamp),
@@ -446,10 +641,21 @@ impl Backend for Fake {
         let mut resources = state.resources.clone();
         let mut answers = Answers::default();
         for action in actions {
-            let (id, usage, write, read_bytes, written_range) = match action {
+            let (id, usage, write, read_range, written_range) = match action {
                 Action::Live(id) => {
                     resource(&resources, id)?;
                     resources[id].last_use = Some(ticket);
+                    continue;
+                }
+                Action::RequireBuilt(id) => {
+                    if resource(&resources, id)?.writer != Some(Use::BuildOutput) {
+                        return Err(fault("fake.unfilled"));
+                    }
+                    continue;
+                }
+                Action::PackedSize(id) => {
+                    resource(&resources, id)?;
+                    answers.packed_sizes.push(FAKE_PACKED_BYTES);
                     continue;
                 }
                 Action::Read(id, usage, bytes) => (id, usage, false, bytes, None),
@@ -488,12 +694,12 @@ impl Backend for Fake {
             }
             if !write {
                 if let Some(bytes) = r.byte_len() {
-                    let end = read_bytes.unwrap_or(bytes);
-                    if end > 0
+                    let needed = read_range.unwrap_or(0..bytes);
+                    if !needed.is_empty()
                         && !r
                             .initialized
                             .iter()
-                            .any(|range| range.start == 0 && range.end >= end)
+                            .any(|range| range.start <= needed.start && range.end >= needed.end)
                     {
                         return Err(fault("fake.unfilled"));
                     }
@@ -516,7 +722,8 @@ impl Backend for Fake {
                 r.permit.clear();
                 r.readers.clear();
                 r.written_at = Some(ticket);
-            } else if let Some((_, permit)) = r.readers.iter_mut().find(|(use_, _)| *use_ == usage) {
+            } else if let Some((_, permit)) = r.readers.iter_mut().find(|(use_, _)| *use_ == usage)
+            {
                 // A wait recorded before this read cannot cover it.
                 permit.clear();
             } else {
@@ -591,7 +798,12 @@ impl Screen for FakeScreen {
         Ok(Some(FakeLoan(lease)))
     }
 
-    fn show(&mut self, loan: FakeLoan, src: &usize, after: Ticket) -> Result<bool> {
+    fn show_view(
+        &mut self,
+        loan: FakeLoan,
+        picture: Presentation<'_, usize>,
+        after: Ticket,
+    ) -> Result<bool> {
         if !self
             .loan
             .as_ref()
@@ -600,13 +812,20 @@ impl Screen for FakeScreen {
             return Err(fault("fake.image_loan"));
         }
         let state = lock(&self.state);
-        let r = resource(&state.resources, *src)?;
-        if !matches!(r.kind, Kind::Image(_)) {
-            return Err(fault("fake.wrong_use"));
-        }
-        let written = r.written_at.ok_or_else(|| fault("fake.unfilled"))?;
-        if !self.queue.at(state.submitted).includes(after) || !after.includes(written) {
+        if !self.queue.at(state.submitted).includes(after) {
             return Err(fault("fake.missing_wait"));
+        }
+        for image in std::iter::once(picture.source)
+            .chain(picture.overlays.iter().map(|overlay| overlay.image))
+        {
+            let r = resource(&state.resources, *image)?;
+            if !matches!(r.kind, Kind::Image(_)) {
+                return Err(fault("fake.wrong_use"));
+            }
+            let written = r.written_at.ok_or_else(|| fault("fake.unfilled"))?;
+            if !after.includes(written) {
+                return Err(fault("fake.missing_wait"));
+            }
         }
         self.loan = None;
         Ok(true)
@@ -668,40 +887,74 @@ fn reflected_kinds_and_initialized_ranges_are_checked() -> Result<()> {
     )?;
     fake.record(
         &mut list,
-        Command::CopyToBuffer {
+        Command::Copy {
+            region: CopyRegion::Whole,
             from: &from,
             to: &to,
         },
     )?;
     assert_eq!(fake.submit(list).unwrap_err().code, "fake.unfilled");
 
+    let slice = fake.make(Thing::Buffer {
+        name: "initialized slice",
+        size: 12,
+        memory: Memory::Readback,
+    })?;
+    let copy_slice = |source| Command::Copy {
+        from: &from,
+        to: &slice,
+        region: CopyRegion::Bytes {
+            source,
+            destination: 0,
+            size: 12,
+        },
+    };
+    let prepare_slice = || {
+        let mut list = fake.begin()?;
+        fake.record(
+            &mut list,
+            Command::Upload {
+                to: &from,
+                offset: 4,
+                bytes: &[0; 12],
+            },
+        )?;
+        fake.record(
+            &mut list,
+            Command::Wait {
+                on: &from,
+                from: Use::Upload,
+                to: Use::CopyFrom,
+            },
+        )?;
+        Ok::<_, Error>(list)
+    };
+    let mut list = prepare_slice()?;
+    fake.record(&mut list, copy_slice(0))?;
+    assert_eq!(fake.submit(list).unwrap_err().code, "fake.unfilled");
+    let mut list = prepare_slice()?;
+    fake.record(&mut list, copy_slice(4))?;
+    let submitted = fake.submit(list)?;
+    fake.complete(fake.ticket(&submitted));
+    assert_eq!(fake.read(&slice)?.len(), 12);
+    // Future uploads must wait for the copy that read the same source.
     let mut list = fake.begin()?;
     fake.record(
         &mut list,
-        Command::Upload {
-            to: &from,
-            offset: 4,
-            bytes: &[0; 12],
+        Command::Wait {
+            on: &from,
+            from: Use::Upload,
+            to: Use::Upload,
         },
     )?;
     fake.record(
         &mut list,
         Command::Wait {
             on: &from,
-            from: Use::Upload,
-            to: Use::CopyFrom,
+            from: Use::CopyFrom,
+            to: Use::Upload,
         },
     )?;
-    fake.record(
-        &mut list,
-        Command::CopyToBuffer {
-            from: &from,
-            to: &to,
-        },
-    )?;
-    assert_eq!(fake.submit(list).unwrap_err().code, "fake.unfilled");
-
-    let mut list = fake.begin()?;
     fake.record(
         &mut list,
         Command::Upload {
@@ -735,6 +988,7 @@ fn reflected_kinds_and_initialized_ranges_are_checked() -> Result<()> {
             Command::Dispatch {
                 kernel: &kernel,
                 inputs: &[(slot, Input::Resource(&from))],
+                from: [0; 3],
                 groups: [1; 3],
             },
         )
@@ -769,11 +1023,13 @@ fn an_in_flight_reader_needs_its_own_wait_before_overwrite() -> Result<()> {
     let writer = submit(vec![upload()])?.0;
     let reader = submit(vec![
         wait(Use::Upload, Use::CopyFrom),
-        Command::CopyToBuffer {
+        Command::Copy {
+            region: CopyRegion::Whole,
             from: &source,
             to: &answer,
         },
-    ])?.0;
+    ])?
+    .0;
     assert!(!fake.done()?.includes(writer));
     assert_eq!(
         submit(vec![wait(Use::Upload, Use::Upload), upload()])
@@ -785,7 +1041,8 @@ fn an_in_flight_reader_needs_its_own_wait_before_overwrite() -> Result<()> {
         wait(Use::Upload, Use::Upload),
         wait(Use::CopyFrom, Use::Upload),
         upload(),
-    ])?.0;
+    ])?
+    .0;
     assert_eq!(overwrite.number(), reader.number() + 1);
     assert!(!fake.done()?.includes(reader));
     Ok(())
@@ -850,8 +1107,9 @@ fn resolve_names_once_and_record_inputs_by_slot() -> Result<()> {
             kernel: &kernel,
             inputs: &[
                 (output, Input::Resource(&out)),
-                (params, Input::Constants(&[0; 4])),
+                (params, Input::Constants(ConstantBytes::Borrowed(&[0; 4]))),
             ],
+            from: [0; 3],
             groups: [1; 3],
         },
     )?;
@@ -881,7 +1139,8 @@ fn the_fake_rejects_all_five_planted_faults() -> Result<()> {
         offset: 0,
         bytes: &[0; 4],
     };
-    let copy = || Command::CopyToBuffer {
+    let copy = || Command::Copy {
+        region: CopyRegion::Whole,
         from: &from,
         to: &to,
     };
@@ -925,12 +1184,27 @@ fn the_fake_rejects_all_five_planted_faults() -> Result<()> {
     assert_eq!(fake.read(&to)?.len(), 4);
 
     let pipeline = fake.make_resource(Kind::Pipeline(vec![]), None);
-    let drawn = run(vec![Command::Draw {
+    let geometry = DrawGeometry::Direct {
+        vertex_count: 3,
+        instance_count: 1,
+        first_vertex: 0,
+        first_instance: 0,
+    };
+    let draws = [Draw {
         pipeline: &pipeline,
         inputs: &[],
-        color: &image,
+        geometry: &geometry,
+    }];
+    let colors = [ColorAttachment {
+        image: &image,
+        clear: Some(crate::ClearColor::Float([0.0; 4])),
+        store: true,
+    }];
+    let drawn = run(vec![Command::Render {
         size: [1, 1],
-        vertices: 3,
+        colors: &colors,
+        depth: None,
+        draws: &draws,
     }])?;
     let mut screen = fake.window();
     let other_loan = fake.window().lend((1, 1))?.unwrap();

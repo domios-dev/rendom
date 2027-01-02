@@ -466,7 +466,20 @@ impl Core {
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
                 .maintenance4(true)
-                .dynamic_rendering(true);
+                .dynamic_rendering(true)
+                .shader_demote_to_helper_invocation(true);
+            let mut available13 = vk::PhysicalDeviceVulkan13Features::default();
+            instance.get_physical_device_features2(
+                gpu,
+                &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut available13),
+            );
+            if available13.shader_demote_to_helper_invocation == vk::FALSE {
+                return Err(Error::new(
+                    "gpu.cannot",
+                    "This device cannot demote fragments to helper invocations as required by the raster shaders",
+                    "Use a graphics device and driver that support shader demotion.",
+                ));
+            }
             let mut fa = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                 .acceleration_structure(true);
             let mut fq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);

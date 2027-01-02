@@ -1,13 +1,13 @@
 //! A graphics device, the commands recorded for it, and the window images it lends.
-//!
-//! The next part of the seam adds depth and sample counts, several color targets, indirect
-//! draws and dispatches, and copies of resource parts. These fit in attachment descriptions,
-//! draw and dispatch arguments, and copy regions.
 
-use crate::{Answers, Filter, GraphicsPipelineDesc, ImageDesc, Memory, Result, ShapeRef, Ticket};
+use crate::{
+    Answers, ColorAttachment, DepthAttachment, DrawGeometry, Filter, GraphicsPipelineDesc,
+    ImageDesc, Memory, Overlay, Result, ShapeRef, Ticket, Viewport,
+};
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Shader, Target};
 use std::ops::Deref;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -15,6 +15,21 @@ mod tests;
 mod vulkan;
 
 pub use vulkan::Raw;
+pub(crate) use vulkan::{Dispatch, dispatch_named};
+
+/// How inline ray queries are executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rays {
+    None,
+    Software,
+    Hardware,
+}
+
+/// Features available to the render planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Abilities {
+    pub rays: Rays,
+}
 
 /// Records commands in order and gives each submission a ticket and its own answers.
 ///
@@ -38,6 +53,7 @@ pub trait Backend: Send + Sync {
     type Screen: Screen<Raw = Self::Raw>;
 
     fn target(&self) -> Target;
+    fn abilities(&self) -> Abilities;
     fn make(&self, thing: Thing<'_, Self::Raw>) -> Result<Self::Raw>;
     /// Resolves an input while preparing the caller's bindings. Resolve again for a new layout.
     fn slot(&self, program: &Self::Raw, name: &str) -> Result<Slot>;
@@ -62,8 +78,43 @@ pub trait Screen {
 
     fn lend(&mut self, size: (u32, u32)) -> Result<Option<Self::Loan>>;
     /// Returns the loan by presenting the rendered source after its ticket.
-    fn show(&mut self, loan: Self::Loan, src: &Self::Raw, after: Ticket) -> Result<bool>;
+    fn show(&mut self, loan: Self::Loan, src: &Self::Raw, after: Ticket) -> Result<bool> {
+        self.show_view(loan, Presentation::new(src), after)
+    }
+    fn show_view(
+        &mut self,
+        loan: Self::Loan,
+        picture: Presentation<'_, Self::Raw>,
+        after: Ticket,
+    ) -> Result<bool>;
     fn resize(&mut self, size: (u32, u32)) -> Result<bool>;
+}
+
+pub struct Presentation<'a, R> {
+    pub source: &'a R,
+    pub overlays: &'a [Overlay<'a, R>],
+    pub viewport: Viewport,
+    pub bottom_space: u32,
+    pub background: [u8; 3],
+}
+
+impl<'a, R> Presentation<'a, R> {
+    pub fn new(source: &'a R) -> Self {
+        Self {
+            source,
+            overlays: &[],
+            viewport: Viewport::Fit,
+            bottom_space: 0,
+            background: [0; 3],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshBuild {
+    Static,
+    Refittable,
+    Compactable,
 }
 
 pub enum Thing<'a, R> {
@@ -86,6 +137,12 @@ pub enum Thing<'a, R> {
         corner_count: u32,
         indices: &'a R,
         triangles: u32,
+        masked_triangles: u32,
+        build: MeshBuild,
+    },
+    PackedMesh {
+        name: &'a str,
+        bytes: u64,
     },
     Scene {
         name: &'a str,
@@ -99,8 +156,25 @@ pub enum Thing<'a, R> {
 
 pub enum Input<'a, R> {
     Resource(&'a R),
-    Constants(&'a [u8]),
+    Constants(ConstantBytes<'a>),
     Sampler(Filter),
+}
+
+/// Constant data can borrow small arguments or retain a shared block without copying its bytes.
+pub enum ConstantBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a Arc<[u8]>),
+}
+
+impl Deref for ConstantBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
 }
 
 /// One input position in the layout that issued it.
@@ -126,8 +200,29 @@ pub enum Use {
     ShaderRead,
     ShaderWrite,
     Color,
+    Depth,
+    Index,
+    Indirect,
     CopyFrom,
     CopyTo,
+}
+
+/// Byte ranges for buffer-to-buffer copies. Image copies use complete images.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CopyRegion {
+    #[default]
+    Whole,
+    Bytes {
+        source: u64,
+        destination: u64,
+        size: u64,
+    },
+}
+
+pub struct Draw<'a, R> {
+    pub pipeline: &'a R,
+    pub inputs: &'a [(Slot, Input<'a, R>)],
+    pub geometry: &'a DrawGeometry<R>,
 }
 
 pub enum Command<'a, R> {
@@ -140,21 +235,51 @@ pub enum Command<'a, R> {
         to: &'a R,
         instances: Option<(&'a R, u32)>,
     },
+    Refit {
+        mesh: &'a R,
+    },
+    AskPackedSizes {
+        meshes: &'a [R],
+    },
+    Pack {
+        from: &'a R,
+        to: &'a R,
+    },
     Dispatch {
         kernel: &'a R,
         inputs: &'a [(Slot, Input<'a, R>)],
+        from: [u32; 3],
         groups: [u32; 3],
     },
-    Draw {
-        pipeline: &'a R,
+    DispatchIndirect {
+        kernel: &'a R,
         inputs: &'a [(Slot, Input<'a, R>)],
-        color: &'a R,
-        size: [u32; 2],
-        vertices: u32,
+        arguments: &'a R,
+        offset: u64,
     },
-    CopyToBuffer {
+    Render {
+        size: [u32; 2],
+        colors: &'a [ColorAttachment<&'a R>],
+        depth: Option<&'a DepthAttachment<&'a R>>,
+        draws: &'a [Draw<'a, R>],
+    },
+    Fill {
+        to: &'a R,
+        value: u32,
+    },
+    Clear {
+        to: &'a R,
+        color: [f32; 4],
+    },
+    Mark {
+        to: &'a R,
+        offset: u64,
+        value: u64,
+    },
+    Copy {
         from: &'a R,
         to: &'a R,
+        region: CopyRegion,
     },
     Wait {
         on: &'a R,

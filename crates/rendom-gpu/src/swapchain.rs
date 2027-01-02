@@ -4,8 +4,9 @@
 //! using triple buffering, per-swapchain-image present semaphores, and automatic resize recreation.
 
 use crate::device::{Core, lock};
+use crate::backend::{Presentation, Raw, Screen};
 use crate::memory::WHOLE;
-use crate::{Device, Error, Fault, Image, Result, Ticket};
+use crate::{Device, Error, Fault, Image, ImageUsage, Result, Ticket};
 use ash::{khr, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
@@ -69,8 +70,8 @@ pub enum Viewport {
 }
 
 /// An opaque, unscaled UI image drawn at client pixel coordinates.
-pub struct Overlay<'a> {
-    pub image: &'a Image,
+pub struct Overlay<'a, I = Image> {
+    pub image: &'a I,
     pub at: (u32, u32),
 }
 
@@ -472,7 +473,14 @@ impl Swapchain {
         let Some(image) = self.lend(window_size)? else {
             return Ok(false);
         };
-        self.show_view(image, src, overlays, viewport, bottom_space, background, None)
+        let source = Raw::from(src);
+        let images: Vec<_> = overlays.iter().map(|overlay| Raw::from(overlay.image)).collect();
+        let overlays: Vec<_> = overlays.iter().zip(&images)
+            .map(|(overlay, image)| Overlay { image, at: overlay.at }).collect();
+        let after = self.core.tickets.at(self.core.committed.load(Ordering::SeqCst));
+        Screen::show_view(self, image, Presentation {
+            source: &source, overlays: &overlays, viewport, bottom_space, background,
+        }, after)
     }
 
     /// Borrows the next drawable image. A minimized window or an outstanding loan has no image to lend.
@@ -553,10 +561,10 @@ impl Swapchain {
 
     /// Returns a borrowed image to the window with the contents of `src`, after issued work.
     pub fn show(&mut self, image: LentImage, src: &Image, after: Ticket) -> Result<bool> {
-        self.show_view(image, src, &[], Viewport::Fit, 0, [0; 3], Some(after))
+        Screen::show(self, image, &Raw::from(src), after)
     }
 
-    fn show_view(
+    pub(crate) fn encode_show(
         &mut self,
         image: LentImage,
         src: &Image,
@@ -564,10 +572,14 @@ impl Swapchain {
         viewport: Viewport,
         bottom_space: u32,
         background: [u8; 3],
-        after: Option<Ticket>,
+        after: Ticket,
     ) -> Result<bool> {
         let core = self.core.clone();
         core.alive()?;
+        src.require_usage(ImageUsage::COPY_FROM)?;
+        for overlay in overlays {
+            overlay.image.require_usage(ImageUsage::COPY_FROM)?;
+        }
         let loan = self.loan.as_ref().filter(|loan| {
             loan.token.as_ptr() == Arc::as_ptr(&image.0)
         }).ok_or_else(|| Error::new("gpu.image_loan", "The window did not lend this image", "Borrow a new image from this window."))?;
@@ -606,14 +618,14 @@ impl Swapchain {
 
         let queue = lock(&core.queue);
         core.alive()?;
-        if let Some(after) = after {
-            let committed = core.tickets.at(core.committed.load(Ordering::SeqCst));
-            let source = lock(&src.0.touched);
+        let committed = core.tickets.at(core.committed.load(Ordering::SeqCst));
+        if !committed.includes(after) || std::iter::once(src).chain(overlays.iter().map(|overlay| overlay.image)).any(|image| {
+            let source = lock(&image.0.touched);
             let written = core.tickets.at(source.last_image_write);
-            if !committed.includes(after) || !source.filled || !after.includes(written) {
-                return Err(Error::new("gpu.ticket", "The ticket does not cover the picture's last write",
-                    "Give the window the ticket of the submission that drew or copied this picture."));
-            }
+            !source.filled || !after.includes(written)
+        }) {
+            return Err(Error::new("gpu.ticket", "The ticket does not cover every displayed image's last write",
+                "Give the window a ticket that covers the picture and all overlays."));
         }
         let mut sources: Vec<(&Image, crate::memory::Touched)> = Vec::new();
         let pool = self.frames[slot].pool;

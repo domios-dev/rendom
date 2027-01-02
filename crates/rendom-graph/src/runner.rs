@@ -1,7 +1,8 @@
 use crate::costs::{Costs, Size, plan};
 use crate::graph::{BufferSize, Graph, Id, Input, Readback, RenderGeometry, Resource, Work};
+use rendom_gpu::backend::{Backend, Command, ConstantBytes, CopyRegion, Draw, Input as BackendInput, Raw, Slot};
 use rendom_gpu::{
-    Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device, DrawCall,
+    Binding, Buffer, BufferRequest, Bytes, ColorAttachment, Commands, DepthAttachment, Device,
     DrawGeometry, Error, Image, Memory, Result, Speed, Submission,
 };
 use serde::Serialize;
@@ -148,6 +149,22 @@ enum Real {
     Accel(rendom_gpu::Accel),
 }
 
+enum Bound<'a> {
+    Resource(Raw),
+    Constants(&'a Arc<[u8]>),
+    Sampler(rendom_gpu::Filter),
+}
+
+impl Bound<'_> {
+    fn input(&self) -> BackendInput<'_, Raw> {
+        match self {
+            Self::Resource(resource) => BackendInput::Resource(resource),
+            Self::Constants(bytes) => BackendInput::Constants(ConstantBytes::Shared(bytes)),
+            Self::Sampler(filter) => BackendInput::Sampler(*filter),
+        }
+    }
+}
+
 /// Frames after which unused room is given back.
 const FORGET: u64 = 8;
 
@@ -169,6 +186,34 @@ impl Runner {
 
     pub fn pace(&self) -> Pace {
         self.pace
+    }
+
+    fn bind<'a>(
+        &self,
+        g: &Graph,
+        layout: &rendom_shader::Layout,
+        inputs: &'a [(String, Input)],
+        real: &[Real],
+    ) -> Result<Vec<(Slot, Bound<'a>)>> {
+        layout.params.iter().enumerate().filter_map(|(index, param)| {
+            inputs.iter().find(|(name, _)| *name == param.name)
+                .map(|(_, input)| (Slot::from_index(index), input))
+        }).map(|(slot, input)| {
+            let value = match input {
+                Input::Value(Binding::Buffer(b)) => Bound::Resource(Raw::from(b)),
+                Input::Value(Binding::Image(i)) => Bound::Resource(Raw::from(i)),
+                Input::Value(Binding::Accel(a)) => Bound::Resource(Raw::from(a)),
+                Input::Value(Binding::Constants(bytes)) => Bound::Constants(bytes),
+                Input::Value(Binding::Sampler(filter)) => Bound::Sampler(*filter),
+                Input::Resource(id) => Bound::Resource(match &real[id.index as usize] {
+                    Real::Buffer(b) => Raw::from(b),
+                    Real::Image(i) => Raw::from(i),
+                    Real::Accel(a) => Raw::from(a),
+                    Real::None => return Err(kind_error(g, *id)),
+                }),
+            };
+            Ok((slot, value))
+        }).collect()
     }
     /// Another way of cutting, from the next frame on.
     pub fn set_pace(&mut self, p: Pace) {
@@ -336,7 +381,7 @@ impl Runner {
         let mut readbacks = vec![];
         for (b, size) in std::mem::take(&mut r.readbacks) {
             // the card writes the number of the frame behind the pixels, after them
-            let bytes = b.read()?;
+            let bytes = self.gpu.read(&Raw::from(&b))?;
             if bytes[mark_at(size) as usize..][..8] != f.serial.to_le_bytes() {
                 return Err(Error::new(
                     "gpu.frame_incomplete",
@@ -431,7 +476,7 @@ impl Runner {
         names.dedup();
         let what = format!("draw '{}' ({})", r.report.frame, names.join(", "));
         drop(r);
-        let submission = self.gpu.submit(c)?;
+        let submission = Backend::submit(&self.gpu, c)?;
         lock(record).left += 1;
         self.flying.push_back(Flight {
             submission,
@@ -549,11 +594,11 @@ impl Runner {
 
     /// Room of a temporary thing is shared: the barriers know who used it last, also over the border of frames.
     fn temp_buffer(&mut self, free: &mut Vec<Buffer>, name: &str, size: BufferSize) -> Result<Buffer> {
-        let bytes = match size {
-            BufferSize::Bytes(bytes) => bytes,
-            BufferSize::Instances(count) => (u64::from(count) * self.gpu.instance_record_size()).max(16),
+        let request = match size {
+            BufferSize::Bytes(bytes) => BufferRequest::Bytes(bytes),
+            BufferSize::Instances(count) => BufferRequest::Instances(count),
         };
-        let b = match free.iter().position(|b| b.size() == bytes) {
+        let b = match free.iter().position(|b| self.gpu.can_reuse_buffer(b, request)) {
             Some(i) => free.swap_remove(i),
             None => {
                 let b = match size {
@@ -610,10 +655,11 @@ impl Runner {
             }
             let c = list.open(&self.gpu)?;
             match &real[at] {
-                Real::Buffer(b) => c.fill(b, f32::NAN.to_bits())?,
-                Real::Image(i) if i.desc().samples <= 1 && !i.desc().format.is_depth() => {
-                    c.clear(i, [f32::NAN; 4])
-                }
+                Real::Buffer(b) => self.gpu.record(c, Command::Fill {
+                    to: &Raw::from(b), value: f32::NAN.to_bits(),
+                })?,
+                Real::Image(i) if i.desc().samples <= 1 && !i.desc().format.is_depth() =>
+                    self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: [f32::NAN; 4] })?,
                 _ => {}
             }
         }
@@ -676,33 +722,19 @@ impl Runner {
                     groups,
                     whole,
                 } => {
-                    let bindings: Vec<(&str, Binding)> = inputs
-                        .iter()
-                        .map(|(n, i)| {
-                            Ok((
-                                n.as_str(),
-                                match i {
-                                    Input::Value(v) => v.clone(),
-                                    Input::Resource(id) => match &real[id.index as usize] {
-                                        Real::Buffer(b) => Binding::Buffer(b.clone()),
-                                        Real::Image(i) => Binding::Image(i.clone()),
-                                        Real::Accel(a) => Binding::Accel(a.clone()),
-                                        Real::None => return Err(kind_error(g, *id)),
-                                    },
-                                },
-                            ))
-                        })
-                        .collect::<Result<_>>()?;
+                    let bound = self.bind(g, kernel.layout(), inputs, real)?;
+                    let kernel = Raw::from(kernel);
+                    let inputs: Vec<_> = bound.iter().map(|(slot, value)| (*slot, value.input())).collect();
                     let (mut from, mut n) = ([0; 3], *groups);
                     if !whole {
                         from[axis] = edge(at);
                         n[axis] = edge(at + count) - edge(at);
                     }
-                    c.dispatch(kernel, &bindings, from, n)?;
+                    self.gpu.record(c, Command::Dispatch { kernel: &kernel, inputs: &inputs, from, groups: n })?;
                 }
                 work => self.simple(g, work, real, record, c)?,
             }
-            c.stamp()?;
+            self.gpu.record(c, Command::Stamp)?;
             list.parts.push(Part {
                 pass: index,
                 key: key.clone(),
@@ -744,24 +776,12 @@ impl Runner {
                 indirect_buffer,
                 offset,
             } => {
-                let bindings: Vec<(&str, Binding)> = inputs
-                    .iter()
-                    .map(|(n, i)| {
-                        Ok((
-                            n.as_str(),
-                            match i {
-                                Input::Value(v) => v.clone(),
-                                Input::Resource(id) => match &real[id.index as usize] {
-                                    Real::Buffer(b) => Binding::Buffer(b.clone()),
-                                    Real::Image(i) => Binding::Image(i.clone()),
-                                    Real::Accel(a) => Binding::Accel(a.clone()),
-                                    Real::None => return Err(kind_error(g, *id)),
-                                },
-                            },
-                        ))
-                    })
-                    .collect::<Result<_>>()?;
-                c.dispatch_indirect(kernel, &bindings, buffer(*indirect_buffer)?, *offset)?;
+                let bound = self.bind(g, kernel.layout(), inputs, real)?;
+                let kernel = Raw::from(kernel);
+                let inputs: Vec<_> = bound.iter().map(|(slot, value)| (*slot, value.input())).collect();
+                self.gpu.record(c, Command::DispatchIndirect {
+                    kernel: &kernel, inputs: &inputs, arguments: &Raw::from(buffer(*indirect_buffer)?), offset: *offset,
+                })?;
             }
             Work::Render {
                 width,
@@ -772,52 +792,22 @@ impl Runner {
             } => {
                 let image = |id: Id| {
                     if let Real::Image(i) = &real[id.index as usize] {
-                        Ok(i.clone())
+                        Ok(Raw::from(i))
                     } else {
                         Err(kind_error(g, id))
                     }
                 };
-                let color_atts: Vec<ColorAttachment> = colors
-                    .iter()
-                    .map(|c| {
-                        Ok(ColorAttachment {
-                            image: image(c.image)?,
-                            clear: c.clear,
-                            store: c.store,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                let depth_att = depth
-                    .as_ref()
-                    .map(|d| {
-                        Ok(DepthAttachment {
-                            image: image(d.image)?,
-                            clear: d.clear,
-                            store: d.store,
-                        })
-                    })
-                    .transpose()?;
-                let draw_calls: Vec<DrawCall> = draws
-                    .iter()
-                    .map(|d| {
-                        let bindings = d
-                            .inputs
-                            .iter()
-                            .map(|(n, i)| {
-                                Ok((
-                                    n.clone(),
-                                    match i {
-                                        Input::Value(v) => v.clone(),
-                                        Input::Resource(id) => match &real[id.index as usize] {
-                                            Real::Buffer(b) => Binding::Buffer(b.clone()),
-                                            Real::Image(i) => Binding::Image(i.clone()),
-                                            Real::Accel(a) => Binding::Accel(a.clone()),
-                                            Real::None => return Err(kind_error(g, *id)),
-                                        },
-                                    },
-                                ))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                let color_images = colors.iter().map(|c| image(c.image)).collect::<Result<Vec<_>>>()?;
+                let color_atts: Vec<_> = colors.iter().zip(&color_images).map(|(c, image)| {
+                    ColorAttachment { image, clear: c.clear, store: c.store }
+                }).collect();
+                let depth_image = depth.as_ref().map(|d| image(d.image)).transpose()?;
+                let depth_att = depth.as_ref().zip(depth_image.as_ref()).map(|(d, image)| {
+                    DepthAttachment { image, clear: d.clear, store: d.store }
+                });
+                let prepared = draws.iter().map(|d| {
+                        let pipeline = Raw::from(&d.pipeline);
+                        let bound = self.bind(g, d.pipeline.layout(), &d.inputs, real)?;
                         let geometry = match &d.geometry {
                             RenderGeometry::Indexed {
                                 index_buffer,
@@ -827,7 +817,7 @@ impl Runner {
                                 instance_count,
                                 first_instance,
                             } => DrawGeometry::Indexed {
-                                index_buffer: buffer(*index_buffer)?.clone(),
+                                index_buffer: Raw::from(buffer(*index_buffer)?),
                                 index_offset: *index_offset,
                                 index_count: *index_count,
                                 vertex_offset: *vertex_offset,
@@ -841,8 +831,8 @@ impl Runner {
                                 draw_count,
                                 stride,
                             } => DrawGeometry::IndexedIndirect {
-                                index_buffer: buffer(*index_buffer)?.clone(),
-                                indirect_buffer: buffer(*indirect_buffer)?.clone(),
+                                index_buffer: Raw::from(buffer(*index_buffer)?),
+                                indirect_buffer: Raw::from(buffer(*indirect_buffer)?),
                                 offset: *offset,
                                 draw_count: *draw_count,
                                 stride: *stride,
@@ -853,7 +843,7 @@ impl Runner {
                                 draw_count,
                                 stride,
                             } => DrawGeometry::Indirect {
-                                indirect_buffer: buffer(*indirect_buffer)?.clone(),
+                                indirect_buffer: Raw::from(buffer(*indirect_buffer)?),
                                 offset: *offset,
                                 draw_count: *draw_count,
                                 stride: *stride,
@@ -870,65 +860,74 @@ impl Runner {
                                 first_instance: *first_instance,
                             },
                         };
-                        Ok(DrawCall {
-                            pipeline: d.pipeline.clone(),
-                            bindings,
-                            geometry,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                c.render_pass(
-                    *width,
-                    *height,
-                    &color_atts,
-                    depth_att.as_ref(),
-                    &draw_calls,
-                )?;
+                        Ok((pipeline, bound, geometry))
+                }).collect::<Result<Vec<_>>>()?;
+                let inputs: Vec<Vec<_>> = prepared.iter().map(|(_, bound, _)| {
+                    bound.iter().map(|(slot, value)| (*slot, value.input())).collect()
+                }).collect();
+                let draws: Vec<_> = prepared.iter().zip(&inputs).map(|((pipeline, _, geometry), inputs)| {
+                    Draw { pipeline, inputs, geometry }
+                }).collect();
+                self.gpu.record(c, Command::Render {
+                    size: [*width, *height], colors: &color_atts, depth: depth_att.as_ref(), draws: &draws,
+                })?;
             }
             Work::Build { accel, instances } => {
                 let Real::Accel(a) = &real[accel.index as usize] else {
                     return Err(kind_error(g, *accel));
                 };
                 let instances = instances
-                    .map(|(b, n)| buffer(b).map(|b| (b, n)))
+                    .map(|(b, n)| buffer(b).map(|b| (Raw::from(b), n)))
                     .transpose()?;
-                c.build(a, instances)?;
+                self.gpu.record(c, Command::Build {
+                    to: &Raw::from(a),
+                    instances: instances.as_ref().map(|(buffer, count)| (buffer, *count)),
+                })?;
             }
             Work::Refit { accel } => {
                 let Real::Accel(a) = &real[accel.index as usize] else {
                     return Err(kind_error(g, *accel));
                 };
-                c.refit(a)?;
+                self.gpu.record(c, Command::Refit { mesh: &Raw::from(a) })?;
             }
-            Work::Fill { buffer: b, value } => c.fill(buffer(*b)?, *value)?,
+            Work::Fill { buffer: b, value } => self.gpu.record(c, Command::Fill {
+                to: &Raw::from(buffer(*b)?), value: *value,
+            })?,
             Work::Clear { image, colour } => {
                 let Real::Image(i) = &real[image.index as usize] else {
                     return Err(kind_error(g, *image));
                 };
-                c.clear(i, *colour);
+                self.gpu.record(c, Command::Clear { to: &Raw::from(i), color: *colour })?;
             }
-            Work::Upload { buffer: b, bytes } => c.upload(buffer(*b)?, 0, bytes)?,
-            Work::Copy { from, to } => match (&real[from.index as usize], &real[to.index as usize])
-            {
-                (Real::Buffer(a), Real::Buffer(b)) => c.copy_buffer(a, b)?,
-                (Real::Image(a), Real::Buffer(b)) => c.copy_image_to_buffer(a, b)?,
-                (Real::Buffer(a), Real::Image(b)) => c.copy_buffer_to_image(a, b)?,
-                _ => return Err(kind_error(g, *to)),
-            },
+            Work::Upload { buffer: b, bytes } => self.gpu.record(c, Command::Upload {
+                to: &Raw::from(buffer(*b)?), offset: 0, bytes,
+            })?,
+            Work::Copy { from, to } => {
+                let pair = match (&real[from.index as usize], &real[to.index as usize]) {
+                    (Real::Buffer(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
+                    (Real::Image(a), Real::Buffer(b)) => (Raw::from(a), Raw::from(b)),
+                    (Real::Buffer(a), Real::Image(b)) => (Raw::from(a), Raw::from(b)),
+                    _ => return Err(kind_error(g, *to)),
+                };
+                self.gpu.record(c, Command::Copy {
+                    from: &pair.0, to: &pair.1, region: CopyRegion::Whole,
+                })?;
+            }
             Work::ReadBack { from, index } => {
-                let size = match &real[from.index as usize] {
-                    Real::Buffer(b) => b.size(),
-                    Real::Image(i) => i.desc().bytes(),
+                let (source, size) = match &real[from.index as usize] {
+                    Real::Buffer(b) => (Raw::from(b), b.size()),
+                    Real::Image(i) => (Raw::from(i), i.desc().bytes()),
                     _ => return Err(kind_error(g, *from)),
                 };
                 let name = g.resources[from.index as usize].name();
                 let to = self.readback(name, mark_at(size) + 16)?;
-                match &real[from.index as usize] {
-                    Real::Image(i) => c.copy_image_to_buffer(i, &to)?,
-                    Real::Buffer(b) => c.copy_buffer(b, &to)?,
-                    _ => {}
-                }
-                c.mark(&to, mark_at(size), self.serial)?;
+                let raw_to = Raw::from(&to);
+                self.gpu.record(c, Command::Copy {
+                    from: &source, to: &raw_to, region: CopyRegion::Whole,
+                })?;
+                self.gpu.record(c, Command::Mark {
+                    to: &raw_to, offset: mark_at(size), value: self.serial,
+                })?;
                 let r = &mut lock(record).readbacks;
                 debug_assert_eq!(r.len(), *index as usize);
                 r.push((to, size));
@@ -995,8 +994,8 @@ struct List {
 impl List {
     fn open(&mut self, gpu: &Device) -> Result<&mut Commands> {
         if self.commands.is_none() {
-            let c = self.commands.insert(gpu.commands()?);
-            c.stamp()?;
+            let c = self.commands.insert(gpu.begin()?);
+            gpu.record(c, Command::Stamp)?;
         }
         Ok(self.commands.as_mut().expect("just opened"))
     }

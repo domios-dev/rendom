@@ -144,14 +144,14 @@ fn main() -> Result<()> {
             let k = gpu.kernel(&s)?;
             t.0.push(s.time.as_secs_f64() * 1e3);
             t.1.push(k.time().as_secs_f64() * 1e3);
-            t.2 = s.spirv.len() * 4;
+            t.2 = s.binary(gpu.target())?.len();
         }
     }
     println!(
         "{count} looks, {} lines in the whole, {repeats} repeats, median (max) in ms",
         text(0, 1).lines().count()
     );
-    println!("| shader | Slang | driver | together | SPIR-V bytes |\n|---|---|---|---|---|");
+    println!("| shader | Slang | driver | together | Binary bytes |\n|---|---|---|---|---|");
     for (name, (slang, driver, bytes)) in names.iter().zip(times) {
         let sum: Vec<f64> = slang.iter().zip(&driver).map(|(a, b)| a + b).collect();
         let show = |mut v: Vec<f64>| {

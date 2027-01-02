@@ -1,18 +1,55 @@
-use super::{Backend, Command, Input, Screen, Slot, Thing, Use};
-use crate::commands::BindingValues;
+use super::{
+    Abilities, Backend, Command, ConstantBytes, CopyRegion, Input, MeshBuild, Presentation, Rays,
+    Screen, Slot, Thing, Use,
+};
+use crate::accel::Kind;
 use crate::{
-    Accel, Answers, Binding, Buffer, Bytes, ClearColor, ColorAttachment, Commands, Device,
-    DrawGeometry, Error, GraphicsPipeline, Image, InstanceShapes, Kernel, LentImage, Mesh, Result,
-    ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
+    Accel, Answers, Binding, Buffer, Bytes, ColorAttachment, Commands, DepthAttachment, Device,
+    Error, GraphicsPipeline, Image, ImageUsage, InstanceShapes, Kernel, LentImage, Mesh, Overlay,
+    Result, ShapeRef, ShapeTable, Submission, Swapchain, Ticket,
 };
 use ash::vk;
 use raw_window_handle::HasWindowHandle;
 use rendom_shader::{Layout, ParamKind, Target};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// An opaque resource held by the commands that use it until their ticket completes.
 pub struct Raw(Resource);
+
+impl From<&Buffer> for Raw {
+    fn from(buffer: &Buffer) -> Self {
+        Self(match buffer.0.instances {
+            Some(count) => Resource::Instances(buffer.clone(), count),
+            None => Resource::Buffer(buffer.clone()),
+        })
+    }
+}
+
+impl From<&Image> for Raw {
+    fn from(image: &Image) -> Self {
+        Self(Resource::Image(image.clone()))
+    }
+}
+
+impl From<&Accel> for Raw {
+    fn from(accel: &Accel) -> Self {
+        Self(Resource::Accel(accel.clone()))
+    }
+}
+
+impl From<&Kernel> for Raw {
+    fn from(kernel: &Kernel) -> Self {
+        Self(Resource::Kernel(kernel.clone()))
+    }
+}
+
+impl From<&GraphicsPipeline> for Raw {
+    fn from(pipeline: &GraphicsPipeline) -> Self {
+        Self(Resource::Pipeline(pipeline.clone()))
+    }
+}
 
 enum Resource {
     Buffer(Buffer),
@@ -55,12 +92,26 @@ impl Raw {
             Err(Self::wrong("a ray structure"))
         }
     }
+
+    fn kernel(&self) -> Result<&Kernel> {
+        if let Resource::Kernel(kernel) = &self.0 {
+            Ok(kernel)
+        } else {
+            Err(Self::wrong("a compute kernel"))
+        }
+    }
 }
 
-fn bind(inputs: &[(Slot, Input<'_, Raw>)], layout: &Layout) -> Result<Vec<Option<Binding>>> {
-    let mut bindings = vec![None; layout.params.len()];
+fn bind(
+    bindings: &mut Vec<Option<Binding>>,
+    inputs: &[(Slot, Input<'_, Raw>)],
+    layout: &Layout,
+) -> Result<Range<usize>> {
+    let start = bindings.len();
+    let end = start + layout.params.len();
+    bindings.resize_with(end, || None);
     for (slot, input) in inputs {
-        let destination = bindings
+        let destination = bindings[start..end]
             .get_mut(slot.index())
             .filter(|entry| entry.is_none())
             .ok_or_else(|| {
@@ -85,15 +136,107 @@ fn bind(inputs: &[(Slot, Input<'_, Raw>)], layout: &Layout) -> Result<Vec<Option
                 {
                     Binding::Buffer(table.buffer().clone())
                 }
-                Resource::Image(image) => Binding::Image(image.clone()),
+                Resource::Image(image) => {
+                    use ParamKind::{Image, Texture};
+                    match layout.params[slot.index()].kind {
+                        Image => image.require_usage(ImageUsage::STORAGE)?,
+                        Texture => image.require_usage(ImageUsage::SAMPLED)?,
+                        _ => {}
+                    }
+                    Binding::Image(image.clone())
+                }
                 Resource::Accel(accel) => Binding::Accel(accel.clone()),
                 _ => return Err(Raw::wrong("a shader input")),
             },
-            Input::Constants(bytes) => Binding::Constants(Arc::from(*bytes)),
+            Input::Constants(ConstantBytes::Borrowed(bytes)) => {
+                Binding::Constants(Arc::from(*bytes))
+            }
+            Input::Constants(ConstantBytes::Shared(bytes)) => Binding::Constants(Arc::clone(bytes)),
             Input::Sampler(filter) => Binding::Sampler(*filter),
         });
     }
-    Ok(bindings)
+    Ok(start..end)
+}
+
+fn with_bindings(
+    encoder: &mut Commands,
+    encode: impl FnOnce(&mut Commands, &mut Vec<Option<Binding>>) -> Result<()>,
+) -> Result<()> {
+    let mut bindings = std::mem::take(&mut encoder.bindings);
+    let result = encode(encoder, &mut bindings);
+    bindings.clear();
+    encoder.bindings = bindings;
+    result
+}
+
+pub(crate) enum Dispatch<'a> {
+    Direct { from: [u32; 3], groups: [u32; 3] },
+    Indirect { buffer: &'a Buffer, offset: u64 },
+}
+
+pub(crate) fn dispatch_named(
+    encoder: &mut Commands,
+    kernel: &Kernel,
+    bindings: &[(&str, Binding)],
+    dispatch: Dispatch<'_>,
+) -> Result<()> {
+    let layout = kernel.layout();
+    if let Some((name, _)) = bindings
+        .iter()
+        .find(|(name, _)| layout.param(name).is_none())
+    {
+        let names: Vec<_> = layout
+            .params
+            .iter()
+            .map(|param| param.name.as_str())
+            .collect();
+        return Err(Error::new(
+            "gpu.binding",
+            format!("{} has no input '{name}'", kernel.name()),
+            format!("Its inputs are: {}.", names.join(", ")),
+        ));
+    }
+    let resources: Vec<_> = layout
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(index, param)| {
+            let (_, binding) = bindings.iter().find(|(name, _)| *name == param.name)?;
+            let raw = match binding {
+                Binding::Buffer(buffer) => Some(Raw::from(buffer)),
+                Binding::Image(image) => Some(Raw::from(image)),
+                Binding::Accel(accel) => Some(Raw::from(accel)),
+                Binding::Constants(_) | Binding::Sampler(_) => None,
+            };
+            Some((Slot::from_index(index), raw, binding))
+        })
+        .collect();
+    let inputs: Vec<_> = resources
+        .iter()
+        .map(|(slot, raw, binding)| {
+            let input = match binding {
+                Binding::Constants(bytes) => Input::Constants(ConstantBytes::Shared(bytes)),
+                Binding::Sampler(filter) => Input::Sampler(*filter),
+                _ => Input::Resource(raw.as_ref().unwrap()),
+            };
+            (*slot, input)
+        })
+        .collect();
+    let kernel = &Raw::from(kernel);
+    match dispatch {
+        Dispatch::Direct { from, groups } => encoder.record(Command::Dispatch {
+            kernel,
+            inputs: &inputs,
+            from,
+            groups,
+        }),
+        Dispatch::Indirect { buffer, offset } => encoder.record(Command::DispatchIndirect {
+            kernel,
+            inputs: &inputs,
+            arguments: &Raw::from(buffer),
+            offset,
+        }),
+    }
 }
 
 impl Backend for Device {
@@ -105,6 +248,12 @@ impl Backend for Device {
 
     fn target(&self) -> Target {
         Device::target(self)
+    }
+
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            rays: Rays::Hardware,
+        }
     }
 
     fn make(&self, thing: Thing<'_, Raw>) -> Result<Raw> {
@@ -122,16 +271,23 @@ impl Backend for Device {
                 corner_count,
                 indices,
                 triangles,
-            } => Resource::Accel(self.mesh_accel(
-                name,
-                Mesh {
+                masked_triangles,
+                build,
+            } => {
+                let mesh = Mesh {
                     corners: corners.buffer()?.clone(),
                     corner_count,
                     indices: indices.buffer()?.clone(),
                     triangles,
-                    asked: 0,
-                },
-            )?),
+                    asked: masked_triangles,
+                };
+                Resource::Accel(match build {
+                    MeshBuild::Static => self.mesh_accel(name, mesh)?,
+                    MeshBuild::Refittable => self.dynamic_mesh_accel(name, mesh)?,
+                    MeshBuild::Compactable => self.compactable_mesh(name, mesh)?,
+                })
+            }
+            Thing::PackedMesh { name, bytes } => Resource::Accel(self.packed_mesh(name, bytes)?),
             Thing::Scene {
                 name,
                 count,
@@ -191,7 +347,9 @@ impl Backend for Device {
 
     fn record(&self, encoder: &mut Commands, command: Command<'_, Raw>) -> Result<()> {
         match command {
-            Command::Upload { to, offset, bytes } => encoder.upload(to.buffer()?, offset, bytes),
+            Command::Upload { to, offset, bytes } => {
+                encoder.encode_upload(to.buffer()?, offset, bytes)
+            }
             Command::Build { to, instances } => {
                 let instances = instances
                     .map(|(raw, count)| match &raw.0 {
@@ -206,55 +364,151 @@ impl Backend for Device {
                         _ => Err(Raw::wrong("an instance buffer")),
                     })
                     .transpose()?;
-                encoder.build(to.accel()?, instances)
+                encoder.encode_build(to.accel()?, instances)
+            }
+            Command::Refit { mesh } => {
+                let mesh = mesh.accel()?;
+                if !matches!(mesh.0.kind, Kind::DynamicMesh(_)) {
+                    return Err(Raw::wrong("a refittable mesh"));
+                }
+                encoder.encode_refit(mesh)
+            }
+            Command::AskPackedSizes { meshes } => {
+                let meshes = meshes
+                    .iter()
+                    .map(|mesh| mesh.accel().cloned())
+                    .collect::<Result<Vec<_>>>()?;
+                if meshes
+                    .iter()
+                    .any(|mesh| !matches!(mesh.0.kind, Kind::Packing(_)))
+                {
+                    return Err(Raw::wrong("a compactable mesh"));
+                }
+                encoder.packed_sizes(&meshes)
+            }
+            Command::Pack { from, to } => {
+                let (from, to) = (from.accel()?, to.accel()?);
+                if !matches!(from.0.kind, Kind::Packing(_)) || !matches!(to.0.kind, Kind::Packed) {
+                    return Err(Raw::wrong("a compactable source and packed destination"));
+                }
+                encoder.pack(from, to);
+                Ok(())
             }
             Command::Dispatch {
                 kernel,
                 inputs,
+                from,
                 groups,
-            } => {
-                let Resource::Kernel(kernel) = &kernel.0 else {
-                    return Err(Raw::wrong("a compute kernel"));
-                };
-                let bindings = bind(inputs, kernel.layout())?;
-                encoder.dispatch_with(kernel, BindingValues::Slots(&bindings), [0; 3], groups)
-            }
-            Command::Draw {
-                pipeline,
+            } => with_bindings(encoder, |encoder, scratch| {
+                let kernel = kernel.kernel()?;
+                let bindings = bind(scratch, inputs, kernel.layout())?;
+                encoder.encode_dispatch_with(kernel, &scratch[bindings], from, groups)
+            }),
+            Command::DispatchIndirect {
+                kernel,
                 inputs,
-                color,
+                arguments,
+                offset,
+            } => with_bindings(encoder, |encoder, scratch| {
+                let kernel = kernel.kernel()?;
+                let bindings = bind(scratch, inputs, kernel.layout())?;
+                encoder.encode_dispatch_indirect_with(
+                    kernel,
+                    &scratch[bindings],
+                    arguments.buffer()?,
+                    offset,
+                )
+            }),
+            Command::Render {
                 size,
-                vertices,
-            } => {
-                let Resource::Pipeline(pipeline) = &pipeline.0 else {
-                    return Err(Raw::wrong("a graphics pipeline"));
-                };
-                let bindings = bind(inputs, pipeline.layout())?;
-                let geometry = DrawGeometry::Direct {
-                    vertex_count: vertices,
-                    instance_count: 1,
-                    first_vertex: 0,
-                    first_instance: 0,
-                };
-                let color = ColorAttachment {
-                    image: color.image()?.clone(),
-                    clear: Some(ClearColor::Float([0.0; 4])),
-                    store: true,
-                };
+                colors,
+                depth,
+                draws,
+            } => with_bindings(encoder, |encoder, scratch| {
+                let colors = colors
+                    .iter()
+                    .map(|color| {
+                        let image = color.image.image()?;
+                        image.require_usage(ImageUsage::ATTACHMENT)?;
+                        Ok(ColorAttachment {
+                            image: image.clone(),
+                            clear: color.clear,
+                            store: color.store,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let depth = depth
+                    .map(|depth| {
+                        let image = depth.image.image()?;
+                        image.require_usage(ImageUsage::ATTACHMENT)?;
+                        Ok(DepthAttachment {
+                            image: image.clone(),
+                            clear: depth.clear,
+                            store: depth.store,
+                        })
+                    })
+                    .transpose()?;
+                let draws = draws
+                    .iter()
+                    .map(|draw| {
+                        let Resource::Pipeline(pipeline) = &draw.pipeline.0 else {
+                            return Err(Raw::wrong("a graphics pipeline"));
+                        };
+                        let bindings = bind(scratch, draw.inputs, pipeline.layout())?;
+                        let geometry = draw.geometry.try_map(|raw| raw.buffer().cloned())?;
+                        Ok((pipeline, bindings, geometry))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 encoder.render_with(
                     size[0],
                     size[1],
-                    &[color],
-                    None,
-                    std::iter::once((pipeline, BindingValues::Slots(&bindings), &geometry)),
+                    &colors,
+                    depth.as_ref(),
+                    draws.iter().map(|(pipeline, bindings, geometry)| {
+                        (*pipeline, &scratch[bindings.clone()], geometry)
+                    }),
                 )
+            }),
+            Command::Fill { to, value } => encoder.encode_fill(to.buffer()?, value),
+            Command::Clear { to, color } => {
+                let image = to.image()?;
+                image.require_usage(ImageUsage::COPY_TO)?;
+                encoder.encode_clear(image, color);
+                Ok(())
             }
-            Command::CopyToBuffer { from, to } => match &from.0 {
-                Resource::Buffer(from) | Resource::Instances(from, _) => {
-                    encoder.copy_buffer(from, to.buffer()?)
+            Command::Mark { to, offset, value } => encoder.encode_mark(to.buffer()?, offset, value),
+            Command::Copy { from, to, region } => match region {
+                CopyRegion::Whole => {
+                    if let Resource::Image(image) = &from.0 {
+                        image.require_usage(ImageUsage::COPY_FROM)?;
+                    }
+                    if let Resource::Image(image) = &to.0 {
+                        image.require_usage(ImageUsage::COPY_TO)?;
+                    }
+                    match (&from.0, &to.0) {
+                        (Resource::Image(from), Resource::Image(to)) => {
+                            encoder.encode_blit_image(from, to)
+                        }
+                        (Resource::Image(from), _) => {
+                            encoder.encode_copy_image_to_buffer(from, to.buffer()?)
+                        }
+                        (_, Resource::Image(to)) => {
+                            encoder.encode_copy_buffer_to_image(from.buffer()?, to)
+                        }
+                        _ => encoder.encode_copy_buffer(from.buffer()?, to.buffer()?),
+                    }
                 }
-                Resource::Image(from) => encoder.copy_image_to_buffer(from, to.buffer()?),
-                _ => Err(Raw::wrong("a copy source")),
+                CopyRegion::Bytes {
+                    source,
+                    destination,
+                    size,
+                } => encoder.encode_copy_buffer_range(
+                    from.buffer()?,
+                    source,
+                    to.buffer()?,
+                    destination,
+                    size,
+                ),
             },
             Command::Wait { on, from, to } => {
                 if matches!(on.0, Resource::Kernel(_) | Resource::Pipeline(_)) {
@@ -276,7 +530,7 @@ impl Backend for Device {
                 }
                 Ok(())
             }
-            Command::Stamp => encoder.stamp().map(|_| ()),
+            Command::Stamp => encoder.encode_stamp().map(|_| ()),
         }
     }
 
@@ -324,6 +578,12 @@ impl Use {
             ),
             Self::ShaderWrite => (S::COMPUTE_SHADER | S::ALL_GRAPHICS, A::SHADER_WRITE),
             Self::Color => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+            Self::Depth => (
+                S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+                A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            Self::Index => (S::INDEX_INPUT, A::INDEX_READ),
+            Self::Indirect => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ),
             Self::CopyFrom => (S::ALL_TRANSFER, A::TRANSFER_READ),
             Self::CopyTo => (S::ALL_TRANSFER, A::TRANSFER_WRITE),
         }
@@ -337,8 +597,31 @@ impl Screen for Swapchain {
     fn lend(&mut self, size: (u32, u32)) -> Result<Option<LentImage>> {
         Swapchain::lend(self, size)
     }
-    fn show(&mut self, loan: LentImage, src: &Raw, after: Ticket) -> Result<bool> {
-        Swapchain::show(self, loan, src.image()?, after)
+    fn show_view(
+        &mut self,
+        loan: LentImage,
+        picture: Presentation<'_, Raw>,
+        after: Ticket,
+    ) -> Result<bool> {
+        let overlays = picture
+            .overlays
+            .iter()
+            .map(|overlay| {
+                Ok(Overlay {
+                    image: overlay.image.image()?,
+                    at: overlay.at,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.encode_show(
+            loan,
+            picture.source.image()?,
+            &overlays,
+            picture.viewport,
+            picture.bottom_space,
+            picture.background,
+            after,
+        )
     }
     fn resize(&mut self, size: (u32, u32)) -> Result<bool> {
         Swapchain::resize(self, size.0, size.1)

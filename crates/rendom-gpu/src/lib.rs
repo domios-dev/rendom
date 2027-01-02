@@ -41,11 +41,11 @@ pub use accel::{Accel, InstanceShapes, Mesh, ShapeRef, ShapeTable, UNIT_BOX_SIDE
 pub use commands::{Binding, Commands, Filter, Submission};
 pub use device::{Device, DeviceInfo, DeviceOptions, Fault, Speed};
 pub use graphics::{
-    BlendMode, ClearColor, ColorAttachment, CompareOp, DepthAttachment, DrawCall, DrawGeometry,
+    BlendMode, ClearColor, ColorAttachment, CompareOp, DepthAttachment, DrawGeometry,
     GraphicsPipeline, GraphicsPipelineDesc,
 };
 pub use kernel::Kernel;
-pub use memory::{Buffer, Bytes, Format, Image, ImageDesc, Memory};
+pub use memory::{Buffer, BufferRequest, Bytes, Format, Image, ImageDesc, ImageUsage, Memory};
 pub use rendom_shader::{Error, Place, Result};
 pub use swapchain::{LentImage, Overlay, Swapchain, Viewport};
 pub use ticket::{Answers, Ticket, TicketQueue};
