@@ -207,3 +207,29 @@ void snow_over(inout Shown s, Hit h, float amount, float pixel)
 }
 
 #endif
+
+#if REFLECTED_FILM_SURFACES || (!MIRROR_STAGE && FAMILY == 5)
+Shown hitFilm(Surface surface)
+{
+    return { surface, 0u };
+}
+#endif
+
+#if (MIRROR_STAGE && SKINS) || (!MIRROR_STAGE && FAMILY == 7)
+void applyMeshLook(inout Surface surface, Mesh look)
+{
+    surface.colour = saturate(surface.colour * look.tint);
+    surface.roughness = clamp(surface.roughness * look.roughness, 0.03, 1.0);
+    surface.glow *= look.glow;
+    surface.mirror = look.mirror;
+    surface.chalk = look.chalk;
+}
+
+#if HAS_OVERPAINT && !STYLE_OVERPAINT
+void applyMeshOverpaint(inout Surface surface, float4 paint)
+{
+    if (paint.a > 0.0)
+        surface.colour = lerp(surface.colour, overpaint_srgb_to_linear(paint.rgb), paint.a);
+}
+#endif
+#endif

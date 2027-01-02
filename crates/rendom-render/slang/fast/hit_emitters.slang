@@ -141,8 +141,8 @@
             lit = traceShadow(trace_origin, ray_way, FARTHEST) * shadow_scale;
 #endif
         }
-#if !MIRROR_STAGE
-        if (hasFroxelAir() && i == 0u && lit > 0.0)
+#if !MIRROR_STAGE || REFLECTED_CLOUD_SHADOW
+        if ((sparams.edge_mode & 8u) != 0u && i == 0u && lit > 0.0)
             lit *= airCloudShadow(h.place, way);
 #endif
         float3 source = far_light(l, h.place);

@@ -373,6 +373,7 @@ float shaftStrength(float part, float strong)
 }
 
 #include "hit_lighting.slang"
+#include "fast_surface_dim.slang"
 
 float3 fogShows(LookStage s, float3 p, float3 way, float body)
 {
@@ -739,8 +740,10 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     Skin k = skin_of(s);
     float3 view = -ray.way;
+#if !RULES_TWO && !SHARP_MIRRORS
     bool clear_screen = (s.is_lamp & CLEAR_SCREEN) != 0u;
-    float dim_scale = clear_screen ? 1.0 : (1.0 - float(s.is_lamp >> DIM_AT) / 255.0);
+#endif
+    float dim_scale = fastSurfaceDim(s);
     sum = k.glow;
     bool need_rim_light = st.rim.screen_width > 0.0 && st.rim.strength > 0.0 && st.rim.screen_light > 0.0
         && (st.rim.screen_marked < 0.5 || (s.is_lamp & RIM_MARKED) != 0u);

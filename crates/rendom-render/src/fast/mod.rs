@@ -340,6 +340,7 @@ impl<'a> Fast<'a> {
             &look,
             shade_features,
             surface_bounce,
+            air_features.volumetric,
             &mut batch,
         )?;
         Light::shadow_sources(
@@ -777,6 +778,8 @@ impl<'a> Fast<'a> {
                     light_grid: grid.as_ref(),
                     view: &view,
                     foliage: foliage.as_ref(),
+                    froxels: &froxels,
+                    piece_values: &piece_values,
                 },
             );
             {

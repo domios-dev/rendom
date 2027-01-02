@@ -1,5 +1,6 @@
 //! Reflection and diffuse bounce passes.
 
+use super::air::{self, FroxelOutputs};
 use super::finish::RenderView;
 use super::foliage::FoliageDraw;
 use super::kernels::{NamedKernels, ShaderBatch};
@@ -56,6 +57,8 @@ impl Mirrors {
             light_grid,
             view,
             foliage,
+            froxels,
+            piece_values,
         } = inputs;
         let (Some(kernel), Some([camera_air, edge_air])) = (&self.sharp, camera_air) else {
             return;
@@ -103,6 +106,13 @@ impl Mirrors {
             .cut_rays(raster)
             .update("mean_image", lighting.mean_image)
             .update("linear_out", lighting.linear);
+        for (&index, &buffer) in &stage.film {
+            bind = bind.read_optional(&format!("mirror_surface_{index}_film_values"), buffer);
+            for (name, buffer) in piece_values {
+                bind = bind.read_optional(&format!("mirror_surface_{index}_{name}"), *buffer);
+            }
+        }
+        bind.pass = air::bind_froxel_read(bind.pass, bind.kernel, froxels);
         if let Some(skins) = surfaces.skins {
             bind = bind.read_optional("skins", skins);
         }
@@ -129,11 +139,13 @@ impl Mirrors {
         look: &Look<'_>,
         features: ShadeFeatures,
         surface_bounce: bool,
+        cloud_shadows: bool,
         batch: &mut ShaderBatch,
     ) -> Result<(), rendom_core::Error> {
         if features.reflections.sharp {
             let [source, _] = look.fast_shade_sources(shaders.engine("fast/mirror.slang"))?;
-            let source = source
+            let source = look.fast_reflected_surfaces(source)?
+                .define("REFLECTED_CLOUD_SHADOW", u32::from(cloud_shadows))
                 .define("MESHES", u32::from(features.meshes))
                 .define("SKINS", u32::from(features.skins))
                 .define("PATTERNS", u32::from(features.patterns))
@@ -249,6 +261,8 @@ pub(super) struct MirrorInputs<'a> {
     pub(super) light_grid: Option<&'a LightGridBinding>,
     pub(super) view: &'a RenderView,
     pub(super) foliage: Option<&'a FoliageDraw>,
+    pub(super) froxels: &'a FroxelOutputs,
+    pub(super) piece_values: &'a [(String, BufferId)],
 }
 
 impl<'g, 'k> Bind<'g, 'k> {

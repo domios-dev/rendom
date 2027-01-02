@@ -313,11 +313,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         ov = meshOverpaint(h);
 #endif
     }
-    s.surface.colour = saturate(s.surface.colour * look.tint);
-    s.surface.roughness = clamp(s.surface.roughness * look.roughness, 0.03, 1.0);
-    s.surface.glow *= look.glow;
-    s.surface.mirror = look.mirror;
-    s.surface.chalk = look.chalk;
+    applyMeshLook(s.surface, look);
 #if HAS_OVERPAINT
 #if STYLE_OVERPAINT
 #if !EDGE_PASS
@@ -328,10 +324,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     }
 #endif
 #else
-    if (ov.a > 0.0)
-    {
-        s.surface.colour = lerp(s.surface.colour, overpaint_srgb_to_linear(ov.rgb), ov.a);
-    }
+    applyMeshOverpaint(s.surface, ov);
 #endif
 #endif
     s.is_lamp = 0;
@@ -341,8 +334,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 #if MESHES
     mesh_is_here(skins[at], view, flat_pixel);
 #endif
-    s.surface = film_surface(h, flat_pixel, moment_here());
-    s.is_lamp = 0;
+    s = hitFilm(film_surface(h, flat_pixel, moment_here()));
 #endif
 #if FAMILY == 0 || FAMILY == 1 || FAMILY == 4 || FAMILY == 7
     snow_over(s, h, n.snow, pixel);
