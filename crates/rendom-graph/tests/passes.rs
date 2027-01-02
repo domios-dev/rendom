@@ -34,7 +34,7 @@ const H: u32 = 120;
 const PLACE: &str = r#"
 #include "rendom/accel.slang"
 struct P { uint count; float time; ShapeRef shape; };
-[[vk::push_constant]] ConstantBuffer<P> p;
+RENDOM_PUSH_CONSTANT ConstantBuffer<P> p;
 RWStructuredBuffer<RayInstance> instances;
 [shader("compute")] [numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= p.count) return;

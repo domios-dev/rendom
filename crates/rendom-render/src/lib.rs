@@ -17,6 +17,7 @@ pub mod pack_out;
 pub mod parts;
 pub mod picture;
 pub mod pictures;
+mod plan;
 pub mod points;
 pub mod quality;
 pub mod renderer;

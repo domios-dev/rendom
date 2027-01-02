@@ -28,4 +28,4 @@ struct StageParams
     uint last;         // no more reflections after this one
     uint first;        // camera rays, not reflections
 };
-[[vk::push_constant]] ConstantBuffer<StageParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<StageParams> params;

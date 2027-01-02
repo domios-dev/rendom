@@ -88,9 +88,10 @@ StructuredBuffer<float3> mesh_corners;
 #define CUT_SET1 1
 #include "fast_cuts.slang"
 #elif MODE == 8
+#include "rendom/shape_ref.slang"
 struct MeshRest
 {
-    uint64_t shape;
+    ShapeRef shape;
     uint first_triangle;
     uint first_corner;
     float3 size;
@@ -98,7 +99,7 @@ struct MeshRest
     uint solid;
     uint asks;
 };
-[[vk::binding(0, 1)]] StructuredBuffer<MeshRest> meshes;
+StructuredBuffer<MeshRest> meshes : register(t0, space1);
 #define CUT_SET1 1
 #include "fast_cuts.slang"
 #elif MODE == 4

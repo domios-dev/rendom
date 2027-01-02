@@ -30,10 +30,10 @@ struct CutPart
 };
 
 #if CUT_SET1
-[[vk::binding(1, 1)]] StructuredBuffer<CutMesh> cut_meshes;
-[[vk::binding(2, 1)]] StructuredBuffer<CutPart> cut_parts;
-[[vk::binding(4, 1)]] StructuredBuffer<float2> cut_uv;
-[[vk::binding(3, 1)]] StructuredBuffer<uint> cut_dots;
+StructuredBuffer<CutMesh> cut_meshes : register(t1, space1);
+StructuredBuffer<CutPart> cut_parts : register(t2, space1);
+StructuredBuffer<float2> cut_uv : register(t4, space1);
+StructuredBuffer<uint> cut_dots : register(t3, space1);
 #else
 StructuredBuffer<CutMesh> cut_meshes;
 StructuredBuffer<CutPart> cut_parts;

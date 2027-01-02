@@ -2,7 +2,7 @@
 import hit;
 
 struct GlassParams { uint count; uint leg; uint legs; };
-[[vk::push_constant]] ConstantBuffer<GlassParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<GlassParams> params;
 StructuredBuffer<Hit> hits;
 RWStructuredBuffer<Ray> rays;
 RWStructuredBuffer<float3> through;    // share of light that is left
