@@ -1,5 +1,8 @@
 //! Quality has five fields, and the identity of a frame notices every change.
 
+#[path = "contract/binding_names.rs"]
+mod binding_names;
+
 use rendom_core::{Column, Digest, FilmTime, Table, Tick};
 use rendom_render::{FrameInputs, Quality};
 use rendom_scene::{Build, Scene};

@@ -15,13 +15,13 @@ fn fast_binding_names_are_declared() {
     }
 
     // The film value and copy-row declarations are generated at renderer open.
-    let copy_rows = constant_strings(&tokens(include_str!("../values.rs")), "COPY_ROWS")[0];
+    let copy_rows = constant_strings(&tokens(include_str!("../../src/values.rs")), "COPY_ROWS")[0];
     for (source, name) in [
         (
             include_str!("../../../rendom-geometry/src/geometry.rs"),
             "VALUES",
         ),
-        (include_str!("../values.rs"), "COPY_ROWS"),
+        (include_str!("../../src/values.rs"), "COPY_ROWS"),
     ] {
         declared.extend(
             constant_strings(&tokens(source), name)
@@ -52,7 +52,7 @@ fn fast_binding_names_are_declared() {
     for name in constant_strings(&mesh_names, "NAMES") {
         requested.insert(name.to_owned(), "geometry mesh buffer table".into());
     }
-    let skin_names = tokens(include_str!("../simple/skins.rs"));
+    let skin_names = tokens(include_str!("../../src/simple/skins.rs"));
     for item in skin_names.windows(5) {
         if let ["(", name, ",", "gpu", "."] = item
             && let Some(name) = quoted(name)
