@@ -10,7 +10,7 @@ use crate::names::names;
 use crate::shaders::Shaders;
 use rendom_core::math::Vec3;
 use rendom_core::attribute::Kind;
-use rendom_core::{Digest, Error, Failure, Knob, Name, PieceRest, Tick};
+use rendom_core::{Digest, Error, Failure, Name, PieceRest, Tick};
 use rendom_geometry::{
     Compile, Copies, Counts, Field, FoliageWindFrame, FoliageWindSource, FoliageWindState, Form,
     FormKind, HIT_BYTES, Layer, Letters, Model, Now, Numbers, Pieces as Stones, Plane, Seen,
@@ -542,6 +542,12 @@ fn scene_ik_to_mesh(target: &IkTarget) -> IkConstraint {
     c
 }
 
+/// Default values and channel names in the row order used by the card's forms.
+struct FormTracks {
+    defaults: Vec<f32>,
+    bindings: Vec<(usize, Name)>,
+}
+
 /// Hits and shadows of a film.
 pub struct Geometry {
     own: rendom_geometry::Geometry,
@@ -552,8 +558,9 @@ pub struct Geometry {
     links: Vec<ActorLink>,
     /// Resolved scene wind field for GPU foliage deformation when any standalone mesh carries a wind map.
     foliage_wind: Option<rendom_motion::wind::Field>,
-    /// Group indices of standalone foliage actors (never cached in the static `landed` TLAS).
-    foliage_groups: Vec<usize>,
+    /// Groups with deforming meshes or performed poses stay out of the landed structure.
+    deformed_groups: Vec<bool>,
+    form_tracks: Option<FormTracks>,
     /// Loaded meshes by digest (shared Arcs for zero-copy reuse by `FastFoliage`).
     loaded_meshes: BTreeMap<Digest, Arc<Mesh>>,
     /// Retarget source `.glb` digests retained in `Cache::meshes` alongside `loaded_meshes`.
@@ -1068,6 +1075,12 @@ impl Geometry {
     ) -> Result<Self, Error> {
         let stone_of = |kind: &str, values: &_| if whole { stone_of(kind, values) } else { Ok(None) };
         let scene = film.scene;
+        let mut object_slots = BTreeMap::new();
+        for (index, object) in scene.objects.iter().enumerate() {
+            object_slots.entry(object.id()).or_insert(index);
+        }
+        let object_at = |id| object_slots.get(&id).map(|&index| &scene.objects[index]);
+        let object = |group: &parts::Group| object_at(group.object);
         let rows = |group: &parts::Group| {
             let first = group.first as usize;
             &world.at_hand[first..first + group.table.rows()]
@@ -1149,9 +1162,25 @@ impl Geometry {
         // Only the kinds this film uses are compiled, in the order of their names.
         let mut kinds: BTreeMap<_, FormKind> = BTreeMap::new();
         let mut named = Vec::new();
+        let mut defaults = Vec::new();
+        let mut bindings = Vec::new();
+        let mut has_authored_track = false;
         for group in &world.groups {
-            let own = scene.objects.iter().find(|o| o.id() == group.object);
-            let own = own.map_or(Ok(None), |object| scene.shape_of(object, &BTreeMap::new()))?;
+            let own = if let Some(object) = object(group) {
+                let own = scene.shape_of(object, &BTreeMap::new())?;
+                if let Some((shape, values)) = &own {
+                    for (offset, knob) in shape.values.iter().enumerate() {
+                        if let Ok(name) = Name::new(&format!("{}.{}", object.name, knob.name)) {
+                            has_authored_track |= scene.tracks.contains_key(&name);
+                            bindings.push((defaults.len() + offset, name));
+                        }
+                    }
+                    defaults.extend_from_slice(values);
+                }
+                own
+            } else {
+                None
+            };
             if let Some((shape, _)) = &own
                 && !kinds.contains_key(&shape.name)
             {
@@ -1164,6 +1193,9 @@ impl Geometry {
             }
             named.push(own);
         }
+        // Preserve the authored-track gate. Once enabled, the sample can also
+        // supply performed values for any of the named shapes.
+        let form_tracks = has_authored_track.then_some(FormTracks { defaults, bindings });
         let form = |own: &Option<(rendom_kit::Shape, Vec<f32>)>| -> Option<usize> {
             let (shape, _) = own.as_ref()?;
             kinds.keys().position(|name| *name == shape.name)
@@ -1212,7 +1244,6 @@ impl Geometry {
             let place = |name| models_by_name.iter().position(|known| *known == name);
             of.iter().filter_map(place).collect()
         };
-        let object = |group: &parts::Group| scene.objects.iter().find(|o| o.id() == group.object);
         let of: Vec<_> = world
             .groups
             .iter()
@@ -1242,16 +1273,23 @@ impl Geometry {
             })
             .collect();
         let mut skinned = Vec::new();
-        let mut foliage_groups = Vec::new();
+        let performed: BTreeSet<_> = film.rows.into_iter().flat_map(|rows| rows.shots.values())
+            .flat_map(|shot| shot.led_bodies()).map(Name::object_id).collect();
+        let mut deformed_groups: Vec<_> = world.groups.iter()
+            .map(|group| performed.contains(&group.object)).collect();
+        let mut model_objects = BTreeMap::new();
+        for object in scene.model_objects() {
+            model_objects.entry(object.id()).or_insert(object);
+        }
         let mut retarget_source_digests = BTreeSet::new();
         for (group_index, (((rest, group), of), form)) in
             rest.iter().copied().zip(&world.groups).zip(&of).zip(forms).enumerate()
         {
-            let parent = group.hanging.and_then(|id| scene.objects.iter().find(|object| object.id() == id));
+            let parent = group.hanging.and_then(object_at);
             let object = if parent.is_some() {
-                scene.model_objects().find(|o| o.id() == group.object)
+                model_objects.get(&group.object).copied()
             } else {
-                scene.objects.iter().find(|o| o.id() == group.object)
+                object(group)
             };
             let look = object.and_then(|object| scene.looks.get(&object.look));
             let copies = group.copies.then(|| Copies {
@@ -1356,7 +1394,7 @@ impl Geometry {
                     });
                 } else {
                     if m_arc.foliage.is_some() && parent.is_none() {
-                        foliage_groups.push(group_index);
+                        deformed_groups[group_index] = true;
                     }
                     if hang.is_some() {
                         return Err(Error::new(
@@ -1580,6 +1618,9 @@ impl Geometry {
                 weight: link.weight,
             });
         }
+        for index in skinned.iter().filter_map(|actor| actor.group_index) {
+            deformed_groups[index] = true;
+        }
         let foliage_wind = if own.has_foliage_meshes() {
             film.wind_field()?
         } else {
@@ -1591,7 +1632,8 @@ impl Geometry {
             skinned,
             links,
             foliage_wind,
-            foliage_groups,
+            deformed_groups,
+            form_tracks,
             loaded_meshes: meshes,
             retarget_source_digests,
             cloth_history: cache.as_ref().map(|c| Arc::clone(&c.cloth)).unwrap_or_default(),
@@ -1648,24 +1690,16 @@ impl Geometry {
         Some(buffer.clone())
     }
 
-    /// The values of all named shapes at a moment, in the order of the groups. Empty when no track belongs to one; with a
-    /// track they are given at every moment, or those of the moment before would stay.
-    fn form_values(&self, moment: &Moment) -> Result<Vec<f32>, Error> {
-        let (scene, state) = (moment.film.scene, moment.state);
-        let mut all = Vec::new();
-        let mut moved = false;
-        for group in &self.groups {
-            let object = scene.objects.iter().find(|o| o.id() == group.object);
-            let Some(object) = object else { continue };
-            let Some((shape, now)) = scene.shape_of(object, &state.values)? else {
-                continue;
-            };
-            let track = |knob: &Knob| format!("{}.{}", object.name, knob.name);
-            let known = |name: String| scene.tracks.keys().any(|track| track.as_str() == name);
-            moved |= shape.values.iter().map(track).any(known);
-            all.extend(now);
+    /// Resample track values without looking up objects or rebuilding the shape layout.
+    fn form_values(&self, state: &FrameState) -> Option<Vec<f32>> {
+        let tracks = self.form_tracks.as_ref()?;
+        let mut values = tracks.defaults.clone();
+        for (index, name) in &tracks.bindings {
+            if let Some(value) = state.values.get(name) {
+                values[*index] = *value;
+            }
         }
-        Ok(if moved { all } else { Vec::new() })
+        Some(values)
     }
 
     fn now(&self) -> &Now {
@@ -1785,15 +1819,9 @@ impl parts::Geometry for Geometry {
         open: Tick,
         close: Tick,
     ) -> Result<(), Error> {
-        let performed: BTreeSet<_> = film.rows.into_iter().flat_map(|rows| rows.shots.values())
-            .flat_map(|shot| shot.led_bodies())
-            .map(Name::object_id)
-            .collect();
         let groups = self.groups.iter().enumerate();
         let landed = groups.map(|(gi, group)| {
-            let is_skinned = self.skinned.iter().any(|actor| actor.group_index == Some(gi))
-                || self.foliage_groups.contains(&gi);
-            if group.changes_after(open) || is_skinned || performed.contains(&group.object) {
+            if group.changes_after(open) || self.deformed_groups[gi] {
                 return Ok(0);
             }
             // Fast path for static copy/piece tables (e.g. 50k trees + 1M grass with no motion graph):
@@ -1824,9 +1852,9 @@ impl parts::Geometry for Geometry {
             values: self.numbers.as_ref().map(|numbers| upload(passes, "values", &numbers(moment.state, None))),
             lean: pieces.values.iter().find(|value| value.name.as_str() == "lean" && value.kind == Kind::Vec3).map(|value| value.buffer),
         };
-        let forms = self.form_values(moment)?;
+        let forms = self.form_values(moment.state);
         let now = self.now.as_mut().expect("begin comes before the samples");
-        if !forms.is_empty() {
+        if let Some(forms) = forms {
             now.form_values(upload(passes, "values of shapes", &forms));
         }
         self.hanging_lights.clear();

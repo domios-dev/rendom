@@ -422,6 +422,77 @@ void main(uint3 id : SV_DispatchThreadID)
 "#.to_owned())
 }
 
+/// Expands one authored pose per copy group against the already resident rest rows.
+pub fn copy_group_poses() -> ShaderSource {
+    source(r#"
+import piece;
+
+struct GroupPose
+{
+    float3 place;
+    uint endRow;
+    float3 scale;
+    uint pad0;
+    float3 restPlace;
+    uint pad1;
+    float4 turn;
+    float4 inverseRestTurn;
+    float4 deltaTurn;
+};
+
+ConstantBuffer<uint4> tileCount;
+StructuredBuffer<uint2> tiles;
+StructuredBuffer<GroupPose> groups;
+StructuredBuffer<PieceRest> rest;
+RWStructuredBuffer<PieceNow> now;
+
+// Match the operation order of the scalar pose path in rendom_core::math.
+float3 poseCross(float3 a, float3 b)
+{
+    precise float3 result = float3(a.y * b.z - a.z * b.y,
+                                   a.z * b.x - a.x * b.z,
+                                   a.x * b.y - a.y * b.x);
+    return result;
+}
+
+float3 poseRotate(float4 turn, float3 v)
+{
+    precise float3 t = poseCross(turn.xyz, v) * 2.0;
+    precise float3 result = (v + t * turn.w) + poseCross(turn.xyz, t);
+    return result;
+}
+
+float4 poseTurnAfter(float4 a, float4 b)
+{
+    precise float4 result = float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+    return result;
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint tileIndex = id.x / 256;
+    if (tileIndex >= tileCount.x) return;
+    uint2 tile = tiles[tileIndex];
+    GroupPose pose = groups[tile.x];
+    uint row = tile.y + id.x % 256;
+    if (row >= pose.endRow) return;
+
+    PieceRest piece = rest[row];
+    precise float3 offset = piece.rest_place - pose.restPlace;
+    precise float3 scaled = poseRotate(pose.inverseRestTurn, offset) * pose.scale;
+    precise float3 place = pose.place + poseRotate(pose.turn, scaled);
+    precise float3 size = piece.full_size * pose.scale;
+    PieceNow result = { place, row, poseTurnAfter(pose.deltaTurn, piece.rest_turn), size, 0 };
+    now[row] = result;
+}
+"#.to_owned())
+}
+
 /// The finished text as a shader that seems to lie with the operators of the engine, so they are found beside it.
 fn source(text: String) -> ShaderSource {
     let name = Digest::of(text.as_bytes()).0[..6]

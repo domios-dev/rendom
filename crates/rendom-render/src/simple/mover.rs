@@ -39,28 +39,32 @@ struct Keyed {
 
 struct KeyedPieces {
     object: rendom_scene::Object,
+    object_index: usize,
     first: u32,
     rest: Vec<PieceRest>,
 }
 
 impl KeyedPieces {
-    fn append(
-        &self,
-        output: &mut Vec<PieceNow>,
-        moment: &Moment<'_>,
-        tick: Tick,
-    ) -> Result<bool, Error> {
-        let pose = match moment.state.object(self.object.name.as_str()) {
-            Some(object) => object.pose.base,
-            None => moment.film.pose_at(&self.object, tick)?.base,
-        };
-        let Some(pose) = pose else { return Ok(false) };
+    fn pose(&self, moment: &Moment<'_>, tick: Tick) -> Result<Option<rendom_scene::Base>, Error> {
+        let state = moment.state.objects.get(self.object_index);
+        let state = state.filter(|state| state.name == self.object.name)
+            .or_else(|| moment.state.object(self.object.name.as_str()));
+        match state {
+            Some(object) => Ok(object.pose.base),
+            None => Ok(moment.film.pose_at(&self.object, tick)?.base),
+        }
+    }
 
+    fn rest_inverse(&self) -> [f32; 4] {
+        let [x, y, z, w] = self.object.turn();
+        [-x, -y, -z, w]
+    }
+
+    fn append(&self, output: &mut Vec<PieceNow>, pose: rendom_scene::Base) {
         let rest_at = self.object.at;
         let rest_turn = self.object.turn();
         let new_turn = pose.turn;
-        let rest_turn_inv = [-rest_turn[0], -rest_turn[1], -rest_turn[2], rest_turn[3]];
-        let delta_turn = turn_after(new_turn, rest_turn_inv);
+        let delta_turn = turn_after(new_turn, self.rest_inverse());
         output.extend(self.rest.iter().enumerate().map(|(idx, piece)| {
             let local = rotate_back(rest_turn, sub(piece.rest_place, rest_at));
             let scaled = [
@@ -80,7 +84,6 @@ impl KeyedPieces {
                 at_rest: 0,
             }
         }));
-        Ok(true)
     }
 }
 
@@ -115,14 +118,15 @@ pub fn movers(
         .iter()
         .filter(|group| group.hanging.is_none())
         .collect();
-    movers_for(shaders, groups, film)
+    let movers = movers_for(shaders, groups, film)?;
+    Ok(movers.into_iter().map(|mover| Box::new(mover) as Box<dyn Mover>).collect())
 }
 
 fn movers_for(
     shaders: &mut Shaders,
     groups: Vec<&Group>,
     film: Film<'_>,
-) -> Result<Vec<Box<dyn Mover>>, Error> {
+) -> Result<Vec<Object>, Error> {
     let air = if film.scene.wind.is_some()
         && groups
             .iter()
@@ -155,7 +159,7 @@ fn movers_for(
 
     prepared
         .into_iter()
-        .map(|p| Ok(Box::new(finish_object(shaders, p, &stored_src)?) as Box<dyn Mover>))
+        .map(|p| finish_object(shaders, p, &stored_src))
         .collect()
 }
 
@@ -163,13 +167,16 @@ fn movers_for(
 pub(crate) struct FastMovers {
     template: Option<Buffer>,
     keyed: Option<KeyedBatch>,
-    others: Vec<Box<dyn Mover>>,
+    copies: Option<CopyPoseBatch>,
+    others: Vec<Object>,
     has_hanging: bool,
 }
 
 impl FastMovers {
     pub(crate) fn new(shaders: &mut Shaders, world: &World, film: Film<'_>) -> Result<Self, Error> {
-        let objects: HashMap<_, _> = film.scene.objects.iter().map(|o| (o.id(), o)).collect();
+        let objects: HashMap<_, _> = film.scene.objects.iter().enumerate()
+            .map(|(index, object)| (object.id(), (index, object)))
+            .collect();
         let earliest_tick = film.time.rate.frame_to_tick(0);
         let mut initial = None;
         let mut keyed = Vec::new();
@@ -180,11 +187,12 @@ impl FastMovers {
                 has_hanging = true;
                 continue;
             }
-            let Some(&object) = objects.get(&group.object) else {
+            let Some(&(object_index, object)) = objects.get(&group.object) else {
                 others.push(group);
                 continue;
             };
-            if !group.graph.nodes.is_empty()
+            if (group.copies && group.keyed)
+                || !group.graph.nodes.is_empty()
                 || !group.changes.is_empty()
                 || group.stored.is_some()
                 || group.still.is_some()
@@ -197,6 +205,7 @@ impl FastMovers {
                 // World::for_film asks Film::can_lead, which includes performed base rows.
                 keyed.push(KeyedPieces {
                     object: object.clone(),
+                    object_index,
                     first: group.first,
                     rest: group.table.pieces(group.object)?,
                 });
@@ -229,14 +238,15 @@ impl FastMovers {
                 kernel: shaders.kernel(&card::piece_pose_scatter())?,
             })
         };
-        let others = movers_for(shaders, others, film)?;
-        Ok(Self { template, keyed, others, has_hanging })
+        let (copies, others) = CopyPoseBatch::split(shaders, others, film)?;
+        Ok(Self { template, keyed, copies, others, has_hanging })
     }
 
     pub(crate) fn now(&self, passes: &mut Passes, label: &str, rows: u32) -> BufferId {
         let template = self.template.as_ref().map(|template| passes.buffer(template));
         if let Some(template) = template
             && self.keyed.is_none()
+            && self.copies.is_none()
             && self.others.is_empty()
             && !self.has_hanging
         {
@@ -264,6 +274,120 @@ impl FastMovers {
         for mover in &self.others {
             mover.record(passes, pieces, moment)?;
         }
+        if let Some(copies) = &mut self.copies {
+            copies.record(passes, pieces, moment)?;
+        }
+        Ok(())
+    }
+}
+
+/// One pose shared by a whole group. Its rest rows already live on the card.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit, Zeroable)]
+struct CopyGroupPose {
+    place: [f32; 3],
+    end_row: u32,
+    scale: [f32; 3],
+    _pad0: u32,
+    rest_place: [f32; 3],
+    _pad1: u32,
+    turn: [f32; 4],
+    inverse_rest_turn: [f32; 4],
+    delta_turn: [f32; 4],
+}
+
+impl CopyGroupPose {
+    fn new(group: &KeyedPieces, pose: rendom_scene::Base) -> Self {
+        let inverse_rest_turn = group.rest_inverse();
+        Self {
+            place: pose.place,
+            end_row: group.first + group.rest.len() as u32,
+            scale: pose.scale,
+            _pad0: 0,
+            rest_place: group.object.at,
+            _pad1: 0,
+            turn: pose.turn,
+            inverse_rest_turn,
+            delta_turn: turn_after(pose.turn, inverse_rest_turn),
+        }
+    }
+}
+
+const COPY_POSE_TILE: u32 = 256;
+
+struct CopyPoseBatch {
+    movers: Vec<Object>,
+    tiles: Buffer,
+    tile_count: u32,
+    poses: Vec<CopyGroupPose>,
+    kernel: Kernel,
+}
+
+impl CopyPoseBatch {
+    fn split(
+        shaders: &mut Shaders,
+        groups: Vec<&Group>,
+        film: Film<'_>,
+    ) -> Result<(Option<Self>, Vec<Object>), Error> {
+        let movers = movers_for(shaders, groups.clone(), film)?;
+        let uses_batch = |(group, mover): &(&Group, &Object)| group.copies && mover.keyed.is_some();
+        let count = groups.iter().copied().zip(&movers)
+            .filter(uses_batch)
+            .map(|(group, _)| group.table.rows().div_ceil(COPY_POSE_TILE as usize))
+            .sum::<usize>();
+        // Vulkan guarantees this many groups in X. Enormous batches retain the per-group path.
+        if count == 0 || count > 65_535 {
+            return Ok((None, movers));
+        }
+
+        let mut batched = Vec::new();
+        let mut points = Vec::with_capacity(count);
+        let mut individual = Vec::new();
+        for (group, mover) in groups.into_iter().zip(movers) {
+            if uses_batch(&(group, &mover)) {
+                let group_index = batched.len() as u32;
+                let end = group.first + group.table.rows() as u32;
+                points.extend((group.first..end).step_by(COPY_POSE_TILE as usize)
+                    .map(|row| [group_index, row]));
+                batched.push(mover);
+            } else {
+                individual.push(mover);
+            }
+        }
+        let batch = Self {
+            poses: Vec::with_capacity(batched.len()),
+            movers: batched,
+            tiles: shaders.gpu().upload("keyed copy pose tiles", &points).map_err(of_card)?,
+            tile_count: points.len() as u32,
+            kernel: shaders.kernel(&card::copy_group_poses())?,
+        };
+        Ok((Some(batch), individual))
+    }
+
+    fn record(
+        &mut self,
+        passes: &mut Passes,
+        pieces: Pieces<'_>,
+        moment: &Moment<'_>,
+    ) -> Result<(), Error> {
+        self.poses.clear();
+        for mover in &self.movers {
+            // An unposed group records its original mover instead. Zero endRow keeps
+            // the copy expansion out of that group's rows.
+            let mut pose = CopyGroupPose::zeroed();
+            mover.record_moment(passes, pieces, moment, Some(&mut pose))?;
+            self.poses.push(pose);
+        }
+        let poses = upload(passes, "keyed copy group poses", &self.poses);
+        let tiles = passes.buffer(&self.tiles);
+        passes
+            .pass("keyed copy groups", &self.kernel)
+            .constants("tileCount", &[self.tile_count, 0, 0, 0])
+            .read("tiles", tiles)
+            .read("groups", poses)
+            .read("rest", pieces.rest)
+            .update("now", pieces.now)
+            .threads([self.tile_count * COPY_POSE_TILE, 1, 1]);
         Ok(())
     }
 }
@@ -284,7 +408,9 @@ impl KeyedBatch {
         self.scratch.clear();
         let tick = Tick(i64::from(moment.tick));
         for group in &self.pieces {
-            if !group.append(&mut self.scratch, moment, tick)? {
+            if let Some(pose) = group.pose(moment, tick)? {
+                group.append(&mut self.scratch, pose);
+            } else {
                 // In a shot without a base pose, the empty graph still evaluates birth.
                 self.scratch.extend(group.rest.iter().enumerate().map(|(offset, rest)| {
                     let mut piece = rest.resting(group.first + offset as u32);
@@ -315,7 +441,7 @@ struct PreparedObject {
     first: u32,
     still: Option<Tick>,
     sim_info: Option<(Tick, Arc<dyn Stored>, Table, Graph, Vec<PieceRest>)>,
-    keyed_info: Option<(rendom_scene::Object, Vec<PieceRest>)>,
+    keyed_info: Option<KeyedPieces>,
     numbers: Option<Numbers>,
     need_stored: bool,
 }
@@ -371,9 +497,15 @@ fn prepare_object(
         .scene
         .objects
         .iter()
-        .find(|o| o.id() == group.object && film.can_lead(o))
+        .enumerate()
+        .find(|(_, o)| o.id() == group.object && film.can_lead(o))
     {
-        Some(obj) => Some((obj.clone(), group.table.pieces(group.object)?)),
+        Some((object_index, object)) => Some(KeyedPieces {
+            object: object.clone(),
+            object_index,
+            first: group.first,
+            rest: group.table.pieces(group.object)?,
+        }),
         None => None,
     };
     let need_stored = sim_info.is_some() || keyed_info.is_some();
@@ -407,8 +539,8 @@ fn finish_object(
         None => None,
     };
     let keyed = match p.keyed_info {
-        Some((object, rest)) => Some(Keyed {
-            pieces: KeyedPieces { object, first: p.first, rest },
+        Some(pieces) => Some(Keyed {
+            pieces,
             kernel: shaders.kernel(stored_src)?,
         }),
         None => None,
@@ -427,6 +559,18 @@ fn finish_object(
 
 impl Mover for Object {
     fn record(&self, passes: &mut Passes, pieces: Pieces, moment: &Moment) -> Result<(), Error> {
+        self.record_moment(passes, pieces, moment, None)
+    }
+}
+
+impl Object {
+    fn record_moment(
+        &self,
+        passes: &mut Passes,
+        pieces: Pieces<'_>,
+        moment: &Moment<'_>,
+        copy_pose: Option<&mut CopyGroupPose>,
+    ) -> Result<(), Error> {
         let ours = |port: &Port| {
             let mut all = pieces.values.iter();
             let found = all.find(|value| value.name == port.name && value.kind == port.kind);
@@ -463,8 +607,13 @@ impl Mover for Object {
             if !values.is_empty() {
                 move_rows(passes, true)?;
             }
-            let mut now = Vec::new();
-            if keyed.pieces.append(&mut now, moment, tick)? {
+            if let Some(pose) = keyed.pieces.pose(moment, tick)? {
+                if let Some(copy_pose) = copy_pose {
+                    *copy_pose = CopyGroupPose::new(&keyed.pieces, pose);
+                    return Ok(());
+                }
+                let mut now = Vec::new();
+                keyed.pieces.append(&mut now, pose);
                 let from = upload(passes, "keyed pieces", &now);
                 let params = Params {
                     first: self.first,
