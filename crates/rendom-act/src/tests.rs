@@ -2019,7 +2019,7 @@ fn flat_traveller_rig(extra_objects: Vec<Value>) -> (Draft, crate::WalkProfile) 
 fn saved_footstep_state_ignores_start_world_changes() {
     let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
     let run_walk = |start_draft: &Draft,
-                    reopen_draft: Option<&Draft>,
+                    reopen_draft: Option<(&Draft, usize)>,
                     profile: &crate::WalkProfile|
      -> Vec<crate::StepPose> {
         let bodies_of = |d: &Draft| {
@@ -2040,22 +2040,24 @@ fn saved_footstep_state_ignores_start_world_changes() {
         let (plan, mut state) = profile
             .prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &w0)
             .unwrap();
-        let reopen = reopen_draft.unwrap_or(start_draft);
+        let (reopen, switch_after) = reopen_draft.unwrap_or((start_draft, usize::MAX));
         let solid2 = rendom_solid::Solid::prepare_draft(reopen).unwrap();
         let bodies2 = bodies_of(reopen);
-        let w2 = solid2.at_draft(reopen, &bodies2).unwrap();
+        let world2 = |_: Tick| solid2.at_draft(reopen, &bodies2);
+        let w2 = world2(Tick(0)).unwrap();
         let (plan2, _) = profile
             .prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &w2)
             .unwrap();
         let mut out = Vec::new();
         let mut step_n = 0;
         loop {
-            let p = if reopen_draft.is_some() && step_n > 0 {
-                &plan2
+            let use_reopen = reopen_draft.is_some() && step_n >= switch_after;
+            let step = if use_reopen {
+                plan2.step(&mut state, snap, world2).unwrap()
             } else {
-                &plan
+                plan.step(&mut state, snap, world).unwrap()
             };
-            let Some(step) = p.step(&mut state, snap, world).unwrap() else {
+            let Some(step) = step else {
                 break;
             };
             if reopen_draft.is_some() {
@@ -2080,23 +2082,25 @@ fn saved_footstep_state_ignores_start_world_changes() {
     let (clean, profile) = flat_traveller_rig(vec![]);
     let baseline = run_walk(&clean, None, &profile);
 
-    // A 10 cm plate placed at the start after step 0 must not alter any resumed row.
+    // Once the actor has cleared the start area, a 10 cm plate placed behind them
+    // must not alter any resumed row even when querying the changed world.
     let (with_plate, _) = flat_traveller_rig(vec![json!({
         "name": "plate", "class": "free", "size_reason": "probe",
         "at": [0.0, 0.0, 0.05], "size": [0.8, 0.8, 0.1],
         "look": "dark_floor", "build": {"kind": "solid"}
     })]);
-    let resumed_plate = run_walk(&clean, Some(&with_plate), &profile);
+    let resumed_plate = run_walk(&clean, Some((&with_plate, 3)), &profile);
     assert_eq!(baseline, resumed_plate, "plate at start changed resumed rows");
 
-    // A cart placed beside the start after step 0 must not alter any resumed row.
+    // A cart placed beside the start after step 0 must not alter any resumed row
+    // even when querying the changed world.
     for y in [0.72_f32, -0.72] {
         let (with_cart, _) = flat_traveller_rig(vec![json!({
             "name": "cart", "class": "free", "size_reason": "probe",
             "at": [0.0, y, 1.0], "size": [0.6, 0.1, 1.2],
             "look": "dark_floor", "build": {"kind": "solid"}
         })]);
-        let resumed_cart = run_walk(&clean, Some(&with_cart), &profile);
+        let resumed_cart = run_walk(&clean, Some((&with_cart, 1)), &profile);
         assert_eq!(baseline, resumed_cart, "cart at y={y} changed resumed rows");
     }
 }
@@ -2195,11 +2199,29 @@ fn changing_goal_from_a_moving_pose_is_continuous() {
         1.0 / (now.tick - prev.tick).seconds() as f32,
     );
     let p = now.base.place;
+    let custom_knobs = crate::WalkKnobs {
+        crouch: Some(0.03),
+        turn_rate: 22.0,
+        body_lead: 18.0,
+        reaim_limit: 0.45,
+        toe_clearance: 0.025,
+        ..Default::default()
+    };
     let redirect = crate::WalkPath::new(now.tick, &[p, [p[0] + 2.0, 1.0, p[2]]], 1.2).unwrap();
     let (new_plan, mut new_state) = profile
-        .prepare_steps_from_pose(&redirect, now, velocity, actor.body(), actor.id(), &w0)
+        .prepare_steps_from_pose(
+            &redirect,
+            now,
+            velocity,
+            actor.body(),
+            actor.id(),
+            &w0,
+            custom_knobs,
+        )
         .unwrap();
+    assert_eq!(new_state.knobs(), custom_knobs);
     let first_step = new_plan.step(&mut new_state, snap, world).unwrap().unwrap();
+    assert_eq!(new_state.knobs(), custom_knobs);
     let next = &first_step.poses[0];
     assert!(
         next.base.clips[1].weight > 0.9,
@@ -2254,12 +2276,9 @@ fn direct_step_input_walks_turns_and_stops_without_a_route() {
     for (delta, dir, stride, cadence, stop) in commands {
         let prev_feet = state.feet_direction();
         let input = crate::StepInput {
-            start_place: state.place(),
-            end_place: rendom_core::math::add(state.place(), delta),
-            start_direction: state.body_direction(),
-            end_direction: dir,
-            start_speed: state.speed(),
-            end_speed: if stop { 0.0 } else { stride * cadence },
+            place: rendom_core::math::add(state.place(), delta),
+            direction: dir,
+            speed: if stop { 0.0 } else { stride * cadence },
             stride,
             cadence,
             stop,
@@ -2307,12 +2326,9 @@ fn swing_reaim_succeeds_before_sixty_percent_and_locks_after() {
         .start_standing(Tick(0), base, actor.body(), actor.id(), &w0)
         .unwrap();
     let first = crate::StepInput {
-        start_place: state.place(),
-        end_place: [0.35, 0.0, base.place[2]],
-        start_direction: state.body_direction(),
-        end_direction: [1.0, 0.0, 0.0],
-        start_speed: 0.0,
-        end_speed: 0.8,
+        place: [0.35, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
         stride: 0.45,
         cadence: 1.8,
         stop: false,
@@ -2321,12 +2337,9 @@ fn swing_reaim_succeeds_before_sixty_percent_and_locks_after() {
 
     let before = state.clone();
     let straight = crate::StepInput {
-        start_place: before.place(),
-        end_place: [before.place()[0] + 0.45, 0.0, base.place[2]],
-        start_direction: before.body_direction(),
-        end_direction: [1.0, 0.0, 0.0],
-        start_speed: before.speed(),
-        end_speed: 0.8,
+        place: [before.place()[0] + 0.45, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
         stride: 0.45,
         cadence: 1.8,
         stop: false,
@@ -2340,8 +2353,8 @@ fn swing_reaim_succeeds_before_sixty_percent_and_locks_after() {
     assert!(!step.can_reaim_at(late));
 
     let shifted = crate::StepInput {
-        end_place: [before.place()[0] + 0.42, 0.16, base.place[2]],
-        end_direction: [0.94, 0.34, 0.0],
+        place: [before.place()[0] + 0.42, 0.16, base.place[2]],
+        direction: [0.94, 0.34, 0.0],
         ..straight
     };
     let (reaimed_state, reaimed) = profile
@@ -2467,4 +2480,516 @@ fn walk_knobs_shape_scene_walks_and_reject_invalid_values() {
         let err = Scene::read("scene.json", &bad.to_string()).unwrap_err();
         assert_eq!(err.code, "act.bad_walk", "knob {key} should refuse");
     }
+}
+
+#[test]
+fn direct_and_resumed_steps_refuse_missing_standing_support() {
+    let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
+    // Floor split into two separate slabs: slab A at x in [-1, 0.55], slab B at x in [0.55, 6].
+    let make_rig = |keep_slab_a: bool| {
+        let (mut raw, folder) = traveller_walk_scene();
+        raw["shots"][0]["to"] = json!(15.0);
+        raw["objects"].as_array_mut().unwrap().truncate(1);
+        if keep_slab_a {
+            raw["objects"].as_array_mut().unwrap().push(json!({
+                "name": "slab_a", "class": "stage", "size": [1.55, 10.0, 0.2],
+                "at": [-0.225, 0.0, -0.1], "look": "dark_floor", "build": {"kind": "solid"}
+            }));
+        }
+        raw["objects"].as_array_mut().unwrap().push(json!({
+            "name": "slab_b", "class": "stage", "size": [6.0, 10.0, 0.2],
+            "at": [3.55, 0.0, -0.1], "look": "dark_floor", "build": {"kind": "solid"}
+        }));
+        let draft = traveller_walk_draft(&raw, &folder);
+        let actor = draft.scene().object("body").unwrap();
+        let body = draft.body_at(actor, &draft.time().strikes, Tick(0), None).unwrap();
+        let profile = crate::WalkProfile::from_mesh(
+            rendom_mesh::Mesh::read(&folder.join("traveller_far.glb")).unwrap(),
+            body.space().unwrap(),
+            ["foot_l", "foot_r"].map(|s| Name::new(s).unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        (draft, profile)
+    };
+    let bodies_of = |d: &Draft| {
+        d.scene()
+            .objects
+            .iter()
+            .map(|o| d.body_at(o, &d.time().strikes, Tick(0), None).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let (full_draft, profile) = make_rig(true);
+    let (missing_draft, _) = make_rig(false);
+    let solid_full = rendom_solid::Solid::prepare_draft(&full_draft).unwrap();
+    let solid_missing = rendom_solid::Solid::prepare_draft(&missing_draft).unwrap();
+    let b_full = bodies_of(&full_draft);
+    let b_missing = bodies_of(&missing_draft);
+    let actor = full_draft.scene().object("body").unwrap();
+    let base = b_full[0].pose.base.unwrap();
+    let w_full = solid_full.at_draft(&full_draft, &b_full).unwrap();
+
+    let mut state = profile
+        .start_standing(Tick(0), base, actor.body(), actor.id(), &w_full)
+        .unwrap();
+    // Step 0 lands foot_1 on slab_b (x ~ 0.65), while standing foot_0 remains on slab_a (x ~ 0.0).
+    let step0 = crate::StepInput {
+        place: [0.30, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    // Direct step: removing slab_a under the standing foot must be refused with act.moving_support.
+    let err = profile
+        .step(&mut state, step0, snap, |_| {
+            solid_missing.at_draft(&missing_draft, &b_missing)
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "act.moving_support");
+
+    // Resumed StepPlan::step: removing the standing slab after save/reload must also refuse.
+    let pts = [[0.0, 0.0, base.place[2]], [3.0, 0.0, base.place[2]]];
+    let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &pts, 0.8).unwrap();
+    let (plan, saved) = profile
+        .prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &w_full)
+        .unwrap();
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    let mut resumed: crate::FootstepState = serde_json::from_slice(&bytes).unwrap();
+    let err = plan
+        .step(&mut resumed, snap, |_| {
+            solid_missing.at_draft(&missing_draft, &b_missing)
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "act.moving_support");
+
+    // Resumed StepPlan::step: a plate rising into the standing sole must refuse with act.support_intrusion.
+    let (intruded, _) = flat_traveller_rig(vec![json!({
+        "name": "plate", "class": "free", "size_reason": "probe",
+        "at": [0.0, 0.0, 0.05], "size": [0.8, 0.8, 0.1],
+        "look": "dark_floor", "build": {"kind": "solid"}
+    })]);
+    let solid_in = rendom_solid::Solid::prepare_draft(&intruded).unwrap();
+    let b_in = bodies_of(&intruded);
+    let (clean, clean_profile) = flat_traveller_rig(vec![]);
+    let solid_c = rendom_solid::Solid::prepare_draft(&clean).unwrap();
+    let b_c = bodies_of(&clean);
+    let w_c = solid_c.at_draft(&clean, &b_c).unwrap();
+    let clean_actor = clean.scene().object("body").unwrap();
+    let clean_base = b_c[0].pose.base.unwrap();
+    let (clean_plan, clean_saved) = clean_profile
+        .prepare_steps(&walk, Tick(0), clean_base, clean_actor.body(), clean_actor.id(), &w_c)
+        .unwrap();
+    let mut clean_resumed: crate::FootstepState =
+        serde_json::from_slice(&serde_json::to_vec(&clean_saved).unwrap()).unwrap();
+    let err = clean_plan
+        .step(&mut clean_resumed, snap, |_| solid_in.at_draft(&intruded, &b_in))
+        .unwrap_err();
+    assert_eq!(err.code, "act.support_intrusion");
+}
+
+#[test]
+fn mid_swing_checkpoint_round_trips_redirects_and_matches_live_steering() {
+    let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
+    let (draft, profile) = flat_traveller_rig(vec![]);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies: Vec<_> = draft
+        .scene()
+        .objects
+        .iter()
+        .map(|o| draft.body_at(o, &draft.time().strikes, Tick(0), None).unwrap())
+        .collect();
+    let base = bodies[0].pose.base.unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let world = |_: Tick| solid.at_draft(&draft, &bodies);
+    let w0 = world(Tick(0)).unwrap();
+
+    let custom_knobs = crate::WalkKnobs {
+        crouch: Some(0.03),
+        turn_rate: 25.0,
+        body_lead: 20.0,
+        reaim_limit: 0.60,
+        toe_clearance: 0.022,
+        ..Default::default()
+    };
+
+    let mut live_state = profile
+        .start_standing_with_knobs(Tick(0), base, actor.body(), actor.id(), &w0, custom_knobs)
+        .unwrap();
+    let step0_in = crate::StepInput {
+        place: [0.30, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    profile.step(&mut live_state, step0_in, snap, world).unwrap();
+
+    let before = live_state.clone();
+    let step1_in = crate::StepInput {
+        place: [before.place()[0] + 0.44, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    let step1 = profile.step(&mut live_state, step1_in, snap, world).unwrap();
+    let at30 = snap(
+        step1.lift_off()
+            + Tick(((step1.touchdown() - step1.lift_off()).0 as f32 * 0.30) as i64),
+    );
+    let redirect_in = crate::StepInput {
+        place: [before.place()[0] + 0.46, 0.16, base.place[2]],
+        direction: [0.94, 0.34, 0.0],
+        ..step1_in
+    };
+
+    // Uninterrupted live steering path.
+    let (mut live_after, live_reaimed) = profile
+        .reaim_step(&before, &step1, at30, redirect_in, snap, world)
+        .unwrap()
+        .expect("live re-aim at 30% must succeed");
+    assert_eq!(live_after.knobs(), custom_knobs);
+    let mut live_rows: Vec<crate::StepPose> = live_reaimed
+        .poses
+        .iter()
+        .filter(|p| p.tick > at30)
+        .cloned()
+        .collect();
+    let follow_up = [
+        crate::StepInput {
+            place: [live_after.place()[0] + 0.44, live_after.place()[1] + 0.14, base.place[2]],
+            direction: [0.95, 0.31, 0.0],
+            speed: 0.0,
+            stride: 0.45,
+            cadence: 1.8,
+            stop: true,
+        },
+        crate::StepInput {
+            place: [live_after.place()[0] + 0.44, live_after.place()[1] + 0.14, base.place[2]],
+            direction: [0.95, 0.31, 0.0],
+            speed: 0.0,
+            stride: 0.45,
+            cadence: 1.8,
+            stop: true,
+        },
+    ];
+    for cmd in follow_up {
+        let s = profile.step(&mut live_after, cmd, snap, world).unwrap();
+        live_rows.extend(s.poses);
+    }
+    live_rows.extend(profile.finish(&mut live_after));
+
+    // Checkpointed path: save at 30%, reload, redirect, save again, reload, continue.
+    let cp = crate::WalkCheckpoint {
+        before,
+        active: step1,
+        at: at30,
+        after: live_state,
+    };
+    assert!(cp.can_reaim());
+    let cp_loaded: crate::WalkCheckpoint =
+        serde_json::from_slice(&serde_json::to_vec(&cp).unwrap()).unwrap();
+    let cp_redirected = profile
+        .reaim_checkpoint(&cp_loaded, redirect_in, snap, world)
+        .unwrap()
+        .expect("checkpoint re-aim at 30% must succeed");
+    let mut cp_reloaded: crate::WalkCheckpoint =
+        serde_json::from_slice(&serde_json::to_vec(&cp_redirected).unwrap()).unwrap();
+    assert_eq!(cp_reloaded.after.knobs(), custom_knobs);
+    let mut saved_rows = cp_reloaded.remaining_poses();
+    for cmd in follow_up {
+        let s = profile
+            .step(&mut cp_reloaded.after, cmd, snap, world)
+            .unwrap();
+        saved_rows.extend(s.poses);
+    }
+    saved_rows.extend(profile.finish(&mut cp_reloaded.after));
+
+    assert_eq!(saved_rows.len(), live_rows.len());
+    assert_eq!(saved_rows, live_rows);
+}
+
+#[test]
+fn double_swing_reaim_preserves_phase_ankle_position_and_angular_speed() {
+    use rendom_core::math::sub;
+    let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
+    let (draft, profile) = flat_traveller_rig(vec![]);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies: Vec<_> = draft
+        .scene()
+        .objects
+        .iter()
+        .map(|o| draft.body_at(o, &draft.time().strikes, Tick(0), None).unwrap())
+        .collect();
+    let base = bodies[0].pose.base.unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let world = |_: Tick| solid.at_draft(&draft, &bodies);
+    let w0 = world(Tick(0)).unwrap();
+
+    let mut state = profile
+        .start_standing(Tick(0), base, actor.body(), actor.id(), &w0)
+        .unwrap();
+    let first = crate::StepInput {
+        place: [0.25, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    profile.step(&mut state, first, snap, world).unwrap();
+
+    let before = state.clone();
+    let initial = crate::StepInput {
+        place: [before.place()[0] + 0.38, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    let step0 = profile.step(&mut state, initial, snap, world).unwrap();
+    let t1 = snap(
+        step0.lift_off()
+            + Tick(((step0.touchdown() - step0.lift_off()).0 as f32 * 0.25) as i64),
+    );
+    // First redirect extends the target farther forward and sideways, extending touchdown.
+    let target1 = crate::StepInput {
+        place: [before.place()[0] + 0.52, 0.14, base.place[2]],
+        direction: [0.95, 0.30, 0.0],
+        ..initial
+    };
+    let (_, step1) = profile
+        .reaim_step(&before, &step0, t1, target1, snap, world)
+        .unwrap()
+        .expect("first redirect at 25% must succeed");
+    let t2 = snap(
+        step1.lift_off()
+            + Tick(((step1.touchdown() - step1.lift_off()).0 as f32 * 0.45) as i64),
+    );
+    let target2 = crate::StepInput {
+        place: [before.place()[0] + 0.48, -0.08, base.place[2]],
+        direction: [0.97, -0.22, 0.0],
+        ..initial
+    };
+    let (_, step2) = profile
+        .reaim_step(&before, &step1, t2, target2, snap, world)
+        .unwrap()
+        .expect("second redirect at 45% must succeed");
+
+    // Check foot linear speed and angular speed across every consecutive row (including both splices).
+    let foot_idx = (step2.foot() - 1) as usize;
+    for pair in step2.poses.windows(2) {
+        let dt = (pair[1].tick - pair[0].tick).seconds() as f32;
+        let a = &pair[0].goals[foot_idx];
+        let b = &pair[1].goals[foot_idx];
+        let lin_speed = crate::walk::length(sub(b.target, a.target)) / dt;
+        assert!(
+            lin_speed < 5.0,
+            "foot linear jump {lin_speed:.2} m/s at {:.4}s (splices {:.4}s, {:.4}s)",
+            pair[1].tick.seconds(),
+            t1.seconds(),
+            t2.seconds()
+        );
+        let qa = a.turn.unwrap();
+        let qb = b.turn.unwrap();
+        let d = (0..4).map(|k| qa[k] * qb[k]).sum::<f32>().abs().min(1.0);
+        let ang_speed = 2.0 * d.acos() / dt;
+        assert!(
+            ang_speed < 12.0,
+            "foot angular jump {ang_speed:.2} rad/s at {:.4}s (splices {:.4}s, {:.4}s)",
+            pair[1].tick.seconds(),
+            t1.seconds(),
+            t2.seconds()
+        );
+    }
+}
+
+#[test]
+fn reaim_refuses_ticks_outside_active_swing_even_at_full_limit() {
+    let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
+    let (draft, profile) = flat_traveller_rig(vec![]);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies: Vec<_> = draft
+        .scene()
+        .objects
+        .iter()
+        .map(|o| draft.body_at(o, &draft.time().strikes, Tick(0), None).unwrap())
+        .collect();
+    let base = bodies[0].pose.base.unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let world = |_: Tick| solid.at_draft(&draft, &bodies);
+    let w0 = world(Tick(0)).unwrap();
+
+    let mut state = profile
+        .start_standing(Tick(0), base, actor.body(), actor.id(), &w0)
+        .unwrap();
+    state
+        .set_knobs(crate::WalkKnobs {
+            reaim_limit: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let before = state.clone();
+    let input = crate::StepInput {
+        place: [0.25, 0.0, base.place[2]],
+        direction: [1.0, 0.0, 0.0],
+        speed: 0.8,
+        stride: 0.45,
+        cadence: 1.8,
+        stop: false,
+    };
+    let step = profile.step(&mut state, input, snap, world).unwrap();
+    for outside in [
+        step.lift_off() - rendom_scene::ROW_STEP,
+        step.touchdown(),
+        step.touchdown() + rendom_scene::ROW_STEP,
+    ] {
+        assert!(
+            !step.can_reaim_at(outside),
+            "tick {} outside active swing [{}, {}) must not be re-aimable",
+            outside.0,
+            step.lift_off().0,
+            step.touchdown().0
+        );
+        let err = profile
+            .reaim_step(&before, &step, outside, input, snap, world)
+            .unwrap_err();
+        assert_eq!(err.code, "act.outside_swing");
+    }
+}
+
+#[test]
+fn walk_knobs_refuse_beyond_effective_limits_and_lift_toe_clearance() {
+    let (mut base_raw, folder) = traveller_walk_scene();
+    base_raw["shots"][0]["to"] = json!(15.0);
+    base_raw["objects"].as_array_mut().unwrap().truncate(2);
+    base_raw["objects"][1]["size"] = json!([20, 20, 0.2]);
+    base_raw["acts"][0]["to"] = json!([3.0, 0.0, 0.9835]);
+    base_raw["acts"][0]["pace"] = json!(0.8);
+
+    // Cadence 0.1 must be refused (not silently clamped to 0.4).
+    let mut slow_cadence = base_raw.clone();
+    slow_cadence["acts"][0]["cadence"] = json!(0.1);
+    let err = Scene::read("scene.json", &slow_cadence.to_string()).unwrap_err();
+    assert_eq!(err.code, "act.bad_walk");
+
+    // Crouch 0.40 exceeds 0.25 * body_scale (~0.25 m) and must be refused with the limit named.
+    let mut deep_crouch = base_raw.clone();
+    deep_crouch["acts"][0]["crouch"] = json!(0.40);
+    let err = walk_rows(&deep_crouch, &folder).unwrap_err();
+    assert_eq!(err.code, "act.bad_walk");
+    assert!(
+        err.message.contains("limit"),
+        "missing effective limit in error: {}",
+        err.message
+    );
+
+    // Direct StepInput and live StepPlan::step refuse out-of-range stride/cadence/crouch
+    // and honor mid-walk state.set_knobs() updates.
+    let snap = |t: Tick| Tick(((t.0 + 200) / 400) * 400);
+    let (draft, profile) = flat_traveller_rig(vec![]);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let bodies: Vec<_> = draft
+        .scene()
+        .objects
+        .iter()
+        .map(|o| draft.body_at(o, &draft.time().strikes, Tick(0), None).unwrap())
+        .collect();
+    let base = bodies[0].pose.base.unwrap();
+    let actor = draft.scene().object("body").unwrap();
+    let world = |_: Tick| solid.at_draft(&draft, &bodies);
+    let w0 = world(Tick(0)).unwrap();
+    let mut state = profile
+        .start_standing(Tick(0), base, actor.body(), actor.id(), &w0)
+        .unwrap();
+    let err = profile
+        .step(
+            &mut state,
+            crate::StepInput {
+                place: [0.3, 0.0, base.place[2]],
+                direction: [1.0, 0.0, 0.0],
+                speed: 0.8,
+                stride: profile.max_stride() + 0.20,
+                cadence: 1.5,
+                stop: false,
+            },
+            snap,
+            world,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "act.bad_walk");
+    let err = profile
+        .step(
+            &mut state,
+            crate::StepInput {
+                place: [0.3, 0.0, base.place[2]],
+                direction: [1.0, 0.0, 0.0],
+                speed: 0.8,
+                stride: 0.45,
+                cadence: 0.2,
+                stop: false,
+            },
+            snap,
+            world,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "act.bad_walk");
+    let err = profile
+        .step(
+            &mut state,
+            crate::StepInput {
+                place: [0.3, 0.0, base.place[2]],
+                direction: [1.0, 0.0, 0.0],
+                speed: 0.8,
+                stride: 0.45,
+                cadence: profile.max_cadence() + 0.5,
+                stop: false,
+            },
+            snap,
+            world,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "act.pace_too_fast");
+
+    // Changing knobs on FootstepState immediately changes StepPlan's next step.
+    let pts = [[0.0, 0.0, base.place[2]], [4.0, 0.0, base.place[2]]];
+    let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &pts, 0.8).unwrap();
+    let (plan, mut plan_state) = profile
+        .prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &w0)
+        .unwrap();
+    plan_state
+        .set_knobs(crate::WalkKnobs {
+            stride: Some(0.36),
+            cadence: Some(2.0),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = plan.step(&mut plan_state, snap, world).unwrap().unwrap();
+    assert!((plan_state.stride() - 0.36).abs() < 1e-4);
+    assert!((plan_state.cadence() - 2.0).abs() < 1e-4);
+
+    // Toe clearance measurably lifts the swinging foot over a raised step.
+    let (mut step_raw, folder) = traveller_walk_scene();
+    step_raw["acts"][0]["toe_clearance"] = json!(0.008);
+    let (low_poses, _) = walk_rows(&step_raw, &folder).unwrap();
+    step_raw["acts"][0]["toe_clearance"] = json!(0.045);
+    let (high_poses, _) = walk_rows(&step_raw, &folder).unwrap();
+    let max_foot_z = |poses: &[rendom_scene::Pose]| {
+        poses
+            .iter()
+            .flat_map(|p| p.goals.iter().map(|g| g.target[2]))
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(
+        max_foot_z(&high_poses) - max_foot_z(&low_poses) > 0.015,
+        "toe_clearance did not raise swing apex: low {:.4} vs high {:.4}",
+        max_foot_z(&low_poses),
+        max_foot_z(&high_poses)
+    );
 }

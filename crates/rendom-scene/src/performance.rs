@@ -49,6 +49,7 @@ impl<'de> Deserialize<'de> for Act {
     }
 }
 
+pub const MIN_CADENCE: f32 = 0.4;
 pub const DEFAULT_TURN_RATE_DEG: f32 = 30.0;
 pub const DEFAULT_BODY_LEAD_DEG: f32 = 30.0;
 pub const DEFAULT_REAIM_LIMIT: f32 = 0.60;
@@ -108,11 +109,11 @@ impl WalkKnobs {
             ));
         }
         if let Some(cadence) = self.cadence
-            && (!cadence.is_finite() || cadence <= 0.0)
+            && (!cadence.is_finite() || cadence < MIN_CADENCE)
         {
             return Err(bad(
-                format!("cadence {cadence} must be positive"),
-                "give a positive cadence in steps per second or omit it",
+                format!("cadence {cadence} must be at least {MIN_CADENCE} steps/s"),
+                "give a cadence of at least 0.4 steps per second or omit it",
             ));
         }
         if let Some(crouch) = self.crouch

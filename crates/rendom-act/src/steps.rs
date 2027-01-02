@@ -1,14 +1,14 @@
 //! Incremental footstep planner and checkpoint state shared by film and game.
 
 use crate::feet::{
-    EDGE_STEP, FootStep, Footwork, MAX_CADENCE, Plant, StepSegment, WEIGHT_SHIFT_SECONDS, Walker,
+    EDGE_STEP, FootStep, Footwork, Plant, StepSegment, WEIGHT_SHIFT_SECONDS, Walker,
 };
 use crate::order::refused;
 use crate::pelvis::HeightState;
 use crate::shoe::Shoe;
 use crate::swing::{
-    Clearance, SwingCurve, TurnBlend, heading, horizontal_unit, landing_contact, lift_shape,
-    rotate_horizontal, signed_yaw_delta, sole_samples, stance_contact,
+    Clearance, SwingCurve, SwingSplice, TurnBlend, check_plant_support, heading, horizontal_unit,
+    landing_contact, lift_shape, rotate_horizontal, signed_yaw_delta, sole_samples, stance_contact,
 };
 use crate::walk::{ACCEL_SECONDS, Walk, length};
 use rendom_core::math::{
@@ -16,30 +16,27 @@ use rendom_core::math::{
 };
 use rendom_core::{Error, ObjectId, Tick};
 use rendom_mesh::{mesh_to_world_point, world_to_mesh_point};
-use rendom_scene::{Base, LimbGoal, ROW_STEP, WalkKnobs};
+use rendom_scene::{Base, LimbGoal, MIN_CADENCE, ROW_STEP, WalkKnobs};
 use rendom_solid::{Capsule, Here, Touch};
 use serde::{Deserialize, Serialize};
-
-/// Maximum heading change for the feet in a single step (30 degrees).
-pub const MAX_FOOT_TURN_PER_STEP: f32 = std::f32::consts::FRAC_PI_6;
-/// Maximum angle by which the body facing may lead the feet (30 degrees).
-pub const MAX_BODY_LEAD_RAD: f32 = std::f32::consts::FRAC_PI_6;
-/// Fraction of a swing during which the landing target may still be re-aimed.
-pub const REAIM_CUTOFF: f32 = 0.60;
 
 const MAX_BODY_TURN_PER_STEP: f32 = std::f32::consts::FRAC_PI_4;
 const TURN_ENTER_RAD: f32 = 50.0 * std::f32::consts::PI / 180.0;
 const TURN_EXIT_RAD: f32 = 20.0 * std::f32::consts::PI / 180.0;
 
+fn turn_thresholds(turn_rate_deg: f32) -> (f32, f32, f32) {
+    let max_foot_turn = turn_rate_deg.to_radians();
+    let turn_enter = (max_foot_turn * 1.65).min(TURN_ENTER_RAD.max(max_foot_turn * 1.1));
+    let turn_exit = (max_foot_turn * 0.67).min(TURN_EXIT_RAD);
+    (max_foot_turn, turn_enter, turn_exit)
+}
+
 /// Steering input for a single planned step, built from a film route or a game stick.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StepInput {
-    pub start_place: Vec3,
-    pub end_place: Vec3,
-    pub start_direction: Vec3,
-    pub end_direction: Vec3,
-    pub start_speed: f32,
-    pub end_speed: f32,
+    pub place: Vec3,
+    pub direction: Vec3,
+    pub speed: f32,
     pub stride: f32,
     pub cadence: f32,
     pub stop: bool,
@@ -142,8 +139,6 @@ pub struct StepPlan<'a> {
     profile: &'a Walker,
     path: &'a Walk,
     pace: f32,
-    stride: f32,
-    cadence: f32,
 }
 
 /// One pose on the 120 Hz clock, ready to apply to the actor's skeleton.
@@ -155,14 +150,49 @@ pub struct StepPose {
 }
 
 /// One planned swing and the poses up to its touchdown.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalkStep {
     contact: PlannedContact,
-    segment: StepSegment,
+    segments: Vec<StepSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefix_heights: Vec<(Tick, HeightState)>,
     reaim_limit: f32,
     #[serde(skip)]
     height: Vec<(Tick, f32, [f32; 2])>,
     pub poses: Vec<StepPose>,
+}
+
+/// Complete serializable mid-swing checkpoint: the saved state before the active
+/// swing, the active swing, the saved tick inside that swing, and the state at
+/// touchdown if no redirect happens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalkCheckpoint {
+    pub before: FootstepState,
+    pub active: WalkStep,
+    pub at: Tick,
+    pub after: FootstepState,
+}
+
+impl WalkCheckpoint {
+    /// Tick at which this checkpoint was saved.
+    pub fn tick(&self) -> Tick {
+        self.at
+    }
+
+    /// Whether the active swing may still be re-aimed at this checkpoint's tick.
+    pub fn can_reaim(&self) -> bool {
+        self.active.can_reaim_at(self.at)
+    }
+
+    /// Poses strictly after `self.at` through the active swing's touchdown.
+    pub fn remaining_poses(&self) -> Vec<StepPose> {
+        self.active
+            .poses
+            .iter()
+            .filter(|pose| pose.tick > self.at)
+            .cloned()
+            .collect()
+    }
 }
 
 impl WalkStep {
@@ -202,22 +232,30 @@ impl WalkStep {
     pub fn progress_at(&self, tick: Tick) -> f32 {
         let lift = self.contact.step.lift;
         let land = self.contact.step.land;
-        if tick <= lift {
-            0.0
-        } else if tick >= land {
-            1.0
-        } else {
-            (tick - lift).0 as f32 / (land - lift).0.max(1) as f32
-        }
+        self.contact.step.swing.as_ref().map_or_else(
+            || {
+                if tick <= lift {
+                    0.0
+                } else if tick >= land {
+                    1.0
+                } else {
+                    (tick - lift).0 as f32 / (land - lift).0.max(1) as f32
+                }
+            },
+            |curve| curve.phase_at(lift, land, tick),
+        )
     }
 
-    /// Whether this swing may still be re-aimed at `tick` (at or before `reaim_limit`).
+    /// Whether this swing may still be re-aimed at `tick`: strictly inside the
+    /// active swing `[lift_off, touchdown)` and at or before `reaim_limit`.
     pub fn can_reaim_at(&self, tick: Tick) -> bool {
-        self.progress_at(tick) <= self.reaim_limit
+        tick >= self.contact.step.lift
+            && tick < self.contact.step.land
+            && self.progress_at(tick) <= self.reaim_limit
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PlannedContact {
     step: FootStep,
     side: usize,
@@ -266,6 +304,27 @@ impl Walker {
         actor: ObjectId,
         initial_world: &Here<'_>,
     ) -> Result<FootstepState, Error> {
+        self.start_standing_with_knobs(
+            starts,
+            base,
+            size,
+            actor,
+            initial_world,
+            WalkKnobs::default(),
+        )
+    }
+
+    /// Initializes a saved footstep state from a standing pose with explicit walk knobs.
+    pub fn start_standing_with_knobs(
+        &self,
+        starts: Tick,
+        base: Base,
+        size: Vec3,
+        actor: ObjectId,
+        initial_world: &Here<'_>,
+        knobs: WalkKnobs,
+    ) -> Result<FootstepState, Error> {
+        self.validate_knobs(knobs)?;
         let body_scale = self.body_scale();
         let query_scale = body_scale.max(0.5);
         let initial_surface = add(base.place, [0.0, 0.0, -0.5 * size[2]]);
@@ -385,8 +444,72 @@ impl Walker {
             stopped: false,
             turning_in_place: false,
             route_distance: 0.0,
-            knobs: WalkKnobs::default(),
+            knobs,
         })
+    }
+
+    /// Validates and updates the walk knobs stored on a saved footstep state.
+    pub fn set_knobs(&self, state: &mut FootstepState, knobs: WalkKnobs) -> Result<(), Error> {
+        self.validate_knobs(knobs)?;
+        state.knobs = knobs;
+        Ok(())
+    }
+
+    /// Validates a direct steering input against this rig's effective limits.
+    pub fn validate_input(&self, input: StepInput) -> Result<(), Error> {
+        if !input.place.iter().all(|v| v.is_finite())
+            || !input.direction.iter().all(|v| v.is_finite())
+            || !input.speed.is_finite()
+            || !input.stride.is_finite()
+            || !input.cadence.is_finite()
+        {
+            return Err(refused(
+                "act.bad_walk",
+                "step input values must be finite",
+                "pass finite place, direction, speed, stride and cadence",
+            ));
+        }
+        if input.speed < 0.0 {
+            return Err(refused(
+                "act.bad_walk",
+                format!("step speed {:.3} m/s cannot be negative", input.speed),
+                "pass a non-negative speed",
+            ));
+        }
+        if input.stride <= 0.0 || input.stride > self.max_stride * 1.0001 {
+            return Err(refused(
+                "act.bad_walk",
+                format!(
+                    "stride {:.3} m must be within (0, {:.3}] m for this rig",
+                    input.stride,
+                    (self.max_stride * 1000.0).floor() / 1000.0
+                ),
+                "pass a positive stride within leg reach",
+            ));
+        }
+        let cadence_limit = self.max_cadence();
+        if input.cadence < MIN_CADENCE {
+            return Err(refused(
+                "act.bad_walk",
+                format!(
+                    "cadence {:.3} steps/s is below the minimum {:.3} steps/s",
+                    input.cadence, MIN_CADENCE
+                ),
+                "raise cadence to at least 0.4 steps/s",
+            ));
+        }
+        if input.cadence > cadence_limit * 1.0001 {
+            return Err(refused(
+                "act.pace_too_fast",
+                format!(
+                    "cadence {:.3} steps/s exceeds this rig's limit {:.3} steps/s",
+                    input.cadence,
+                    (cadence_limit * 1000.0).floor() / 1000.0
+                ),
+                "lower cadence to within this rig's limit",
+            ));
+        }
+        Ok(())
     }
 
     /// Initializes a saved footstep state from an in-motion `StepPose` with no
@@ -398,7 +521,9 @@ impl Walker {
         size: Vec3,
         actor: ObjectId,
         world: &Here<'_>,
+        knobs: WalkKnobs,
     ) -> Result<FootstepState, Error> {
+        self.validate_knobs(knobs)?;
         let base = pose.base;
         let starts = pose.tick;
         let body_scale = self.body_scale();
@@ -522,8 +647,12 @@ impl Walker {
                 self.mesh_size,
             )[2];
         let pace = speed.max(self.speed);
-        let stride = self.preferred_stride(pace);
-        let cadence = (pace / stride.max(1e-4)).clamp(0.5, self.phase_step.recip().max(MAX_CADENCE));
+        let stride = knobs
+            .stride
+            .unwrap_or_else(|| self.preferred_stride(pace));
+        let cadence = knobs.cadence.unwrap_or_else(|| {
+            (pace / stride.max(1e-4)).clamp(MIN_CADENCE, self.max_cadence())
+        });
         let height = HeightState {
             tick: starts,
             forward: 0.0,
@@ -565,7 +694,7 @@ impl Walker {
             stopped: false,
             turning_in_place: false,
             route_distance: 0.0,
-            knobs: WalkKnobs::default(),
+            knobs,
         })
     }
 
@@ -585,7 +714,15 @@ impl Walker {
             ));
         }
         let mut candidate = state.clone();
-        let step = self.plan_single_step(&mut candidate, input, &snap_contact, &mut world, true)?;
+        let default_label = |id: ObjectId| format!("support {}", id.0);
+        let step = self.plan_single_step(
+            &mut candidate,
+            input,
+            &snap_contact,
+            &default_label,
+            &mut world,
+            true,
+        )?;
         if step.swing_speed_ratio() > 1.0 {
             return Err(refused(
                 "act.swing_speed",
@@ -604,8 +741,38 @@ impl Walker {
         Ok(step)
     }
 
-    /// Re-aims an in-flight swing at `at` if its progress is at or before 60% (`REAIM_CUTOFF`).
-    /// Returns `Ok(None)` when past 60% (the landing is fixed; apply `input` on the next step).
+    /// Re-aims a saved mid-swing checkpoint in place, returning an updated
+    /// serializable checkpoint if the swing is still within `reaim_limit`.
+    pub fn reaim_checkpoint<'solid>(
+        &self,
+        checkpoint: &WalkCheckpoint,
+        input: StepInput,
+        snap_contact: impl Fn(Tick) -> Tick,
+        world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
+    ) -> Result<Option<WalkCheckpoint>, Error> {
+        let Some((after, active)) = self.reaim_step(
+            &checkpoint.before,
+            &checkpoint.active,
+            checkpoint.at,
+            input,
+            snap_contact,
+            world,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WalkCheckpoint {
+            before: checkpoint.before.clone(),
+            active,
+            at: checkpoint.at,
+            after,
+        }))
+    }
+
+    /// Re-aims an in-flight swing at `at` if `at` is inside `[lift_off, touchdown)`
+    /// and its swing phase is at or before `before.knobs.reaim_limit`.
+    /// Returns `Ok(None)` when past `reaim_limit` (the landing is fixed; apply `input`
+    /// on the next step), and refuses ticks outside `[lift_off, touchdown)`.
     pub fn reaim_step<'solid>(
         &self,
         before: &FootstepState,
@@ -622,33 +789,85 @@ impl Walker {
                 "start a new walk from the actor's current stance",
             ));
         }
+        self.validate_knobs(before.knobs)?;
+        self.validate_input(input)?;
+        if at < current.lift_off() || at >= current.touchdown() {
+            return Err(refused(
+                "act.outside_swing",
+                format!(
+                    "tick {:.4} s is outside the active swing [{:.4} s, {:.4} s)",
+                    at.seconds(),
+                    current.lift_off().seconds(),
+                    current.touchdown().seconds()
+                ),
+                "re-aim only while the foot is in flight between lift-off and touchdown",
+            ));
+        }
         let u = current.progress_at(at);
         if u > before.knobs.reaim_limit {
             return Ok(None);
         }
         let foot = current.contact.side;
         let orig_step = &current.contact.step;
-        let Some(orig_curve) = orig_step.swing else {
+        let Some(orig_curve) = orig_step.swing.as_ref() else {
             return Ok(None);
         };
-        // Reproduce exact height state at `at` from `before` + `current.segment`.
+        let clamp_at = at.clamp(before.tick(), orig_step.land);
+
+        // Reproduce exact height state at `clamp_at` from `before` (or from the
+        // latest saved splice checkpoint <= `clamp_at`) + `current.segments`.
         let mut prefix_state = before.clone();
         let mut prefix_window = self.footwork_from_state(before);
         prefix_window.legs[foot].1.push(orig_step.clone());
-        let clamp_at = at.clamp(before.tick(), orig_step.land);
-        if clamp_at > before.tick() || prefix_state.height.vertical.is_none() {
-            let _ = prefix_window.height_through(
-                &current.segment,
-                before.entry,
-                &mut prefix_state.height,
-                clamp_at,
-                before.uneven,
-                false,
-            );
+        let mut prefix_segments = Vec::new();
+        let mut prefix_heights = Vec::new();
+        let mut active_seg = *current.segments.last().unwrap();
+        let saved_idx = current
+            .prefix_heights
+            .iter()
+            .rposition(|(t, _)| *t <= clamp_at);
+        let start_seg = if let Some(idx) = saved_idx {
+            let (saved_tick, saved_h) = current.prefix_heights[idx].clone();
+            prefix_state.height = saved_h;
+            prefix_heights.extend_from_slice(&current.prefix_heights[..=idx]);
+            // Keep all segments before the saved splice intact.
+            let seg_idx = current
+                .segments
+                .iter()
+                .position(|s| s.start_tick == saved_tick)
+                .unwrap_or(0);
+            prefix_segments.extend_from_slice(&current.segments[..seg_idx]);
+            seg_idx
+        } else {
+            0
+        };
+        for i in start_seg..current.segments.len() {
+            let seg = current.segments[i];
+            let handoff = current
+                .segments
+                .get(i + 1)
+                .map_or(seg.end_tick, |next| next.start_tick);
+            let seg_end = handoff.min(clamp_at);
+            if seg_end > prefix_state.tick() || prefix_state.height.vertical.is_none() {
+                let _ = prefix_window.height_through(
+                    &seg,
+                    before.entry,
+                    &mut prefix_state.height,
+                    seg_end,
+                    before.uneven,
+                    false,
+                );
+            }
+            prefix_segments.push(seg);
+            active_seg = seg;
+            if handoff >= clamp_at {
+                break;
+            }
         }
-        let motion_at = current.segment.motion(clamp_at);
-        let phase_at = current.segment.phase_at(clamp_at, motion_at);
-        let weight_at = current.segment.walk_weight_at(clamp_at, motion_at);
+        let motion_at = active_seg.motion(clamp_at);
+        let phase_at = active_seg.phase_at(clamp_at, motion_at);
+        let weight_at = active_seg.walk_weight_at(clamp_at, motion_at);
+        let height_at_splice = prefix_state.height.clone();
 
         // Enforce per-step turn limits relative to `before.feet_direction` and `motion_at.direction`.
         let mut steered = self.resolve_steering(before, input);
@@ -673,6 +892,15 @@ impl Walker {
         let new_land = snap_contact(clamp_at + Tick::from_seconds(remaining_dur))
             .max(snap_contact(clamp_at + ROW_STEP));
         let landing_world = world(new_land)?;
+        if let Some(fault) = check_plant_support(
+            &landing_world,
+            before.actor,
+            &before.contacts[1 - foot].at,
+            new_land,
+            |id| format!("support {}", id.0),
+        )? {
+            return Err(fault);
+        }
         let previous_step = &before.contacts[foot];
         let standing_z = before.contacts[1 - foot].at.sole[2];
         let reach_share = if steered.terminal || steered.turning {
@@ -702,34 +930,47 @@ impl Walker {
         }
         let shoe = &self.shoes[foot];
         let ratio: Vec3 = std::array::from_fn(|axis| before.size[axis] / self.mesh_size[axis]);
-        let orig_into = landing_contact(shoe, ratio, &orig_step.at, orig_step.terminal);
+        let (start_ankle, start_turn, start_basis) = orig_curve.at_tick(
+            shoe,
+            orig_step.lift,
+            orig_step.land,
+            clamp_at,
+            orig_step.clearance,
+        );
         let new_into = landing_contact(shoe, ratio, &new_at, steered.terminal);
-        let curve = orig_curve.with_reaim(u, orig_into, new_into, new_at.basis);
-        let mut clearance = self.solve_clearance(
+        let mut curve = orig_curve.clone();
+        let mut splice = SwingSplice {
+            from_tick: clamp_at,
+            to_tick: new_land,
+            prev_to_tick: orig_step.land,
+            from_u: u,
+            start_ankle,
+            start_turn,
+            start_basis,
+            end_ankle: new_into.0,
+            end_turn: new_into.1,
+            end_basis: new_at.basis,
+            extra_clearance: Clearance::default(),
+        };
+        splice.extra_clearance = self.solve_splice_clearance(
             foot,
             before.size,
             before.actor,
             before.initial_ground,
             before.knobs.toe_clearance,
             &curve,
+            &splice,
             &previous_step.at,
             &new_at,
             steered.next_body_dir,
-            standing_z,
             &landing_world,
         )?;
-        clearance.arc = clearance.arc.max(orig_step.clearance.arc);
-        clearance.edge = clearance.edge.max(orig_step.clearance.edge);
-        clearance.lip = clearance.lip.max(orig_step.clearance.lip);
+        curve.push_splice(splice);
 
-        let from = stance_contact(shoe, ratio, previous_step, orig_step.lift);
-        let speed_ratio = self.measure_swing_speed(
+        let speed_ratio = self.measure_splice_swing_speed(
             foot,
-            from.0,
             &curve,
-            clearance,
-            orig_step.lift,
-            new_land,
+            &splice,
             capture_swing,
             steered.cadence_scale,
             steered.swing_stride_scale,
@@ -747,7 +988,7 @@ impl Walker {
             land: new_land,
             lift: orig_step.lift,
             at: new_at,
-            clearance,
+            clearance: orig_step.clearance,
             strength: (steered.end_speed.max(steered.start_speed) / self.speed).clamp(0.12, 1.0),
             roll_until: new_land + Tick::from_seconds(f64::from(stance)),
             terminal: steered.terminal,
@@ -795,6 +1036,7 @@ impl Walker {
         );
 
         let mut new_state = prefix_state;
+        new_state.knobs = before.knobs;
         new_state.contacts[foot] = new_foot_step.clone();
         new_state.step_index = before.step_index + 1;
         new_state.next_foot = 1 - foot;
@@ -863,6 +1105,10 @@ impl Walker {
         let mut height = prefix_window.height;
         height.extend(post_window.height);
 
+        prefix_segments.push(post_segment);
+        prefix_heights.retain(|(t, _)| *t < clamp_at);
+        prefix_heights.push((clamp_at, height_at_splice));
+
         Ok(Some((
             new_state,
             WalkStep {
@@ -872,7 +1118,8 @@ impl Walker {
                     speed_ratio,
                     body_speed_ratio,
                 },
-                segment: post_segment,
+                segments: prefix_segments,
+                prefix_heights,
                 reaim_limit: before.knobs.reaim_limit,
                 height,
                 poses,
@@ -953,22 +1200,22 @@ impl Walker {
                 "split the walk",
             ));
         }
-        let mut state = self.start_standing(starts, base, size, actor, initial_world)?;
+        let mut state =
+            self.start_standing_with_knobs(starts, base, size, actor, initial_world, knobs)?;
         state.stride = stride;
         state.cadence = cadence;
         state.peak_speed = pace.max(self.speed);
-        state.knobs = knobs;
         let plan = StepPlan {
             profile: self,
             path: walk,
             pace,
-            stride,
-            cadence,
         };
         Ok((plan, state))
     }
 
-    /// Prepares a film route adapter starting smoothly from an in-motion `StepPose`.
+    /// Prepares a film route adapter starting smoothly from an in-motion `StepPose`
+    /// while preserving explicit walk knobs.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_steps_from_pose<'a>(
         &'a self,
         walk: &'a Walk,
@@ -977,6 +1224,7 @@ impl Walker {
         size: Vec3,
         actor: ObjectId,
         world: &Here<'_>,
+        knobs: WalkKnobs,
     ) -> Result<(StepPlan<'a>, FootstepState), Error> {
         let distance = walk.total_distance();
         let pace = walk.peak_speed().max(length([velocity[0], velocity[1], 0.0]));
@@ -991,8 +1239,8 @@ impl Walker {
                 "lower the requested pace",
             ));
         }
-        let (stride, cadence) = self.stride_and_cadence(pace, distance);
-        let mut state = self.start_from_pose(pose, velocity, size, actor, world)?;
+        let (stride, cadence) = self.stride_and_cadence_with_knobs(pace, distance, knobs)?;
+        let mut state = self.start_from_pose(pose, velocity, size, actor, world, knobs)?;
         state.stride = stride;
         state.cadence = cadence;
         state.peak_speed = pace.max(self.speed);
@@ -1000,8 +1248,6 @@ impl Walker {
             profile: self,
             path: walk,
             pace,
-            stride,
-            cadence,
         };
         Ok((plan, state))
     }
@@ -1016,13 +1262,14 @@ impl Walker {
         actor: ObjectId,
         knobs: WalkKnobs,
         snap_contact: impl Fn(Tick) -> Tick,
+        label: impl Fn(ObjectId) -> String,
         mut world: impl FnMut(Tick) -> Result<Here<'solid>, Error>,
     ) -> Result<Footwork, Error> {
         let initial_world = world(starts)?;
         let (plan, mut state) =
             self.prepare_steps_with_knobs(walk, starts, base, size, actor, &initial_world, knobs)?;
         let mut footwork = self.footwork_from_state(&state);
-        while let Some(step) = plan.advance(&mut state, &snap_contact, &mut world, false)? {
+        while let Some(step) = plan.advance(&mut state, &snap_contact, &label, &mut world, false)? {
             if state.step_index == 1 {
                 (footwork.first_lift, footwork.first_land) = state.first.unwrap();
             }
@@ -1031,7 +1278,7 @@ impl Walker {
                 .body_speed_ratio
                 .max(step.contact.body_speed_ratio);
             footwork.legs[step.contact.side].1.push(step.contact.step);
-            footwork.segments.push(step.segment);
+            footwork.segments.extend(step.segments);
             footwork.height.extend(step.height);
         }
         let (tail, tail_seg, _, tail_body_ratio) = self.settle_state(&mut state, false);
@@ -1376,19 +1623,18 @@ impl Walker {
     }
 
     fn resolve_steering(&self, state: &FootstepState, input: StepInput) -> ResolvedSteering {
-        let cadence_limit = self.phase_step.recip().max(MAX_CADENCE);
-        let stride = input.stride.clamp(1e-4, self.max_stride);
-        let cadence = input.cadence.clamp(0.4, cadence_limit);
-        let cadence_scale = (cadence * self.phase_step).clamp(1.0, (self.phase_step * cadence_limit).max(1.0));
+        let stride = input.stride;
+        let cadence = input.cadence;
+        let cadence_scale = (cadence * self.phase_step).max(1.0);
         let swing_stride_scale = (stride / self.captured_stride()).max(1.0);
         let start_place = state.place;
         let start_body_dir = state.body_direction;
         let start_speed = state.speed;
         let closing = input.stop && state.closing_pending;
 
-        let raw_disp = sub(input.end_place, start_place);
+        let raw_disp = sub(input.place, start_place);
         let raw_dist = length(raw_disp);
-        let mut desired_dir = horizontal_unit(input.end_direction);
+        let mut desired_dir = horizontal_unit(input.direction);
         if desired_dir == [0.0; 3] && raw_dist > 1e-4 {
             desired_dir = horizontal_unit(raw_disp);
         }
@@ -1396,10 +1642,8 @@ impl Walker {
             desired_dir = start_body_dir;
         }
 
-        let max_foot_turn = state.knobs.turn_rate.to_radians();
+        let (max_foot_turn, turn_enter, turn_exit) = turn_thresholds(state.knobs.turn_rate);
         let max_body_lead = state.knobs.body_lead.to_radians();
-        let turn_enter = (max_foot_turn * 1.65).min(TURN_ENTER_RAD.max(max_foot_turn * 1.1));
-        let turn_exit = (max_foot_turn * 0.67).min(TURN_EXIT_RAD);
         let delta_from_feet = signed_yaw_delta(state.feet_direction, desired_dir);
         let sharp_turn = !closing
             && (delta_from_feet.abs() > turn_enter
@@ -1407,7 +1651,7 @@ impl Walker {
                 || (raw_dist <= 1e-4 && delta_from_feet.abs() > 0.03 && !input.stop));
 
         let (turning, end_place, plant_place, stop_target, end_speed, stop) = if closing {
-            let target = state.stop_place.unwrap_or(input.end_place);
+            let target = state.stop_place.unwrap_or(input.place);
             (false, target, target, Some(target), 0.0, true)
         } else if sharp_turn {
             if start_speed > 0.15 {
@@ -1424,7 +1668,7 @@ impl Walker {
         } else if input.stop {
             // Plant the lead foot at the stop destination while gliding the body
             // to a half-stride behind it; the closing step glides the rest of the way.
-            let stop_at = input.end_place;
+            let stop_at = input.place;
             let trail = (0.5 * stride).min(0.5 * raw_dist);
             let dir = if raw_dist > 1e-5 {
                 raw_disp.map(|x| x / raw_dist)
@@ -1439,10 +1683,10 @@ impl Walker {
         } else {
             (
                 false,
-                input.end_place,
-                input.end_place,
+                input.place,
+                input.place,
                 None,
-                input.end_speed.max(0.0),
+                input.speed.max(0.0),
                 false,
             )
         };
@@ -1814,6 +2058,131 @@ impl Walker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn solve_splice_clearance(
+        &self,
+        foot: usize,
+        size: Vec3,
+        actor: ObjectId,
+        initial_ground: f32,
+        toe_clearance: f32,
+        curve: &SwingCurve,
+        splice: &SwingSplice,
+        previous: &Plant,
+        at: &Plant,
+        direction: Vec3,
+        landing_world: &Here<'_>,
+    ) -> Result<Clearance, Error> {
+        let shoe = &self.shoes[foot];
+        let ratio: Vec3 = std::array::from_fn(|axis| size[axis] / self.mesh_size[axis]);
+        let body_scale = self.body_scale();
+        let scaled_foot =
+            std::array::from_fn(|i| (shoe.idle.ball[i] - shoe.idle.heel[i]) * ratio[i]);
+        let foot_length = dot(self.rig.forward, scaled_foot).abs();
+        let radius = (size[2] * 0.020).clamp(0.025 * body_scale, 0.055 * body_scale);
+        let shoe_cap = Capsule {
+            radius,
+            height: 2.0 * radius,
+        };
+        let sole_offset = (at.ankle[2] - at.sole[2]).max(0.0);
+        let toe = |w: f32, raise: Clearance| {
+            let mut probe = *splice;
+            probe.extra_clearance = raise;
+            let (ankle, _, _) = curve.eval_splice(shoe, &probe, w);
+            add(
+                ankle,
+                [
+                    direction[0] * foot_length * 0.6,
+                    direction[1] * foot_length * 0.6,
+                    -sole_offset + 0.012 * body_scale,
+                ],
+            )
+        };
+        let mut extra = Clearance::default();
+        let query_scale = body_scale.max(0.5);
+        let margin = toe_clearance * body_scale.min(1.0);
+        for segment in 1..16 {
+            let w = segment as f32 / 16.0;
+            let pt = toe(w, Clearance::default());
+            if let Some(hit) = self.ground_at(
+                landing_world,
+                actor,
+                pt,
+                0.26 * query_scale,
+                0.06 * query_scale,
+            )? {
+                let needed = (hit.place[2] + margin - pt[2]).max(0.0) / lift_shape(w).max(0.18);
+                extra.arc = extra.arc.max(needed);
+            }
+        }
+        let lower = initial_ground.min(previous.sole[2]).min(at.sole[2]);
+        let raised: Vec<_> = landing_world
+            .bounds_above(lower + 0.01 * body_scale.min(1.0), actor)
+            .collect();
+        for segment in 2..=13 {
+            let w = segment as f32 / 16.0;
+            let v = (segment + 1) as f32 / 16.0;
+            if raised.is_empty()
+                && toe(w, extra)[2].min(toe(v, extra)[2]) > lower + 0.01 * body_scale.min(1.0)
+            {
+                continue;
+            }
+            while let Some(hit) = landing_world.sweep_ignoring(
+                shoe_cap,
+                toe(w, extra),
+                toe(v, extra),
+                actor,
+            )? {
+                extra.arc += 0.025 * body_scale;
+                if extra.at(0.5) > 0.18 * body_scale {
+                    return Err(refused(
+                        "act.swing_blocked",
+                        format!(
+                            "a shoe meets solid {} at {:?}",
+                            hit.touch.thing.0, hit.touch.place
+                        ),
+                        "use a shorter step or give a waypoint around the obstruction",
+                    ));
+                }
+            }
+        }
+        Ok(extra)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_splice_swing_speed(
+        &self,
+        foot: usize,
+        curve: &SwingCurve,
+        splice: &SwingSplice,
+        capture_swing: f32,
+        cadence_scale: f32,
+        swing_stride_scale: f32,
+    ) -> f32 {
+        let shoe = &self.shoes[foot];
+        let mut speed_ratio = 1.0_f32;
+        let dt = (splice.to_tick - splice.from_tick).seconds() as f32 / 64.0;
+        if dt > 0.0 && shoe.swing_peak > 0.0 {
+            let duty_scale = if swing_stride_scale > 1.0 {
+                capture_swing.max(1.0)
+            } else {
+                1.0
+            };
+            let swing_limit =
+                1.3 * shoe.swing_peak * cadence_scale * swing_stride_scale * duty_scale;
+            let mut last = splice.start_ankle;
+            for sample in 1..=64 {
+                let w = sample as f32 / 64.0;
+                let (here, _, _) = curve.eval_splice(shoe, splice, w);
+                let displacement = sub(here, last);
+                let speed = dot(displacement, displacement).sqrt() / dt;
+                speed_ratio = speed_ratio.max(speed / swing_limit);
+                last = here;
+            }
+        }
+        speed_ratio
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn recheck_closing_landing<'solid>(
         &self,
         state: &FootstepState,
@@ -1825,6 +2194,7 @@ impl Walker {
         clearance: Clearance,
         land: Tick,
         snap_contact: &impl Fn(Tick) -> Tick,
+        label: &impl Fn(ObjectId) -> String,
         world: &mut impl FnMut(Tick) -> Result<Here<'solid>, Error>,
     ) -> Result<Tick, Error> {
         let body_scale = self.body_scale();
@@ -1833,6 +2203,15 @@ impl Walker {
         let land = snap_contact(land + Tick::from_seconds(f64::from(extra)));
         if land != at.chosen_at {
             let touchdown_world = world(land)?;
+            if let Some(fault) = check_plant_support(
+                &touchdown_world,
+                state.actor,
+                &state.contacts[1 - foot].at,
+                land,
+                label,
+            )? {
+                return Err(fault);
+            }
             let touchdown = self.plant_at(
                 foot,
                 steered.plant_place,
@@ -1908,13 +2287,25 @@ impl Walker {
         state: &mut FootstepState,
         input: StepInput,
         snap_contact: &impl Fn(Tick) -> Tick,
+        label: &impl Fn(ObjectId) -> String,
         world: &mut impl FnMut(Tick) -> Result<Here<'solid>, Error>,
         poses: bool,
     ) -> Result<WalkStep, Error> {
+        self.validate_knobs(state.knobs)?;
+        self.validate_input(input)?;
         let steered = self.resolve_steering(state, input);
         let mut timing = self.step_timing(state, &steered, snap_contact);
         let foot = timing.foot;
         let landing_world = world(timing.land)?;
+        if let Some(fault) = check_plant_support(
+            &landing_world,
+            state.actor,
+            &state.contacts[1 - foot].at,
+            timing.land,
+            label,
+        )? {
+            return Err(fault);
+        }
         let at = self.select_plant(state, &steered, &mut timing, &landing_world)?;
         let previous_step = &state.contacts[foot];
         let previous = &previous_step.at;
@@ -1955,6 +2346,7 @@ impl Walker {
                 clearance,
                 timing.land,
                 snap_contact,
+                label,
                 world,
             )?;
         }
@@ -2075,7 +2467,8 @@ impl Walker {
                 speed_ratio,
                 body_speed_ratio,
             },
-            segment,
+            segments: vec![segment],
+            prefix_heights: Vec::new(),
             reaim_limit: state.knobs.reaim_limit,
             height: window.height,
             poses,
@@ -2084,70 +2477,65 @@ impl Walker {
 }
 
 impl StepPlan<'_> {
-    fn next_input(&self, state: &FootstepState) -> Option<(StepInput, f32)> {
+    fn next_input(&self, state: &FootstepState) -> Result<Option<(StepInput, f32)>, Error> {
         if state.stopped {
-            return None;
+            return Ok(None);
         }
         let total_distance = self.path.total_distance();
         if total_distance <= 1e-4 {
-            return None;
+            return Ok(None);
         }
+        let (stride, cadence) =
+            self.profile
+                .stride_and_cadence_with_knobs(self.pace, total_distance, state.knobs)?;
         if state.closing_pending {
             let stop_at = state.stop_place.unwrap_or(state.place);
-            return Some((
+            return Ok(Some((
                 StepInput {
-                    start_place: state.place,
-                    end_place: stop_at,
-                    start_direction: state.body_direction,
-                    end_direction: state.body_direction,
-                    start_speed: state.speed,
-                    end_speed: 0.0,
-                    stride: self.stride,
-                    cadence: self.cadence,
+                    place: stop_at,
+                    direction: state.body_direction,
+                    speed: 0.0,
+                    stride,
+                    cadence,
                     stop: true,
                 },
                 total_distance,
-            ));
+            )));
         }
         let remaining = (total_distance - state.route_distance).max(0.0);
         if remaining <= 1e-4 {
-            return None;
+            return Ok(None);
         }
 
-        let max_foot_turn = state.knobs.turn_rate.to_radians();
-        let turn_enter = (max_foot_turn * 1.65).min(TURN_ENTER_RAD.max(max_foot_turn * 1.1));
-        let turn_exit = (max_foot_turn * 0.67).min(TURN_EXIT_RAD);
+        let (max_foot_turn, turn_enter, turn_exit) = turn_thresholds(state.knobs.turn_rate);
         let probe_dist = (state.route_distance + 0.005).min(total_distance);
         let here = self.path.motion_at_distance(probe_dist);
         let leg_dir = horizontal_unit(here.direction);
         let yaw_gap = signed_yaw_delta(state.feet_direction, leg_dir).abs();
         if yaw_gap > turn_enter || (state.turning_in_place && yaw_gap > turn_exit) {
-            return Some((
+            return Ok(Some((
                 StepInput {
-                    start_place: state.place,
-                    end_place: state.place,
-                    start_direction: state.body_direction,
-                    end_direction: leg_dir,
-                    start_speed: state.speed,
-                    end_speed: 0.0,
-                    stride: self.stride,
-                    cadence: self.cadence,
+                    place: state.place,
+                    direction: leg_dir,
+                    speed: 0.0,
+                    stride,
+                    cadence,
                     stop: false,
                 },
                 state.route_distance,
-            ));
+            )));
         }
 
         let first_advancing =
             (!state.moving_entry && state.distance <= 1e-4) || state.turning_in_place;
-        let (mut wanted, mut arriving) = if remaining <= self.stride * 1.55 {
+        let (mut wanted, mut arriving) = if remaining <= stride * 1.55 {
             (remaining, true)
         } else if first_advancing {
-            ((self.stride * EDGE_STEP).min(remaining), false)
-        } else if remaining < self.stride * 2.25 {
-            (remaining - 1.25 * self.stride, false)
+            ((stride * EDGE_STEP).min(remaining), false)
+        } else if remaining < stride * 2.25 {
+            (remaining - 1.25 * stride, false)
         } else {
-            (self.stride, false)
+            (stride, false)
         };
 
         let mut corner_stop = false;
@@ -2156,7 +2544,7 @@ impl StepPlan<'_> {
             .next_sharp_corner(state.route_distance, turn_enter * 0.85)
         {
             let to_corner = corner_d - state.route_distance;
-            if to_corner > 1e-4 && to_corner <= wanted + 0.25 * self.stride {
+            if to_corner > 1e-4 && to_corner <= wanted + 0.25 * stride {
                 wanted = to_corner;
                 arriving = false;
                 corner_stop = true;
@@ -2184,7 +2572,7 @@ impl StepPlan<'_> {
         };
         // Keep advancing steps aligned with the step chord so `resolve_steering`
         // cannot oscillate between the current leg and a sharp bend beyond `next_d`.
-        let end_direction = if signed_yaw_delta(state.feet_direction, raw_end_dir).abs()
+        let direction = if signed_yaw_delta(state.feet_direction, raw_end_dir).abs()
             >= turn_enter * 0.95
         {
             let fallback = if chord != [0.0; 3] { chord } else { leg_dir };
@@ -2194,25 +2582,22 @@ impl StepPlan<'_> {
         } else {
             raw_end_dir
         };
-        let end_speed = if arriving || corner_stop {
+        let speed = if arriving || corner_stop {
             0.0
         } else {
             end_motion.speed.min(self.pace).max(0.1 * self.pace)
         };
-        Some((
+        Ok(Some((
             StepInput {
-                start_place: state.place,
-                end_place: end_motion.place,
-                start_direction: state.body_direction,
-                end_direction,
-                start_speed: state.speed,
-                end_speed,
-                stride: self.stride,
-                cadence: self.cadence,
+                place: end_motion.place,
+                direction,
+                speed,
+                stride,
+                cadence,
                 stop: arriving,
             },
             next_d,
-        ))
+        )))
     }
 
     /// Advances one swing along the route. The callback sees only its predicted
@@ -2231,7 +2616,8 @@ impl StepPlan<'_> {
             ));
         }
         let mut candidate = state.clone();
-        let step = self.advance(&mut candidate, &snap_contact, &mut world, true)?;
+        let default_label = |id: ObjectId| format!("support {}", id.0);
+        let step = self.advance(&mut candidate, &snap_contact, &default_label, &mut world, true)?;
         if step
             .as_ref()
             .is_some_and(|step| step.swing_speed_ratio() > 1.0)
@@ -2260,6 +2646,7 @@ impl StepPlan<'_> {
         &self,
         state: &mut FootstepState,
         snap_contact: &impl Fn(Tick) -> Tick,
+        label: &impl Fn(ObjectId) -> String,
         world: &mut impl FnMut(Tick) -> Result<Here<'solid>, Error>,
         poses: bool,
     ) -> Result<Option<WalkStep>, Error> {
@@ -2270,15 +2657,17 @@ impl StepPlan<'_> {
                 "split the walk",
             ));
         }
-        let Some((input, next_route_distance)) = self.next_input(state) else {
+        let Some((input, next_route_distance)) = self.next_input(state)? else {
             return Ok(None);
         };
         let prev_turning = state.turning_in_place;
+        let start_place = state.place;
         let step = self
             .profile
-            .plan_single_step(state, input, snap_contact, world, poses)?;
+            .plan_single_step(state, input, snap_contact, label, world, poses)?;
         // Advance route progress only when this step actually progressed along the route.
-        if !step.segment.turning && !(prev_turning && input.end_place == input.start_place) {
+        let turning = step.segments.last().is_some_and(|seg| seg.turning);
+        if !turning && !(prev_turning && input.place == start_place) {
             state.route_distance = next_route_distance;
         }
         Ok(Some(step))

@@ -167,7 +167,7 @@ impl Footwork {
         let steady_crouch = if uneven || segment.turning {
             0.0
         } else if let Some(crouch) = self.crouch {
-            crouch.clamp(0.0, 0.25 * body_scale)
+            crouch
         } else {
             (needed_crouch - natural_drop).max(0.0)
         };

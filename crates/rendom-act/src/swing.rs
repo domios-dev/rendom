@@ -1,11 +1,14 @@
 //! Swing trajectories, clearance envelopes, and stance-contact roll helpers.
 
 use crate::feet::{FootStep, Plant};
+use crate::order::refused;
 use crate::shoe::{Roll, Shoe};
-use rendom_core::Tick;
+use crate::walk::length;
 use rendom_core::math::{
     Turn, UPRIGHT, Vec3, add, dot, mix, rotate, slerp, sub, turn_after, turn_around,
 };
+use rendom_core::{Error, ObjectId, Tick};
+use rendom_solid::{Capsule, Here};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -66,47 +69,29 @@ impl TurnBlend {
             (((1.0 - u) * angle).sin(), (u * angle).sin())
         });
         let q: Turn = std::array::from_fn(|i| self.from[i] * a + self.to[i] * b * self.sign);
-        let length = q.iter().map(|x| x * x).sum::<f32>().sqrt();
-        q.map(|x| x / length)
+        let len = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        q.map(|x| x / len)
     }
 }
 
-/// Smooth C1 retargeting of an in-flight swing from `from_u` (<= 0.60) to touchdown.
+/// Phase-preserving continuation of an in-flight swing from its real ankle pose
+/// at `from_tick` to a new landing at `to_tick`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(crate) struct ReaimShift {
+pub(crate) struct SwingSplice {
+    pub(crate) from_tick: Tick,
+    pub(crate) to_tick: Tick,
+    pub(crate) prev_to_tick: Tick,
     pub(crate) from_u: f32,
-    pub(crate) ankle_delta: Vec3,
-    pub(crate) turn_delta: Turn,
-    pub(crate) basis_to: Turn,
+    pub(crate) start_ankle: Vec3,
+    pub(crate) start_turn: Turn,
+    pub(crate) start_basis: Turn,
+    pub(crate) end_ankle: Vec3,
+    pub(crate) end_turn: Turn,
+    pub(crate) end_basis: Turn,
+    pub(crate) extra_clearance: Clearance,
 }
 
-impl ReaimShift {
-    pub(crate) fn new(
-        from_u: f32,
-        old_to: (Vec3, Turn),
-        new_to: (Vec3, Turn),
-        basis_to: Turn,
-    ) -> Self {
-        let [x, y, z, w] = old_to.1;
-        let turn_delta = turn_after(new_to.1, [-x, -y, -z, w]);
-        Self {
-            from_u: from_u.clamp(0.0, 0.99),
-            ankle_delta: sub(new_to.0, old_to.0),
-            turn_delta,
-            basis_to,
-        }
-    }
-
-    fn share(self, u: f32) -> f32 {
-        if u <= self.from_u {
-            0.0
-        } else {
-            ease((u - self.from_u) / (1.0 - self.from_u).max(1e-4))
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SwingCurve {
     from: Vec3,
     shift: Vec3,
@@ -116,8 +101,12 @@ pub(crate) struct SwingCurve {
     contact_turn: TurnBlend,
     pub(crate) direction: TurnBlend,
     forward_fit: Option<(Vec3, f32)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reaim: Option<ReaimShift>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    splices: Vec<SwingSplice>,
+}
+
+fn conj(q: Turn) -> Turn {
+    [-q[0], -q[1], -q[2], q[3]]
 }
 
 impl SwingCurve {
@@ -141,7 +130,7 @@ impl SwingCurve {
             contact_turn: TurnBlend::new(from.1, to.1),
             direction,
             forward_fit: None,
-            reaim: None,
+            splices: Vec::new(),
         }
     }
 
@@ -150,45 +139,105 @@ impl SwingCurve {
         self.forward_fit = Some((forward, dot(sub(to, self.from), forward)));
     }
 
-    pub(crate) fn with_reaim(
-        mut self,
-        from_u: f32,
-        old_to: (Vec3, Turn),
-        new_to: (Vec3, Turn),
-        basis_to: Turn,
-    ) -> Self {
-        self.reaim = Some(ReaimShift::new(from_u, old_to, new_to, basis_to));
-        self
+    /// Appends a phase-preserving splice starting at `splice.from_tick`, dropping
+    /// any later splices beyond that tick.
+    pub(crate) fn push_splice(&mut self, splice: SwingSplice) {
+        self.splices.retain(|s| s.from_tick < splice.from_tick);
+        self.splices.push(splice);
     }
 
-    pub(crate) fn direction_at(self, u: f32) -> Turn {
-        let base = self.direction.at(u);
-        if let Some(reaim) = self.reaim {
-            let s = reaim.share(u);
-            if s > 0.0 {
-                return slerp(base, reaim.basis_to, s);
-            }
+    /// Monotonic swing phase in `[0, 1]` at `tick`, continuous across all splices
+    /// even when a redirect extends or shortens touchdown.
+    pub(crate) fn phase_at(&self, lift: Tick, land: Tick, tick: Tick) -> f32 {
+        if tick <= lift {
+            return 0.0;
         }
-        base
+        if tick >= land {
+            return 1.0;
+        }
+        if let Some(first) = self.splices.first() {
+            if tick < first.from_tick {
+                return ((tick - lift).0 as f32 / (first.prev_to_tick - lift).0.max(1) as f32)
+                    .clamp(0.0, 1.0);
+            }
+            let idx = self
+                .splices
+                .partition_point(|s| s.from_tick <= tick)
+                .saturating_sub(1);
+            let s = &self.splices[idx];
+            let w = ((tick - s.from_tick).0 as f32 / (s.to_tick - s.from_tick).0.max(1) as f32)
+                .clamp(0.0, 1.0);
+            return (s.from_u + (1.0 - s.from_u) * w).clamp(0.0, 1.0);
+        }
+        ((tick - lift).0 as f32 / (land - lift).0.max(1) as f32).clamp(0.0, 1.0)
     }
 
-    pub(crate) fn at(self, shoe: &Shoe, u: f32, clearance: Clearance) -> (Vec3, Turn) {
+    pub(crate) fn at(&self, shoe: &Shoe, u: f32, clearance: Clearance) -> (Vec3, Turn) {
         let ankle = self.ankle(shoe, u, clearance);
         let (a, b, share) = Shoe::frames(&shoe.swing, u);
         let raw = slerp(a.turn, b.turn, share);
         let [x, y, z, w] = self.capture_turn.at(u);
         let roll = turn_after([-x, -y, -z, w], raw);
-        let mut turn = turn_after(self.contact_turn.at(u), roll);
-        if let Some(reaim) = self.reaim {
-            let s = reaim.share(u);
-            if s > 0.0 {
-                turn = turn_after(slerp(UPRIGHT, reaim.turn_delta, s), turn);
-            }
-        }
-        (ankle, turn)
+        (ankle, turn_after(self.contact_turn.at(u), roll))
     }
 
-    pub(crate) fn ankle(self, shoe: &Shoe, u: f32, clearance: Clearance) -> Vec3 {
+    /// Evaluates `(ankle, turn, basis)` at a film tick, honoring any in-flight splices.
+    pub(crate) fn at_tick(
+        &self,
+        shoe: &Shoe,
+        lift: Tick,
+        land: Tick,
+        tick: Tick,
+        base_clearance: Clearance,
+    ) -> (Vec3, Turn, Turn) {
+        if let Some(first) = self.splices.first()
+            && tick >= first.from_tick
+        {
+            let idx = self
+                .splices
+                .partition_point(|s| s.from_tick <= tick)
+                .saturating_sub(1);
+            let s = &self.splices[idx];
+            let w = ((tick - s.from_tick).0 as f32 / (s.to_tick - s.from_tick).0.max(1) as f32)
+                .clamp(0.0, 1.0);
+            return self.eval_splice(shoe, s, w);
+        }
+        let u = self.phase_at(lift, land, tick);
+        let (ankle, turn) = self.at(shoe, u, base_clearance);
+        (ankle, turn, self.direction.at(u))
+    }
+
+    pub(crate) fn eval_splice(
+        &self,
+        shoe: &Shoe,
+        s: &SwingSplice,
+        w: f32,
+    ) -> (Vec3, Turn, Turn) {
+        let w = w.clamp(0.0, 1.0);
+        let u = (s.from_u + (1.0 - s.from_u) * w).clamp(0.0, 1.0);
+        let (raw_a0, raw_t0) = self.at(shoe, s.from_u, Clearance::default());
+        let (raw_au, raw_tu) = self.at(shoe, u, Clearance::default());
+        let (raw_a1, raw_t1) = self.at(shoe, 1.0, Clearance::default());
+        let raw_delta = sub(raw_au, raw_a0);
+        let raw_span = sub(raw_a1, raw_a0);
+        let actual_span = sub(s.end_ankle, s.start_ankle);
+        let shift = sub(actual_span, raw_span);
+        let blend = ease(w);
+        let mut ankle = add(add(s.start_ankle, raw_delta), shift.map(|c| c * blend));
+        ankle[2] += s.extra_clearance.at(w);
+        let raw_roll_u = turn_after(raw_tu, conj(raw_t0));
+        let raw_roll_1 = turn_after(raw_t1, conj(raw_t0));
+        let natural_end = turn_after(raw_roll_1, s.start_turn);
+        let residual = turn_after(s.end_turn, conj(natural_end));
+        let turn = turn_after(
+            slerp(UPRIGHT, residual, blend),
+            turn_after(raw_roll_u, s.start_turn),
+        );
+        let basis = slerp(s.start_basis, s.end_basis, blend);
+        (ankle, turn, basis)
+    }
+
+    pub(crate) fn ankle(&self, shoe: &Shoe, u: f32, clearance: Clearance) -> Vec3 {
         let first = shoe.swing[0].ankle;
         let point = |phase: f32| {
             let (a, b, share) = Shoe::frames(&shoe.swing, phase);
@@ -231,14 +280,75 @@ impl SwingCurve {
             ankle[2] = point(slowed)[2];
         }
         ankle[2] += clearance.at(u);
-        if let Some(reaim) = self.reaim {
-            let s = reaim.share(u);
-            if s > 0.0 {
-                ankle = add(ankle, reaim.ankle_delta.map(|x| x * s));
-            }
-        }
         ankle
     }
+}
+
+/// Shared support anchor and sole-intrusion check used by both film validation
+/// and incremental/resumed direct stepping.
+pub(crate) fn check_plant_support(
+    world: &Here<'_>,
+    actor: ObjectId,
+    plant: &Plant,
+    tick: Tick,
+    label: impl Fn(ObjectId) -> String,
+) -> Result<Option<Error>, Error> {
+    let still_supports = world.support_space(plant.ground).is_some_and(|space| {
+        let anchor = rendom_mesh::mesh_to_world_point(
+            plant.anchor,
+            space.middle,
+            space.turn,
+            space.size,
+            [0.0; 3],
+            [1.0; 3],
+        );
+        space == plant.support && length(sub(anchor, plant.sole)) <= 0.0005
+    });
+    if !still_supports {
+        return Ok(Some(refused(
+            "act.moving_support",
+            format!(
+                "{} moves, turns or disappears while a foot is planted",
+                label(plant.ground)
+            ),
+            "keep that support still until lift-off, or use a different landing",
+        )));
+    }
+    let [a, b, c, d, heel, ball, centre] = plant.footprint;
+    for point in [heel, ball, centre]
+        .into_iter()
+        .chain(sole_samples([a, b, c, d]))
+    {
+        let above = world
+            .ground_below(add(point, [0.0, 0.0, 0.30]), 0.31, actor)?
+            .filter(|hit| hit.place[2] > point[2] + 0.008)
+            .map(|hit| hit.thing);
+        let intruder = if above.is_some() {
+            above
+        } else {
+            // A taller object can enclose the start of the downward ray.
+            let at = add(point, [0.0, 0.0, 0.010]);
+            let probe = Capsule {
+                radius: 0.001,
+                height: 0.002,
+            };
+            world
+                .sweep_ignoring(probe, at, at, actor)?
+                .map(|hit| hit.touch.thing)
+        };
+        if let Some(id) = intruder {
+            return Ok(Some(refused(
+                "act.support_intrusion",
+                format!(
+                    "{} rises into a planted foot at {:.3} s",
+                    label(id),
+                    tick.seconds()
+                ),
+                "keep that surface below the sole until lift-off, or use a different landing",
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn sole_samples(quad: [Vec3; 4]) -> impl Iterator<Item = Vec3> {
@@ -345,7 +455,13 @@ pub(crate) fn swing(steps: &[FootStep], tick: Tick) -> (&Plant, Option<&FootStep
     let n = steps.partition_point(|step| step.land <= tick).max(1);
     let plant = &steps[n - 1].at;
     if let Some(next) = steps.get(n).filter(|next| tick > next.lift) {
-        let share = (tick - next.lift).0 as f32 / (next.land - next.lift).0.max(1) as f32;
+        let share = next
+            .swing
+            .as_ref()
+            .map_or_else(
+                || (tick - next.lift).0 as f32 / (next.land - next.lift).0.max(1) as f32,
+                |curve| curve.phase_at(next.lift, next.land, tick),
+            );
         (plant, Some(next), share)
     } else {
         (plant, None, 0.0)

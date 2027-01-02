@@ -14,11 +14,11 @@ mod walk;
 
 pub use feet::Walker as WalkProfile;
 pub use play::{Play, Span};
-pub use rendom_scene::WalkKnobs;
-pub use steps::{
-    FootstepState, MAX_BODY_LEAD_RAD, MAX_FOOT_TURN_PER_STEP, REAIM_CUTOFF, StepInput, StepPlan,
-    StepPose, WalkStep,
+pub use rendom_scene::{
+    DEFAULT_BODY_LEAD_DEG, DEFAULT_REAIM_LIMIT, DEFAULT_TOE_CLEARANCE_M, DEFAULT_TURN_RATE_DEG,
+    MIN_CADENCE, WalkKnobs,
 };
+pub use steps::{FootstepState, StepInput, StepPlan, StepPose, WalkCheckpoint, WalkStep};
 pub use stored::{Stored, freeze, home, open_frozen, perform_cached, perform_cached_with, preview, preview_with};
 pub use walk::{Walk as WalkPath, WalkState};
 

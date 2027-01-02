@@ -17,10 +17,16 @@ use std::sync::Arc;
 pub(crate) const EDGE_STEP: f32 = 0.50;
 pub(crate) const MAX_CADENCE: f32 = 2.15;
 const COMFORTABLE_CADENCE: f32 = 1.95;
+pub(crate) const REFERENCE_LEG_LENGTH_M: f32 = 0.82;
+pub(crate) const MAX_CROUCH_SHARE: f32 = 0.25;
 pub(crate) const WEIGHT_SHIFT_SECONDS: f64 = 0.18;
 pub(crate) const FOOT_BLEND_SECONDS: f64 = 0.10;
 pub(crate) const RELEASE_SECONDS: f64 = 0.18;
 const SETTLE_SECONDS: f64 = 0.36;
+
+pub(crate) fn body_scale_for(leg_length: f32) -> f32 {
+    (leg_length / REFERENCE_LEG_LENGTH_M).max(0.05)
+}
 
 pub(crate) fn settled_end(arrival: Tick, film_end: Tick) -> Tick {
     // Let a cut trim the release, but still refuse an arrival beyond the film.
@@ -418,7 +424,62 @@ impl Walker {
     }
 
     pub(crate) fn body_scale(&self) -> f32 {
-        (self.leg_length / 0.82).max(0.05)
+        body_scale_for(self.leg_length)
+    }
+
+    pub fn max_stride(&self) -> f32 {
+        self.max_stride
+    }
+
+    pub fn max_cadence(&self) -> f32 {
+        self.phase_step.recip().max(MAX_CADENCE)
+    }
+
+    pub fn max_crouch(&self) -> f32 {
+        MAX_CROUCH_SHARE * self.body_scale()
+    }
+
+    pub fn validate_knobs(&self, knobs: rendom_scene::WalkKnobs) -> Result<(), rendom_core::Error> {
+        knobs.check()?;
+        let cadence_limit = self.max_cadence();
+        let max_crouch = self.max_crouch();
+        if let Some(stride) = knobs.stride
+            && stride > self.max_stride * 1.0001
+        {
+            return Err(crate::order::refused(
+                "act.bad_walk",
+                format!(
+                    "stride {stride:.3} m exceeds this rig's leg reach limit {:.3} m",
+                    (self.max_stride * 1000.0).floor() / 1000.0
+                ),
+                "lower stride or omit it",
+            ));
+        }
+        if let Some(cadence) = knobs.cadence
+            && cadence > cadence_limit * 1.0001
+        {
+            return Err(crate::order::refused(
+                "act.pace_too_fast",
+                format!(
+                    "cadence {cadence:.3} steps/s exceeds this rig's limit {:.3} steps/s",
+                    (cadence_limit * 1000.0).floor() / 1000.0
+                ),
+                "lower cadence or omit it",
+            ));
+        }
+        if let Some(crouch) = knobs.crouch
+            && crouch > max_crouch * 1.0001
+        {
+            return Err(crate::order::refused(
+                "act.bad_walk",
+                format!(
+                    "crouch {crouch:.3} m exceeds this rig's limit {:.3} m",
+                    (max_crouch * 1000.0).floor() / 1000.0
+                ),
+                "lower crouch or omit it",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn captured_stride(&self) -> f32 {
@@ -467,41 +528,17 @@ impl Walker {
         distance: f32,
         knobs: rendom_scene::WalkKnobs,
     ) -> Result<(f32, f32), rendom_core::Error> {
-        let captured_cadence = self.phase_step.recip();
-        let cadence_limit = captured_cadence.max(MAX_CADENCE);
-        if let Some(stride) = knobs.stride
-            && stride > self.max_stride * 1.0001
-        {
-            return Err(crate::order::refused(
-                "act.bad_walk",
-                format!(
-                    "stride {stride:.3} m exceeds this rig's leg reach limit {:.3} m",
-                    (self.max_stride * 1000.0).floor() / 1000.0
-                ),
-                "lower stride or omit it",
-            ));
-        }
-        if let Some(cadence) = knobs.cadence
-            && cadence > cadence_limit * 1.0001
-        {
-            return Err(crate::order::refused(
-                "act.pace_too_fast",
-                format!(
-                    "cadence {cadence:.3} steps/s exceeds this rig's limit {:.3} steps/s",
-                    (cadence_limit * 1000.0).floor() / 1000.0
-                ),
-                "lower cadence or omit it",
-            ));
-        }
+        self.validate_knobs(knobs)?;
+        let cadence_limit = self.max_cadence();
         let (mut stride, mut cadence) = self.stride_and_cadence(pace, distance);
         if let Some(s) = knobs.stride {
             stride = s.min(distance.max(1e-4)).max(1e-4);
             if knobs.cadence.is_none() && pace > 0.0 {
-                cadence = (pace / stride).clamp(0.4, cadence_limit);
+                cadence = (pace / stride).clamp(rendom_scene::MIN_CADENCE, cadence_limit);
             }
         }
         if let Some(c) = knobs.cadence {
-            cadence = c.clamp(0.4, cadence_limit);
+            cadence = c;
             if knobs.stride.is_none() && pace > 0.0 {
                 stride = (pace / cadence).clamp(1e-4, self.max_stride);
             }
@@ -521,7 +558,7 @@ impl Walker {
             let steps = self.steps_for(distance);
             let intervals = (steps as f32 - 1.0 + 2.0 * EDGE_STEP).max(1.0);
             let stride = (distance / intervals).max(1e-4);
-            let cadence = (pace / stride).clamp(0.4, cadence_limit);
+            let cadence = (pace / stride).clamp(rendom_scene::MIN_CADENCE, cadence_limit);
             return (stride, cadence);
         }
         let preferred = self.preferred_stride(pace);
@@ -555,7 +592,7 @@ impl Footwork {
     }
 
     pub(crate) fn body_scale(&self) -> f32 {
-        (self.leg_length / 0.82).max(0.05)
+        body_scale_for(self.leg_length)
     }
 
     pub fn ends(&self) -> Tick {
@@ -691,12 +728,11 @@ impl Footwork {
             let during_swing = next.filter(|step| at > step.lift);
             let until = during_swing.map_or(at, |step| step.lift);
             let toe_off = stance_contact(&self.shoes[side], self.size_ratio, landed, until);
-            let (_, active, u) = swing(steps, at);
+            let (_, active, _) = swing(steps, at);
             let (ankle, turn, basis) = if let Some(step) = active
-                && let Some(curve) = step.swing
+                && let Some(curve) = step.swing.as_ref()
             {
-                let (ankle, turn) = curve.at(&self.shoes[side], u, step.clearance);
-                (ankle, turn, curve.direction_at(u))
+                curve.at_tick(&self.shoes[side], step.lift, step.land, at, step.clearance)
             } else {
                 (toe_off.0, toe_off.1, landed.at.basis)
             };
