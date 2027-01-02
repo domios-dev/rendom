@@ -126,6 +126,33 @@ fn play_usage_and_errors_return_envelopes_without_gpu() {
 }
 
 #[test]
+#[ignore = "needs a Vulkan card"]
+fn play_software_presenter_runs_a_film_without_a_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    write_light_scene(dir.path(), 2);
+    let out = Command::new(BIN)
+        .args(["play", "--quality", "fast_half", "--samples", "1", "--once", "--json"])
+        .env("RENDOM_PLAY_SOFTWARE_HZ", "60")
+        .env("RENDOM_FRAME_CACHE_DISK_BYTES", "0")
+        .current_dir(dir.path())
+        .output()
+        .expect("run software-paced playback");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let env: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    assert!(out.status.success(), "{env}\n{stderr}");
+    let data = &env["data"];
+    assert_eq!(data["swapchain"], false, "{env}");
+    assert_eq!(data["present_mode"], "software", "{env}");
+    assert_eq!(data["software_present_hz"], 60, "{env}");
+    let shown = data["shown"].as_u64().unwrap();
+    let dropped = data["dropped"].as_u64().unwrap();
+    assert_eq!(shown + dropped, 48, "{env}");
+    assert!(shown >= 47, "{env}");
+    assert!(data["max_present_gap_ms"].as_f64().unwrap() < 125.0, "{env}");
+}
+
+#[test]
 #[ignore = "needs GPU and desktop window"]
 fn play_swapchain_validation_zero_errors_and_fast_present() {
     let dir = tempfile::tempdir().unwrap();

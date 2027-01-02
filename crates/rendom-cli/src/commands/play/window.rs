@@ -132,6 +132,7 @@ pub(super) enum LensEvent {
     Commit(f64),
 }
 
+#[derive(Default)]
 pub(super) struct Change {
     pub quit: bool,
     pub seek: bool,
@@ -463,7 +464,7 @@ impl Input {
 
     pub fn poll(
         &mut self,
-        window: &mut Window,
+        window: Option<&mut Window>,
         clock: &mut PlayClock,
         span: &ShotSpan,
         aspect: [u32; 2],
@@ -487,29 +488,17 @@ impl Input {
         free: bool,
         now: Instant,
     ) -> Change {
+        let Some(window) = window else {
+            return Change { quit: super::play_stop_requested(), ..Default::default() };
+        };
         let keys = window.get_keys_pressed(KeyRepeat::Yes);
         let once = |key| window.is_key_pressed(key, KeyRepeat::No);
         let mut change = Change {
             quit: !window.is_open() || super::play_stop_requested(),
-            seek: false,
-            scrubbing: false,
             cancel_clean: !keys.is_empty(),
             redraw: !keys.is_empty(),
-            selection: None,
-            camera: None,
-            motion: Motion::default(),
-            pick: None,
-            select_key: None,
-            edit: None,
-            object_edit: None,
-            superseded: None,
-            jobs_action: None,
-            track_action: None,
-            gizmo: None,
-            lens_edit: None,
-            key_toggle_corner: false,
-            key_cycle_ease: false,
             owner: !keys.is_empty(),
+            ..Default::default()
         };
         if change.quit {
             return change;

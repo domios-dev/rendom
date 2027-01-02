@@ -296,7 +296,7 @@ pub(super) fn tell_position(
 }
 
 pub(super) fn copy_camera(
-    window: &Window,
+    window: Option<&Window>,
     scene: &SceneInfo,
     displayed: &Displayed,
 ) -> Result<(PathBuf, Value), Error> {
@@ -311,7 +311,9 @@ pub(super) fn copy_camera(
     std::fs::create_dir_all(&folder).map_err(|error| request_error(error.to_string()))?;
     let path = folder.join("play-camera.json");
     std::fs::write(&path, &text).map_err(|error| request_error(error.to_string()))?;
-    let _ = window::clipboard(window, &text);
+    if let Some(window) = window {
+        window::clipboard(window, &text);
+    }
     Ok((path, key))
 }
 
