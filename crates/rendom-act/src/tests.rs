@@ -1121,12 +1121,29 @@ fn slide_measurement_catches_a_sliding_sole_and_requires_coverage() {
 #[test]
 #[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
 fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
+    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
+    audit_walking_contacts(&path, false);
+}
+
+#[test]
+fn traveller_contact_limits_at_directed_paces() {
+    let (_, folder) = traveller_walk_scene();
+    audit_walking_contacts(&folder.join("traveller_far.glb"), true);
+}
+
+#[test]
+#[ignore = "requires the read-only recorded hero asset in RENDOM_TEST_HERO"]
+fn hero_contact_limits_at_directed_paces() {
+    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
+    audit_walking_contacts(&path, true);
+}
+
+fn audit_walking_contacts(path: &Path, directed: bool) {
     use crate::walk::length;
     use rendom_core::math::{dot, sub, turn_after};
     use rendom_mesh::{ClipSample, GaitRig, IkConstraint, Mesh, mesh_to_world_point, world_to_mesh_point};
     use rendom_scene::Foot;
 
-    let path = std::path::PathBuf::from(std::env::var_os("RENDOM_TEST_HERO").expect("set RENDOM_TEST_HERO to hero.glb"));
     let folder = path.parent().unwrap();
     let mesh = Mesh::read(&path).unwrap();
     let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&path).unwrap());
@@ -1139,7 +1156,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             middle: [0.0, 0.0, height], turn: rendom_core::math::UPRIGHT, size,
         }, ["foot_l", "foot_r"].map(|name| Name::new(name).unwrap()),
     ).unwrap().unwrap();
-    let pace = 0.42_f32.min(walker.pace_limit(2.7));
+    let pace = 0.42_f32.min(walker.captured_pace_limit(2.7));
     let clip_peak = ["stand", "walk", "run"].into_iter()
         .filter_map(|name| gait.measure(skeleton, skeleton.clip_index(name)?))
         .map(|facts| facts.max_joint_speed)
@@ -1168,18 +1185,28 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let shin = sub(ankle, knee);
         180.0 - (dot(thigh, shin) / (length(thigh) * length(shin))).clamp(-1.0, 1.0).acos().to_degrees()
     };
-    for (surface, stones) in [
-        ("flat", &[][..]),
-        ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..]),
+    let fixtures = if directed {
+        [0.4, 0.8, 1.2, 1.6, 3.0].into_iter().map(|speed| ("directed pace", &[][..], speed)).collect()
+    } else {vec![
+        ("flat", &[][..], pace),
+        ("12 cm step", &[(1.36_f32, 0.0_f32, 0.12_f32, 1.08_f32, 1.30_f32)][..], pace),
         ("stones", &[(0.67, 0.05, 0.025, 0.42, 0.52), (1.2, -0.08, 0.07, 0.42, 0.52),
-            (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..]),
-        ("half turn", &[][..]),
-    ] {
+            (1.75, 0.1, 0.04, 0.42, 0.52), (2.32, 0.0, 0.08, 0.42, 0.52)][..], pace),
+        ("half turn", &[][..], pace),
+    ]};
+    let mut failures = Vec::new();
+    let mut previous_duration = f64::INFINITY;
+    for (surface, stones, pace) in fixtures {
         let (mut raw, _) = traveller_walk_scene();
+        let yaw = if directed { -gait.forward[1].atan2(gait.forward[0]).to_degrees() } else { -90.0 };
         raw["objects"][0] = json!({"name":"body","class":"free","size_reason":"measured actor",
-            "at":[0,0,height],"yaw":-90,"size":size,"look":"dark_floor",
+            "at":[0,0,height],"yaw":yaw,"size":size,"look":"dark_floor",
             "build":{"kind":"mesh","file":path.file_name().unwrap().to_str().unwrap(),"digest":digest}});
-        let destination = if surface == "half turn" {
+        let destination = if directed {
+            raw["shots"][0]["to"] = json!(22.0);
+            raw["objects"][1]["size"][0] = json!(20.0);
+            [6.0, 0.0, height]
+        } else if surface == "half turn" {
             raw["shots"][0]["to"] = json!(16.0);
             raw["acts"][0]["by"] = json!([[1.2, 0.0, height]]);
             [0.35, 0.0, height]
@@ -1199,7 +1226,19 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         }).map(|&(_, _, z, _, _)| z).fold(0.0, f32::max);
         let draft = traveller_walk_draft(&raw, folder);
         let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
-        let snapshot = crate::perform(draft.clone(), &solid).unwrap();
+        let snapshot = match crate::perform(draft.clone(), &solid) {
+            Ok(snapshot) => snapshot,
+            Err(error) if directed && pace > walker.fastest_pace() => {
+                assert_eq!(error.code, "act.pace_too_fast");
+                eprintln!("{path:?} {pace:.1} m/s: {}", error.message);
+                assert!(pace > 1.2, "the asset must be able to walk at 1.2 m/s");
+                continue;
+            }
+            Err(error) => {
+                failures.push(format!("{path:?} {surface} {pace:.1} m/s: {error:?}"));
+                continue;
+            }
+        };
         let saved = tempfile::tempdir().unwrap();
         crate::freeze(&snapshot, draft.time(), saved.path()).unwrap();
         let reopened = crate::open_frozen(draft, saved.path()).unwrap();
@@ -1217,6 +1256,10 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             assert_eq!(film.pose_at(actor, event.tick).unwrap(), other.pose_at(other_actor, event.tick).unwrap());
         }
         let ends = snapshot.strike("crosses.ends").unwrap();
+        if directed {
+            assert!(ends.seconds() < previous_duration);
+            previous_duration = ends.seconds();
+        }
         let arrival = film.pose_at(actor, ends).unwrap().base.unwrap().place;
         assert!(length(sub(arrival, destination)) <= 0.02, "{surface}: {arrival:?}");
 
@@ -1231,6 +1274,12 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         let mut knee = [0.0_f32; 2];
         let mut knee_at = [Tick(0); 2];
         let mut knee_peak = None;
+        let mut absolute_knee = 0.0_f32;
+        let centre_speed = if directed {
+            let middle = ends.seconds() * 0.5;
+            let distance = |seconds| film.pose_at(actor, Tick::from_seconds(seconds)).unwrap().base.unwrap().place[0];
+            (distance(middle + 0.75) - distance(middle - 0.75)) / 1.5
+        } else { 0.0 };
         for time in (0..=ends.0).step_by((rendom_scene::ROW_STEP.0 / 2) as usize) {
             let tick = Tick(time);
             let pose = film.pose_at(actor, tick).unwrap();
@@ -1270,6 +1319,7 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
             let landed = falls.partition_point(|event| event.tick <= tick);
             let bones = skeleton.worlds_to_skin_bones(&world);
             for (side, shoe) in shoes.iter().enumerate() {
+                absolute_knee = absolute_knee.max(bend(&world, side));
                 let points: Vec<_> = shoe.skin(&bones).places.into_iter().map(|p| {
                     mesh_to_world_point(p, base.place, base.turn, actor.body(), mesh.middle(), mesh.size())
                 }).collect();
@@ -1311,13 +1361,14 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         }
         let drift = slide.iter().map(|plant| plant.metres).fold(0.0, f32::max);
         let (steady_knee, first_knee) = match surface {
+            "directed pace" => (105.0, 105.0),
             "flat" => (12.0, 20.0),
             "half turn" => (28.0, 20.0),
             _ => (28.0, 28.0),
         };
-        eprintln!("{surface}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees");
+        eprintln!("{surface} {pace:.3} m/s {path:?}: {drift:.5} m slide, {sole_error:.5} m sole, {toe_penetration:.5?} m toe (floor, raised), {speed:.2}/{clip_peak:.2} rad/s, {knee:?} degrees added, {absolute_knee:.1} absolute, {centre_speed:.3} m/s at centre, {:.3} s", ends.seconds());
         eprintln!("  drift by contact: {slide:.5?}; sole at {:.4}s; speed at {:.4}s; knees at {:?}", sole_at.seconds(), speed_at.seconds(), knee_at.map(Tick::seconds));
-        if slide.iter().any(|plant| !plant.passes()) {
+        if !directed && slide.iter().any(|plant| !plant.passes()) {
             eprintln!("  contacts: {falls:?}");
         }
         if surface == "half turn" && knee[0] > steady_knee {
@@ -1326,10 +1377,15 @@ fn solved_contacts_on_flat_step_and_stones_at_rows_and_half_rows() {
         }
         // The floor uses the 10 mm sole budget. A raised lip has only 1 mm of
         // tolerance so sliding the toe through a stair cannot pass the test.
-        assert!(slide.iter().all(PlantDrift::passes) && sole_error <= 0.010 && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001
-            && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee,
-            "{surface}: contact limits exceeded");
+        let pace_checks = !directed || (absolute_knee <= 105.0 && (centre_speed - pace).abs() <= 0.08);
+        if !(slide.iter().all(PlantDrift::passes) && sole_error <= 0.010
+            && toe_penetration[0] <= 0.010 && toe_penetration[1] <= 0.001 && pace_checks
+            && speed <= 2.0 * clip_peak && knee[0] <= steady_knee && knee[1] <= first_knee)
+        {
+            failures.push(format!("{path:?} {surface} {pace:.3} m/s: contact limits exceeded"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -1348,6 +1404,7 @@ fn solver_version_tracks_the_golden_walk_rows() {
         4 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         5 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         6 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        7 => "16780c921eefb56b9534566c92758c358fe48ddf25e977ce8372081ce3aba351",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
@@ -1403,15 +1460,19 @@ fn a_frozen_manifest_from_the_previous_solver_is_refused() {
 
 #[test]
 fn saving_a_planted_walk_resumes_the_same_film_poses() {
-    for raised_tread in [false, true] {
-        resume_walk_fixture(raised_tread);
+    for (raised_tread, pace) in [(false, None), (true, None), (false, Some(1.2))] {
+        resume_walk_fixture(raised_tread, pace);
     }
 }
 
-fn resume_walk_fixture(raised_tread: bool) {
+fn resume_walk_fixture(raised_tread: bool, pace: Option<f32>) {
     let (mut raw, folder) = traveller_walk_scene();
     if !raised_tread {
         raw["objects"].as_array_mut().unwrap().truncate(2);
+    }
+    if let Some(pace) = pace {
+        raw["acts"][0]["pace"] = json!(pace);
+        raw["acts"][0]["to"][0] = json!(3.6);
     }
     let draft = traveller_walk_draft(&raw, &folder);
     let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
@@ -1489,7 +1550,7 @@ fn timing_an_incremental_footstep() {
     let points = [base.place, [19.2, 0.0, base.place[2]]];
     let world = |_| solid.at_draft(&draft, &bodies);
     let begin = world(Tick(0)).unwrap();
-    for pace in [profile.pace_limit(19.2).min(profile.speed()), 0.335] {
+    for pace in [profile.captured_pace_limit(19.2).min(profile.speed()), 0.335, 1.2] {
         let walk = crate::WalkPath::new(Tick::from_seconds(0.18), &points, pace).unwrap();
         let (plan, start) = profile.prepare_steps(&walk, Tick(0), base, actor.body(), actor.id(), &begin).unwrap();
         let mut timings = Vec::new();

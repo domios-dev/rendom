@@ -229,8 +229,10 @@ impl Walk {
             }
             let entry = speed[i];
             let exit = speed[i + 1];
+            let turn = turns.get(i).and_then(|turn| *turn);
+            let limit = turn.map_or(pace, |turn| pace.min(1.7 * metres / f64::from(turn.angle.abs())));
             let peak =
-                pace.min((acceleration * metres + (entry.powi(2) + exit.powi(2)) * 0.5).sqrt());
+                limit.min((acceleration * metres + (entry.powi(2) + exit.powi(2)) * 0.5).sqrt());
             let ramp = (peak - entry).max(0.0) / acceleration;
             let brake = (peak - exit).max(0.0) / acceleration;
             let cruise = (metres - (peak + entry) * ramp * 0.5 - (peak + exit) * brake * 0.5)
@@ -249,7 +251,7 @@ impl Walk {
                 peak,
                 metres,
                 before: total_metres,
-                turn: turns.get(i).and_then(|turn| *turn),
+                turn,
             });
             seconds = end;
             total_metres += metres;

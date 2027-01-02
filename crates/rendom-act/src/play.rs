@@ -402,6 +402,15 @@ impl<'s> Play<'s> {
         };
         let mut ends = starts;
         let mut omissions = BTreeSet::new();
+        let next_base_start = || {
+            self.draft.scene().acts.iter()
+                .filter(|next| next.who == act.who && next.name != act.name
+                    && !matches!(next.deed, Deed::LookAt { .. }))
+                .filter_map(|next| next.from.resolve(&self.strikes).ok())
+                .filter(|&at| at > starts)
+                .min()
+                .unwrap_or(end)
+        };
         let (writer, movement) = match &act.deed {
             Deed::Stand { at, face } => {
                 let mut base = require_base(subject, base)?;
@@ -506,16 +515,18 @@ impl<'s> Play<'s> {
                     let distance = route.windows(2)
                         .map(|pair| length(sub(pair[1].0, pair[0].0)))
                         .sum();
-                    let limit = walker.pace_limit(distance);
-                    if asked_pace.is_some() && pace > limit {
+                    let limit = walker.fastest_pace();
+                    if asked_pace.is_some() && pace > limit && distance > 0.0 {
                         return Err(refused(
                             "act.pace_too_fast",
-                            format!("{} requests {pace} m/s; {}'s clip and stride allow at most {:.3} m/s on this route",
+                            format!("{} requests {pace} m/s; {}'s leg reach and cadence allow at most {:.3} m/s",
                                 act.name, subject.name, (limit * 1000.0).floor() / 1000.0),
                             "lower pace or omit it to use the clip's pace",
                         ));
                     }
-                    pace = pace.min(limit);
+                    if asked_pace.is_none() {
+                        pace = pace.min(walker.captured_pace_limit(distance));
+                    }
                 }
                 let departure = if walker.is_some() {
                     starts + Tick::from_seconds(crate::feet::WEIGHT_SHIFT_SECONDS)
@@ -619,15 +630,9 @@ impl<'s> Play<'s> {
                         "give a clip name from the mesh",
                     ));
                 };
-                ends = lasts.map_or_else(|| {
-                    self.draft.scene().acts.iter()
-                        .filter(|next| next.who == act.who && next.name != act.name
-                            && !matches!(next.deed, Deed::LookAt { .. }))
-                        .filter_map(|next| next.from.resolve(&self.strikes).ok())
-                        .filter(|&at| at > starts)
-                        .min()
-                        .unwrap_or(end)
-                }, |lasts| Tick(starts.0.saturating_add(Tick::from_seconds(f64::from(lasts)).0)));
+                ends = lasts.map_or_else(next_base_start, |lasts| {
+                    Tick(starts.0.saturating_add(Tick::from_seconds(f64::from(lasts)).0))
+                });
                 let blend = blend.min((ends - starts).seconds() as f32);
                 let slot = if blend == 0.0 {
                     0
@@ -646,13 +651,8 @@ impl<'s> Play<'s> {
             Deed::FloatOn { water } => {
                 let base = require_base(subject, base)?;
                 let size = Self::body_with_base(subject, base).size;
+                ends = next_base_start();
                 let pool = self.pool(water)?;
-                ends = self.draft.scene().acts.iter()
-                    .filter(|next| next.who == act.who && next.name != act.name
-                        && !matches!(next.deed, Deed::LookAt { .. }))
-                    .filter_map(|next| next.from.resolve(&self.strikes).ok())
-                    .filter(|at| *at > starts)
-                    .min().unwrap_or(end);
                 (Layer::Base, Movement::FloatOn(Hull::new(base, size, pool)?))
             }
             Deed::Steered { .. } => return Err(not_yet("steered motion")),

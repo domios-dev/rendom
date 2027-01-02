@@ -1,7 +1,7 @@
 //! A planned walk has immutable foot contacts. Its clock can be saved independently.
 
 use crate::order::refused;
-use crate::walk::{Motion, Walk};
+use crate::walk::{Motion, Walk, length};
 use rendom_core::math::{
     Turn, Vec3, add, cross, dot, mix, normalize, rotate, rotate_back, slerp, sub, turn_after,
     turn_around,
@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const EDGE_STEP: f32 = 0.50;
+const MAX_CADENCE: f32 = 2.15;
+const COMFORTABLE_CADENCE: f32 = 1.5;
 pub(crate) const WEIGHT_SHIFT_SECONDS: f64 = 0.18;
+const FOOT_BLEND_SECONDS: f64 = 0.10;
 pub(crate) const RELEASE_SECONDS: f64 = 0.18;
 const SETTLE_SECONDS: f64 = 0.36;
 
@@ -43,6 +46,7 @@ pub struct Walker {
     pelvis: Arc<Pelvis>,
     stance_lift: f32,
     reach: f32,
+    max_stride: f32,
     limbs: [Name; 2],
 }
 
@@ -171,6 +175,7 @@ struct SwingCurve {
     capture_turn: TurnBlend,
     contact_turn: TurnBlend,
     direction: TurnBlend,
+    forward_fit: Option<(Vec3, f32)>,
 }
 
 impl SwingCurve {
@@ -193,7 +198,13 @@ impl SwingCurve {
             capture_turn: TurnBlend::new(first.turn, last.turn),
             contact_turn: TurnBlend::new(from.1, to.1),
             direction,
+            forward_fit: None,
         }
+    }
+
+    fn fit_forward(&mut self, forward: Vec3, to: Vec3) {
+        let forward = rotate(self.basis, forward);
+        self.forward_fit = Some((forward, dot(sub(to, self.from), forward)));
     }
 
     fn at(self, shoe: &Shoe, u: f32, clearance: Clearance) -> (Vec3, Turn) {
@@ -215,10 +226,25 @@ impl SwingCurve {
                 self.basis,
                 std::array::from_fn(|i| travelled[i] * self.scale[i]),
             );
-            add(
-                add(self.from, travelled),
-                self.shift.map(|x| x * ease(phase)),
-            )
+            let shift = self.shift.map(|x| x * ease(phase));
+            if let Some((forward, span)) = self.forward_fit {
+                let travelled = add(travelled, shift);
+                // A captured swing longer than half a cycle must be
+                // shortened to leave the other foot down. Spread its forward
+                // travel over the available time, easing only at the ends.
+                const RAMP: f32 = 0.16;
+                let progress = if phase < RAMP {
+                    0.5 * phase * phase / RAMP
+                } else if phase > 1.0 - RAMP {
+                    1.0 - RAMP - 0.5 * (1.0 - phase).powi(2) / RAMP
+                } else {
+                    phase - 0.5 * RAMP
+                } / (1.0 - RAMP);
+                let extra = span * progress - dot(travelled, forward);
+                add(self.from, add(travelled, forward.map(|axis| axis * extra)))
+            } else {
+                add(add(self.from, travelled), shift)
+            }
         };
         let mut ankle = point(u);
         let departure = clearance.lift_phase(u);
@@ -569,6 +595,8 @@ pub struct StepPlan<'a> {
     actor: ObjectId,
     steps: usize,
     stride: f32,
+    cadence_scale: f32,
+    swing_stride_scale: f32,
     initial_ground: f32,
     starts: Tick,
     weight_shift: Vec3,
@@ -814,6 +842,13 @@ impl Walker {
             .fold(0.0, f32::max);
         let reach = (0.20 * space.size[2]).max(0.06);
         let pelvis = Pelvis::from_clips(&skeleton, &rig, stand, walk);
+        let scaled_length = |a, b| {
+            let delta = sub(a, b);
+            length(std::array::from_fn(|axis| delta[axis] * space.size[axis] / size[axis]))
+        };
+        let max_stride = pelvis.idle.iter().map(|leg| {
+            0.92 * (scaled_length(leg.hip, leg.knee) + scaled_length(leg.knee, leg.ankle))
+        }).fold(f32::INFINITY, f32::min);
         Ok(Some(Self {
             stand: stand as u32,
             walk: walk as u32,
@@ -831,6 +866,7 @@ impl Walker {
             pelvis: Arc::new(pelvis),
             stance_lift,
             reach,
+            max_stride,
             limbs,
         }))
     }
@@ -865,20 +901,24 @@ impl Walker {
         turn: Turn,
     ) -> Result<Walk, Error> {
         let facing = rotate(turn, self.rig.forward);
-        Walk::along_turns(starts, route, pace, facing, self.step_m)
+        Walk::along_turns(starts, route, pace, facing, self.preferred_stride(pace))
     }
 
     fn steps_for(&self, distance: f32) -> usize {
         if distance <= 0.0 {
             return 0;
         }
-        let nominal = self.step_m.clamp(0.06, self.reach);
+        let nominal = self.captured_stride();
         (distance / nominal + 1.0 - 2.0 * EDGE_STEP)
             .round()
             .max(1.0) as usize
     }
 
-    pub fn pace_limit(&self, distance: f32) -> f32 {
+    fn captured_stride(&self) -> f32 {
+        self.step_m.clamp(0.06, self.reach)
+    }
+
+    pub(crate) fn captured_pace_limit(&self, distance: f32) -> f32 {
         if distance <= 0.0 {
             return f32::INFINITY;
         }
@@ -886,6 +926,23 @@ impl Walker {
         let stride = distance / intervals;
         // A shorter stride has a slower maximum pace instead of a faster cycle.
         stride / self.phase_step
+    }
+
+    pub fn fastest_pace(&self) -> f32 {
+        self.max_stride * self.phase_step.recip().max(MAX_CADENCE)
+    }
+
+    fn preferred_stride(&self, pace: f32) -> f32 {
+        let captured = self.captured_stride();
+        let captured_cadence = self.phase_step.recip();
+        let reference_cadence = captured_cadence.min(COMFORTABLE_CADENCE);
+        let reference_pace = captured * reference_cadence;
+        if pace <= reference_pace {
+            return self.step_m;
+        }
+        let cadence = (reference_cadence * (pace / reference_pace).sqrt())
+            .min(captured_cadence.max(MAX_CADENCE));
+        (pace / cadence).min(self.max_stride)
     }
 
     /// Prepares the immutable route and initializes the saved stance from the current world.
@@ -908,7 +965,26 @@ impl Walker {
             ));
         }
         let distance = walk.motion(ends).distance;
-        let steps = self.steps_for(distance);
+        let pace = walk.peak_speed();
+        if pace > self.fastest_pace() {
+            return Err(refused(
+                "act.pace_too_fast",
+                format!("the walk requests {pace} m/s; this leg reach and cadence allow at most {:.3} m/s",
+                    (self.fastest_pace() * 1000.0).floor() / 1000.0),
+                "lower the requested pace",
+            ));
+        }
+        let faster = pace > self.captured_pace_limit(distance) * 1.0001;
+        let steps = if faster {
+            let cadence_limit = self.phase_step.recip().max(MAX_CADENCE);
+            let stride = self.preferred_stride(pace);
+            let wanted = (distance / stride).round();
+            let least = (distance / self.max_stride).ceil().max(1.0);
+            let most = (distance * cadence_limit / pace).floor().max(least);
+            wanted.clamp(least, most) as usize
+        } else {
+            self.steps_for(distance)
+        };
         let intervals = (steps as f32 - 1.0 + 2.0 * EDGE_STEP).max(1.0);
         let distance_step = (distance / intervals).max(0.01);
         if steps > 14_400 {
@@ -933,6 +1009,8 @@ impl Walker {
             actor,
             steps,
             stride: distance_step,
+            cadence_scale: if faster { (pace * self.phase_step / distance_step).max(1.0) } else { 1.0 },
+            swing_stride_scale: if faster { (distance_step / self.captured_stride()).max(1.0) } else { 1.0 },
             initial_ground,
             starts,
             weight_shift: [0.0; 3],
@@ -1463,15 +1541,17 @@ impl StepPlan<'_> {
         });
         let regular_lift =
             walk.at_distance((landing_distance - distance_step * capture_swing).max(0.0));
-        let capture_lift = land - Tick::from_seconds(f64::from(profile.shoes[foot].swing_seconds));
+        let swing_seconds = profile.shoes[foot].swing_seconds / self.cadence_scale;
+        let capture_lift = land - Tick::from_seconds(f64::from(swing_seconds));
         let mut lift = if i == steps {
             let ready = state.contacts[1 - foot].land.max(capture_lift);
             land = snap_contact(
-                ready + Tick::from_seconds(f64::from(profile.shoes[foot].swing_seconds)),
+                ready + Tick::from_seconds(f64::from(swing_seconds)),
             );
             ready
         } else if i == 0 {
-            capture_lift.max(state.contacts[foot].land)
+            let shift_complete = self.starts + Tick::from_seconds(WEIGHT_SHIFT_SECONDS);
+            capture_lift.max(shift_complete.min(land - ROW_STEP))
         } else if i < 2 || i + 2 >= steps {
             regular_lift
                 .min(capture_lift)
@@ -1521,13 +1601,16 @@ impl StepPlan<'_> {
         let ratio = std::array::from_fn(|axis| size[axis] / profile.mesh_size[axis]);
         let from = stance_contact(shoe, ratio, previous_step, lift);
         let into = landing_contact(shoe, ratio, &at, terminal);
-        let curve = SwingCurve::new(
+        let mut curve = SwingCurve::new(
             shoe,
             from,
             into,
             TurnBlend::new(previous.basis, at.basis),
             ratio,
         );
+        if self.swing_stride_scale > 1.0 && capture_swing > 1.0 && !turning {
+            curve.fit_forward(profile.rig.forward, into.0);
+        }
         let direction = walk.motion(land).direction;
         let foot_length = dot(profile.rig.forward, sub(shoe.idle.ball, shoe.idle.heel)).abs();
         let radius = (size[2] * 0.020).clamp(0.025, 0.055);
@@ -1628,7 +1711,7 @@ impl StepPlan<'_> {
             }
         }
         // The touchdown and the whole swing curve are fixed before it starts.
-        // If that curve cannot fit the requested time, the caller slows the walk.
+        // If that curve cannot fit the requested time, the caller refuses it.
         if i == steps {
             let descent = (previous.sole[2] - at.sole[2]).max(0.0);
             let extra = (descent + clearance.edge) / 0.6;
@@ -1660,13 +1743,22 @@ impl StepPlan<'_> {
         let mut speed_ratio = 1.0_f32;
         let dt = (land - lift).seconds() as f32 / 96.0;
         if dt > 0.0 && shoe.swing_peak > 0.0 {
+            // Retiming and widening a captured swing both increase its
+            // speed. Long captured swings must also fit inside the period
+            // during which the other shoe is on the ground.
+            let duty_scale = if self.swing_stride_scale > 1.0 {
+                capture_swing.max(1.0)
+            } else {
+                1.0
+            };
+            let swing_limit = 1.3 * shoe.swing_peak * self.cadence_scale * self.swing_stride_scale * duty_scale;
             let mut last = from.0;
             for sample in 1..=96 {
                 let u = sample as f32 / 96.0;
                 let here = curve.ankle(shoe, u, clearance);
                 let displacement = sub(here, last);
                 let speed = dot(displacement, displacement).sqrt() / dt;
-                speed_ratio = speed_ratio.max(speed / (1.3 * shoe.swing_peak));
+                speed_ratio = speed_ratio.max(speed / swing_limit);
                 last = here;
             }
         }
@@ -1797,7 +1889,9 @@ impl Footwork {
     fn start_shift(&self, tick: Tick) -> Vec3 {
         let shift_time =
             Tick::from_seconds(WEIGHT_SHIFT_SECONDS).min(self.first_lift - self.starts);
-        let before = ease((tick - self.starts).0 as f32 / shift_time.0.max(1) as f32);
+        // Establish contact before moving the pelvis over the standing leg.
+        let blend = Tick::from_seconds(FOOT_BLEND_SECONDS).min(Tick(shift_time.0 / 2));
+        let before = ease((tick - self.starts - blend).0 as f32 / (shift_time - blend).0.max(1) as f32);
         let after = ease(
             (tick - self.first_lift).0 as f32 / (self.first_land - self.first_lift).0.max(1) as f32,
         );
@@ -2094,7 +2188,7 @@ impl Footwork {
             let fade = if inclined {
                 1.0
             } else {
-                ease((at - self.starts).seconds() as f32 / 0.10)
+                ease(((at - self.starts).seconds() / FOOT_BLEND_SECONDS) as f32)
             };
             FootGoal {
                 target: ankle,
