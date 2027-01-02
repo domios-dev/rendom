@@ -500,7 +500,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     Path next = { path.carry * all, chance, path.carry * shine, max(path.soft, soft) };
 #if FINAL_RULES_TWO
-    next.last = path_pdf(chance, scattered || diffuse || k.roughness >= A_MIRROR);
+    bool diffuse_hop = diffuse && any(k.colour > 0.0);
+    next.last = path_pdf(chance, scattered || diffuse_hop || k.roughness >= A_MIRROR);
 #endif
     // a ripple can throw light below the level of the water; it comes up again
     float under = dot(way, h.normal);

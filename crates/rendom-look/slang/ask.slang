@@ -100,40 +100,54 @@ float3 patch_point(Patch p, float2 u)
 }
 
 #if FINAL_RULES_TWO
-// A ball presents a cone of constant radiance. Bias the solid-angle PDF
-// toward the axis for matte receivers, while keeping the rim PDF positive.
+// A ball presents a cone of constant radiance. When it fits above the
+// receiver's horizon, its orthogonal projection is an ellipse. Uniform
+// samples in that ellipse have a cosine-weighted solid-angle density.
 float3 sphere_way(Lamp lamp, float3 from, float3 normal, float2 u, out float inv_pdf, out float end)
 {
     float3 to = lamp.place - from;
     float d2 = dot(to, to);
     float r2 = lamp.radius * lamp.radius;
     bool inside = d2 < r2;
-    float sin2 = saturate(r2 / max(d2, 1e-20));
-    // Stable even when the small cone's cosine rounds to one.
-    float spread = inside ? 1.0 : sin2 / (1.0 + sqrt(1.0 - sin2));
-    const float bias = 0.75;
-    float normalizer = spread * (1.0 - 0.5 * bias * spread);
-    float mass = u.x * normalizer;
-    float off_axis = 2.0 * mass / (1.0 + sqrt(1.0 - 2.0 * bias * mass));
-    float cos_theta = 1.0 - off_axis;
-    float sin_theta2 = off_axis * (2.0 - off_axis);
     float3 axis = inside ? normal : to * rsqrt(max(d2, 1e-20));
-    float3 a, b;
-    frame_of(axis, a, b);
-    float phi = TURN * u.y;
-    float3 way = axis * cos_theta + sqrt(sin_theta2) * (a * cos(phi) + b * sin(phi));
-    inv_pdf = TURN * normalizer / (1.0 - bias * off_axis);
-    // Stop visibility at the first luminous surface along this direction.
-    if (inside)
+    float sin2 = saturate(r2 / max(d2, 1e-20));
+    float cone_cos = sqrt(1.0 - sin2);
+    float facing = dot(axis, normal);
+    float3 way;
+    if (inside || facing > sqrt(sin2))
     {
-        float along = dot(to, way);
-        end = along + sqrt(max(0.0, r2 - d2 + along * along));
+        float3 across = axis - normal * facing;
+        float3 a, b;
+        frame_of(normal, a, b);
+        float len2 = dot(across, across);
+        if (len2 > 1e-10)
+        {
+            a = across * rsqrt(len2);
+            b = cross(normal, a);
+        }
+        float2 point = sqrt(sin2) * on_disc(u);
+        float3 projected = across * cone_cos + a * (facing * point.x) + b * point.y;
+        float cosine = sqrt(max(0.0, 1.0 - dot(projected, projected)));
+        way = projected + normal * cosine;
+        inv_pdf = PI * facing * sin2 / max(cosine, 1e-6);
     }
     else
     {
-        end = sqrt(d2) * cos_theta - sqrt(max(0.0, r2 - d2 * sin_theta2));
+        // A cone across the horizon still has a finite density at its rim.
+        // This stable expression also handles tiny distant lamps.
+        float spread = sin2 / (1.0 + cone_cos);
+        float off_axis = u.x * spread;
+        float3 a, b;
+        frame_of(axis, a, b);
+        float phi = TURN * u.y;
+        way = axis * (1.0 - off_axis) + sqrt(off_axis * (2.0 - off_axis)) * (a * cos(phi) + b * sin(phi));
+        inv_pdf = TURN * spread;
     }
-    end = max(end, 1e-3);
+    // Stop visibility at the first luminous surface along this direction.
+    float along = dot(to, way);
+    float3 across = cross(to, way);
+    float reach = sqrt(max(0.0, r2 - dot(across, across)));
+    end = max(along + (inside ? reach : -reach), 1e-3);
     return way;
 }
 #endif
