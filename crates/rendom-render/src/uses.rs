@@ -681,12 +681,11 @@ fn thing<'a>(
             },
             Vec::new(),
         ),
-        Build::Water { .. } => return Err(Error::new(
-            rendom_core::Failure::Refused,
-            "scene.not_yet",
-            "water drawing is not available in this build",
-            "remove the water object",
-        )),
+        Build::Water { waves, length, wind, cell, bed } => (
+            "water",
+            json(&(at, yaw, size, waves, length, wind, cell, bed)),
+            Vec::new(),
+        ),
         Build::Field { shape: None, .. } => (
             "field",
             if *pitch == 0.0 && *roll == 0.0 {

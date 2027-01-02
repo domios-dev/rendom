@@ -1,65 +1,35 @@
-# Pool water
+# Pool Water
 
-A pool uses `build.kind: water` under `film.rules: 2`. Its `at.z` sets the still
-water level. Its width, length and yaw set the footprint of a grid fixed in
-world space. The surface height and normal between corners come from the
-triangle at that point.
+Give a pool a moving surface, then ask for its height, normal and depth anywhere in its footprint.
 
-- `waves` is the maximum vertical offset in metres.
-- `length` is the longest wavelength in metres.
+## Example
+
+```sh gpu
+rendom scene new --name water_demo --by a
+rendom scene add pool class=block size=[2,2,1] on=ground build='{"kind":"water","waves":0.1,"length":1,"wind":0}' --by a
+rendom scene set looks.teal '{"kind":"material.plain","values":{"colour":[0.03,0.24,0.26]}}' pool.look teal --by a
+rendom scene set frame '[960,540]' s1.camera.0.pos '[3,-4,3]' s1.camera.0.target '[0,0,0.3]' --by a
+rendom frame --at 1 --quality fast --out out/water.png
+```
+
+```json expect
+{"ok": true, "command": "frame", "data": {"check": {"verdict": "pass"}}}
+```
+
+Ask the same moment with `rendom probe pool --at 1 --place 0,0`. The answer gives the surface in metres and the upward normal in world space. Outside the pool or where the bed is dry, the surface is null.
+
+## Five values
+
+- `at.z` sets the still water level. The width, length and yaw of the pool box set its footprint.
+- `waves` is the maximum vertical offset in metres. `length` is the longest wavelength in metres.
 - `wind` is the direction in degrees, counterclockwise from world +X.
-- `cell` is the grid spacing in metres and defaults to 0.1. The last cell on
-  either axis may be shorter. If an axis needs more than 512 cells,
-  `water.too_fine` gives the minimum spacing.
-- `bed` names a stationary solid or mesh. The query samples its elevation at
-  each grid corner. Without a bed hit, the bottom of the pool box supplies the
-  elevation at that corner.
+- `cell` sets grid spacing in metres, 0.1 by default. Each axis allows up to 512 cells.
+- `bed` names a stationary solid or mesh. At a corner without a bed hit, depth is measured to the bottom of the pool box.
 
-## Ask the surface at one place
+## Picture
 
-Save this as `scene.json` in an empty folder.
+Run `rendom guide water --picture` to write `water.png` from the example above.
 
-```json
-{
-  "schema": "rendom.scene/1",
-  "name": "stone_pool",
-  "seed": 1,
-  "frame": [1920, 1080],
-  "film": {"rules": 2},
-  "objects": [
-    {
-      "name": "bed",
-      "class": "block",
-      "at": [0, 0, -0.5],
-      "size": [4, 3, 0.4],
-      "look": "stone"
-    },
-    {
-      "name": "pool",
-      "class": "block",
-      "at": [0, 0, 0],
-      "size": [3.8, 2.8, 2],
-      "look": "stone",
-      "build": {"kind": "water", "waves": 0.05, "length": 1.2, "wind": 35, "bed": "bed"}
-    }
-  ],
-  "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.55, 0.47, 0.39]}}},
-  "shots": [
-    {
-      "name": "above",
-      "from": 0,
-      "to": 2,
-      "shutter": 0,
-      "camera": [{"at": 0, "pos": [2, -4, 3], "target": [0, 0, 0], "vfov": 40}]
-    }
-  ]
-}
-```
+## Usual mistake
 
-```sh
-rendom probe pool --at 1.5 --place 0.2,0.3
-```
-
-The answer gives the height and depth in metres and the upward normal in
-world coordinates. A point outside the pool or above a dry part of the bed
-returns a null surface.
+- A pool needs `film.rules` set to 2. If the grid is too fine, `water.too_fine` gives the spacing that fits.

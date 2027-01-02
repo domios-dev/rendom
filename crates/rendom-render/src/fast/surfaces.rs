@@ -560,6 +560,7 @@ fn resolve_source(
         .define("PATTERNS", u32::from(geometry.has_mesh_patterns()))
         .define("LOD_MESHLETS", u32::from(geometry.has_lod_meshlets()))
         .define("LOD_PARTS", u32::from(geometry.has_lod_parts()));
+    let source = if geometry.has_pool_meshes() { source.define("POOL_MESHES", 1u32) } else { source };
     if copy_bits == 0 {
         source
     } else {

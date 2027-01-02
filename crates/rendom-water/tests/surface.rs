@@ -1,7 +1,6 @@
 use rendom_core::math::{dot, sub};
 use rendom_core::{FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_scene::{Build, Scene, Snapshot};
-use rendom_solid::Solid;
 use rendom_water::Water;
 use std::path::{Path, PathBuf};
 
@@ -41,8 +40,7 @@ fn snapshot(scene: Scene, folder: &Path) -> Snapshot {
 fn answers_on_the_emitted_triangles_at_early_and_late_ticks() {
     let (scene, folder, name) = pool_scene(None);
     let snapshot = snapshot(scene, &folder);
-    let solid = Solid::prepare(&snapshot).unwrap();
-    let water = Water::prepare(&snapshot, &name, &solid).unwrap();
+    let water = Water::prepare(snapshot.film(), &name).unwrap();
     let triangles: Vec<_> = water.grid().triangles().collect();
     for tick in [Tick(48_000), Tick(48_000 * 60 * 60 * 3)] {
         let waves = water.waves_at(tick);
@@ -73,8 +71,7 @@ fn answers_on_the_emitted_triangles_at_early_and_late_ticks() {
 fn named_bed_is_sampled_in_world_space() {
     let (scene, folder, name) = pool_scene(Some("slope"));
     let snapshot = snapshot(scene, &folder);
-    let solid = Solid::prepare(&snapshot).unwrap();
-    let water = Water::prepare(&snapshot, &name, &solid).unwrap();
+    let water = Water::prepare(snapshot.film(), &name).unwrap();
     let bed = water.bed();
     assert!(bed.iter().any(|&z| z != bed[0]));
     let query = water.at([-2.2, -1.7], Tick(0)).unwrap();
@@ -86,8 +83,7 @@ fn rejects_moving_beds_overlapping_pools_and_oversized_grids() {
     let (scene, folder, name) = pool_scene(Some("turning"));
     let error = |scene| {
         let snapshot = snapshot(scene, &folder);
-        let solid = Solid::prepare(&snapshot).unwrap();
-        Water::prepare(&snapshot, &name, &solid).err().unwrap()
+        Water::prepare(snapshot.film(), &name).err().unwrap()
     };
     assert_eq!(error(scene.clone()).code, "water.bed_moves");
 

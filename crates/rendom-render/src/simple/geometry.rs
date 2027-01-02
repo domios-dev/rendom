@@ -1044,6 +1044,9 @@ fn read_sheet(path: &Path, layer: &LayerFile) -> Result<Sheet, Error> {
 }
 
 impl Geometry {
+    pub(crate) fn has_pool_meshes(&self) -> bool {
+        self.own.has_pool_meshes()
+    }
     /// Compiles the passes, the film's distance function in three of them.
     pub fn new(shaders: &mut Shaders, world: &World, film: Film) -> Result<Self, Error> {
         Self::make(shaders, world, film, true, false, false, None)
@@ -1175,12 +1178,15 @@ impl Geometry {
                 cloth_sheets.insert(object.name.clone(), (key, Arc::new(sheet)));
             }
         }
+        let water = prepare_water(film, &mut meshes)?;
         let mesh = |object: &Object| match &object.build {
             Build::Mesh { digest, .. } => meshes.get(digest).map(Arc::as_ref),
+            Build::Water { .. } => water.get(&object.name).map(|pool| meshes[&pool.mesh].as_ref()),
             _ => None,
         };
         let mesh_key = |object: &Object| match &object.build {
             Build::Mesh { digest, .. } => Some(*digest),
+            Build::Water { .. } => water.get(&object.name).map(|pool| pool.mesh),
             _ => None,
         };
         let mesh_colour_key = |object: &Object| match &object.build {
@@ -1512,22 +1518,11 @@ impl Geometry {
             .objects
             .iter()
             .any(|o| !o.hidden && matches!(&o.build, Build::Points { table, .. } if table.rows() > 0));
-        let own = if fast_only {
-            rendom_geometry::Geometry::new_fast_with_cache(
-                &gpu,
-                &mut with,
-                &there,
-                need_shadow,
-                cache.as_deref_mut().map(|c| &mut c.geometry),
-            )
-        } else {
-            rendom_geometry::Geometry::new_with_cache(
-                &gpu,
-                &mut with,
-                &there,
-                cache.as_deref_mut().map(|c| &mut c.geometry),
-            )
-        };
+        let pools: Vec<_> = water.values().cloned().collect();
+        let own = rendom_geometry::Geometry::new_with_pools(
+            &gpu, &mut with, &there, &pools, fast_only, need_shadow,
+            cache.as_deref_mut().map(|c| &mut c.geometry),
+        );
         let own = own.map_err(|error| with.error.take().unwrap_or_else(|| of_card(error)))?;
         let geom_stats = cache
             .as_deref()
@@ -1791,6 +1786,23 @@ impl Geometry {
         let actor = self.skinned.iter().find(|a| a.name.as_str() == name)?;
         crate::wake::root_at(&actor.mesh, name, state, world_box, seconds, performed, actor.hang.is_none())
     }
+}
+
+fn prepare_water(
+    film: Film<'_>, meshes: &mut BTreeMap<Digest, Arc<Mesh>>,
+) -> Result<BTreeMap<Name, rendom_geometry::water::Pool>, Error> {
+    let mut pools = BTreeMap::new();
+    for object in &film.scene.objects {
+        if object.hidden || !matches!(object.build, Build::Water { .. }) {
+            continue;
+        }
+        let water = Arc::new(rendom_water::Water::prepare(film, &object.name)?);
+        let grid = water.grid();
+        let key = Digest::of(&crate::identity::json(&("pool", &object.name, object.size, grid.cells, grid.cell)));
+        meshes.insert(key, Arc::new(rendom_geometry::water::mesh(&water, object.size[2])));
+        pools.insert(object.name.clone(), rendom_geometry::water::Pool { mesh: key, water });
+    }
+    Ok(pools)
 }
 
 /// The object IDs that a rendered shared field can hit.

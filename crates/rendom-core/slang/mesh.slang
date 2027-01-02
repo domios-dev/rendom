@@ -12,7 +12,7 @@ struct MeshRest
     float3 size;             // of its box in the unit of its normals
     uint first_colour;       // of its corners; NO_COLOURS: it has none
     uint solid;              // so many of its triangles are solid; those behind them have an edge of a picture in them
-    uint asks;               // are there such?
+    uint asks;               // bit 0: cutouts; bit 1: the hit stays on the triangle
 };
 
 StructuredBuffer<uint> mesh_of;          // for each row of pieces and bodies: 0 no mesh, else its number counted from 1
@@ -20,4 +20,6 @@ StructuredBuffer<MeshRest> meshes;
 
 bool isMesh(uint row) { return mesh_of[storedRow(row)] != 0; }
 MeshRest meshOf(uint row) { return meshes[mesh_of[storedRow(row)] - 1]; }
+bool meshHasCutouts(MeshRest mesh) { return (mesh.asks & 1u) != 0u; }
+bool meshKeepsHitPlace(MeshRest mesh) { return (mesh.asks & 2u) != 0u; }
 #endif

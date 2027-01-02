@@ -55,6 +55,7 @@ mod layers;
 mod letters;
 mod meshes;
 mod stone;
+pub mod water;
 mod world;
 
 pub use cache::{GeometryCache, GeometryCacheStats, load_prepared, save_prepared};

@@ -368,6 +368,12 @@
     "height": 380,
     "width": 540
   },
+  "water": {
+    "bytes": 45376,
+    "example_sha256": "47e68598731a8492a86d25883406b5b262b24ffa4c19e2bc1e0f8c3feb3415a4",
+    "height": 270,
+    "width": 480
+  },
   "wind": {
     "bytes": 47635,
     "example_sha256": "c798d09e1cbb5a4ac6b574a6607c1ae18992c45a9461c4b6fff3f416ca89929d",

@@ -73,7 +73,7 @@ void main(uint3 id : SV_DispatchThreadID)
         shape = meshOf(row).shape_ref;
         mask = range.seen << 4;
         // but about those that a picture cuts: they say so themselves
-        opacity = meshOf(row).asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
+        opacity = meshHasCutouts(meshOf(row)) ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
     }
 #endif
 #if COPY_BITS
@@ -113,7 +113,7 @@ void main(uint3 id : SV_DispatchThreadID)
             MeshRest mesh = meshes[mesh_of[k.first] - 1];
             shape = mesh.shape_ref;
             mask = range.seen << 4;
-            opacity = mesh.asks != 0 ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
+            opacity = meshHasCutouts(mesh) ? InstanceOpacity::FromShape : InstanceOpacity::Opaque;
         }
 #endif
     }

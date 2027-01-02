@@ -197,7 +197,29 @@ pub const COMMANDS: &[Command] = &[
             needs_gpu: false,
             expect: "For each name in_frame (yes, part, no), screen box in points, stands_on, gap_m, size_m. Over several frames also bad_frames and the first and last of them.",
         },
-        errors: &[UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE, SOLID_UNKNOWN, SOLID_CANNOT],
+        errors: &[
+            UNKNOWN_NAME, UNKNOWN_STRIKE, OUTSIDE, NO_SCENE, SOLID_UNKNOWN, SOLID_CANNOT,
+            ErrorDoc {
+                code: "water.rules",
+                failure: Failure::Refused,
+                when: "A pool requires film.rules set to 2.",
+            },
+            ErrorDoc {
+                code: "water.too_fine",
+                failure: Failure::Refused,
+                when: "A pool needs more than 512 cells on an axis. The answer gives the spacing that fits.",
+            },
+            ErrorDoc {
+                code: "water.overlap",
+                failure: Failure::Refused,
+                when: "Two pool footprints overlap.",
+            },
+            ErrorDoc {
+                code: "water.bed_moves",
+                failure: Failure::Refused,
+                when: "The named bed moves during the film.",
+            },
+        ],
         next: "If something is outside, the answer names the change that brings it back.",
         needs_gpu: false,
         run: Action::Json(|rest| run(0, rest, probe)),
@@ -630,10 +652,10 @@ fn probe_water(words: &Words, place: &str) -> Answer {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (snapshot, solid) = load::with_solid(&loaded.scene, &time, folder, Some(&path))?;
-    let time = snapshot.film().time;
-    let tick = moment(at, Some(time))?.resolve(&time.strikes)?;
-    let water = Water::prepare(&snapshot, &pool, &solid)?;
+    let snapshot = load::snapshot(&loaded.scene, &time, folder, Some(&path))?;
+    let film = snapshot.film();
+    let tick = moment(at, Some(film.time))?.resolve(&film.time.strikes)?;
+    let water = Water::prepare(film, &pool)?;
     let surface = water.at(place, tick).map(|surface| {
         json!({"height_m": surface.height, "normal": surface.up, "depth_m": surface.depth})
     });

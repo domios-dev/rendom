@@ -518,6 +518,10 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
                                 + w.z * max(dot(p2 - lifted, local_norm), 0.0));
         shift += rem * local_norm;
 
+#if POOL_MESHES
+        if (meshKeepsHitPlace(m)) shift = float3(0.0);
+#endif
+
 #if COPY_BITS
         float3 world_place = in_copy
             ? n.place + leanBy(k.lean, rotate(n.turn, (body.rest_place * k.scale + rotate(body.rest_turn, local_place + shift)) * m_grown))
@@ -534,7 +538,11 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
             ? (abs(n.place) + abs(body.rest_place * k.scale * m_grown) + m_half * m_grown)
             : (abs(mid) + half_size);
         float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
-        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0
+#if POOL_MESHES
+            && !meshKeepsHitPlace(m)
+#endif
+        )
             world_place += world_face * (2e-6 * (mesh_scale - world_scale));
         float3 hit_n = facingRay(normalize(world_norm), ray.way);
         float3 hit_col = mr.colour * meshColourFromTri(m, tri, shares);
@@ -545,7 +553,11 @@ void reconstruct(uint2 vis, inout Ray ray, uint2 pixel, bool at_center, uint2 sa
         float world_scale = max(wp_abs.x, max(wp_abs.y, wp_abs.z));
         float3 ms_abs = abs(mid) + half_size;
         float mesh_scale = max(ms_abs.x, max(ms_abs.y, ms_abs.z));
-        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0)
+        if (mesh_scale > 2.0 * max(world_scale, 1.0) && dot(face, face) > 0.0
+#if POOL_MESHES
+            && !meshKeepsHitPlace(m)
+#endif
+        )
             world_place += world_face * (2e-6 * (mesh_scale - world_scale));
         float3 hit_n = facingRay(rotate(m_turn, local_norm), ray.way);
         float3 hit_col = mr.colour * meshColourFromTri(m, tri, shares);

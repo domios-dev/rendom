@@ -2,13 +2,13 @@
 
 use rendom_core::math::{Vec3, cross, normalize, sub};
 use rendom_core::{Digest, Error, Failure, Name, Tick};
-use rendom_scene::{Build, Film, Object, Snapshot, WorldBox};
-use rendom_solid::{Solid, What};
+use rendom_scene::{Build, Film, Object};
+use rendom_solid::NamedRest;
 use std::f64::consts::TAU;
 
 const MAX_CELLS: u32 = 512;
 const DEFAULT_CELL: f32 = 0.1;
-const WAVE_COUNT: usize = 16;
+pub const WAVE_COUNT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
@@ -48,12 +48,12 @@ pub struct Grid {
 
 impl Grid {
     fn new(object: &Object, cell: Option<f32>) -> Result<Self, Error> {
-        let [width, length, _] = object.size;
+        let [width, length, depth] = object.size;
         let size = [width, length];
         let cell = cell.unwrap_or(DEFAULT_CELL);
         if !size
             .into_iter()
-            .chain([cell])
+            .chain([cell, depth])
             .all(|n| n.is_finite() && n > 0.0)
         {
             return Err(refuse(
@@ -145,8 +145,7 @@ pub struct Water {
 }
 
 impl Water {
-    pub fn prepare(snapshot: &Snapshot, pool: &Name, solid: &Solid) -> Result<Self, Error> {
-        let film = snapshot.film();
+    pub fn prepare(film: Film<'_>, pool: &Name) -> Result<Self, Error> {
         let Some(object) = film.scene.object(pool.as_str()) else {
             return Err(Error::new(
                 Failure::Refused,
@@ -202,7 +201,7 @@ impl Water {
             }
         }
         let wave_set = harmonics(object, waves, length, wind)?;
-        let bed = sample_bed(film, solid, object, &grid, bed.as_ref())?;
+        let bed = sample_bed(film, object, &grid, bed.as_ref())?;
         let bytes: Vec<_> = bed.iter().flat_map(|z| z.to_le_bytes()).collect();
         Ok(Self {
             grid,
@@ -348,7 +347,6 @@ fn externally_moved(film: Film<'_>, object: &Object) -> bool {
 
 fn sample_bed(
     film: Film<'_>,
-    solid: &Solid,
     pool: &Object,
     grid: &Grid,
     name: Option<&Name>,
@@ -358,79 +356,26 @@ fn sample_bed(
     let Some(name) = name else {
         return Ok(vec![fallback; ((width + 1) * (length + 1)) as usize]);
     };
-    let object = film.scene.object(name.as_str()).ok_or_else(|| {
-        refuse(
-            "water.bed",
-            pool,
-            format!("names an unknown bed {name}"),
-            "name a rigid solid or mesh",
-        )
-    })?;
-    let moving = match &object.build {
-        Build::Solid { extra, operators } => {
-            !extra.columns.is_empty() || !operators.nodes.is_empty()
-        }
-        Build::Mesh {
-            extra,
-            operators,
-            ticks,
-            hang,
-            ..
-        } => {
-            !extra.columns.is_empty()
-                || !operators.nodes.is_empty()
-                || !ticks.is_empty()
-                || hang.is_some()
-        }
-        _ => {
-            return Err(refuse(
-                "water.bed",
-                pool,
-                format!("cannot use {name} as its bed"),
-                "name a rigid solid or mesh",
-            ));
-        }
-    };
-    let moving_error = || {
-        refuse(
+    let bed = NamedRest::prepare(film, name).map_err(|error| match error.code.as_str() {
+        "solid.moves" => refuse(
             "water.bed_moves",
             pool,
-            format!("has a bed {name} that is not static"),
+            format!("has a moving bed {name}"),
             "name a stationary rigid bed",
-        )
-    };
-    if moving || externally_moved(film, object) {
-        return Err(moving_error());
-    }
-    if solid.left_out().contains(name) {
-        return Err(moving_error());
-    }
-    let first = film
-        .scene
-        .shots
-        .first()
-        .map(|shot| shot.from.resolve(&film.time.strikes))
-        .transpose()?
-        .unwrap_or(Tick(0));
-    let state = film.state_at(first)?;
-    let here = solid.at(film, &state)?;
-    let bounds = WorldBox {
-        middle: object.at,
-        size: object.body(),
-        turn: object.turn(),
-    }
-    .corners();
-    let above = bounds
-        .iter()
-        .map(|p| p[2])
-        .fold(f32::NEG_INFINITY, f32::max);
-    let below = bounds.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+        ),
+        "solid.unknown" | "solid.cannot" => refuse(
+            "water.bed",
+            pool,
+            format!("cannot use {name} as its bed"),
+            "name a visible rigid solid or mesh",
+        ),
+        _ => error,
+    })?;
     let mut depths = Vec::with_capacity(((width + 1) * (length + 1)) as usize);
     for y in 0..=length {
         for x in 0..=width {
-            let [x, y] = grid.world_xy(grid.local_corner(x, y));
-            let hit = here.below([x, y, above], above - below, What::Only(name))?;
-            depths.push(hit.map_or(fallback, |hit| hit.place[2]));
+            let place = grid.world_xy(grid.local_corner(x, y));
+            depths.push(bed.height(place).unwrap_or(fallback));
         }
     }
     Ok(depths)
