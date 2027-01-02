@@ -2,13 +2,15 @@ use crate::accel::{AccelInner, Kind};
 use crate::device::{Core, Fault, lock};
 use crate::graphics::GraphicsPipelineInner;
 use crate::kernel::{KernelInner, descriptor};
-use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE, WRITES};
-use crate::{Accel, Buffer, Device, Error, Image, Kernel, Result};
+use crate::memory::{BufferInner, ImageInner, Memory, Touched, Use, WHOLE};
+use crate::{Accel, Answers, Buffer, Device, Error, Image, Kernel, Result, Ticket};
 use ash::vk;
 use rendom_shader::ParamKind;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// How a `SamplerState` reads a texture. Outside the picture the edge goes on unless wrapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,22 @@ pub enum Binding {
     Constants(Arc<[u8]>),
 }
 
+pub(crate) enum BindingValues<'a> {
+    Named(&'a [(&'a str, Binding)]),
+    NamedDraw(&'a [(String, Binding)]),
+    Slots(&'a [Option<Binding>]),
+}
+
+impl<'a> BindingValues<'a> {
+    pub(crate) fn get(&self, index: usize, name: &str) -> Option<&'a Binding> {
+        match self {
+            Self::Named(bindings) => bindings.iter().find(|(n, _)| *n == name).map(|(_, b)| b),
+            Self::NamedDraw(bindings) => bindings.iter().find(|(n, _)| n == name).map(|(_, b)| b),
+            Self::Slots(bindings) => bindings.get(index).and_then(Option::as_ref),
+        }
+    }
+}
+
 type S = vk::PipelineStageFlags2;
 type A = vk::AccessFlags2;
 
@@ -51,14 +69,16 @@ const MAX_FREE_COMMANDS: usize = 8;
 /// What a list uses, kept until the card has finished it.
 pub(crate) enum Held {
     Buffer(Use),
-    Image {
-        image: Arc<ImageInner>,
-        /// This list brings it into its layout.
-        first: bool,
-    },
     Accel(Arc<AccelInner>),
     Kernel(#[expect(dead_code, reason = "only kept alive")] Arc<KernelInner>),
     GraphicsPipeline(#[expect(dead_code, reason = "only kept alive")] Arc<GraphicsPipelineInner>),
+}
+
+struct ImageUse {
+    image: Arc<ImageInner>,
+    before: Touched,
+    after: Touched,
+    wrote: bool,
 }
 
 /// A list of work for the card. Whatever a command touches is waited for as needed: nobody writes a barrier.
@@ -69,6 +89,7 @@ pub struct Commands {
     pool: vk::CommandPool,
     pub(crate) cb: vk::CommandBuffer,
     queries: vk::QueryPool,
+    packed: Vec<PackedSizes>,
     stamps: u32,
     descriptors: Vec<vk::DescriptorPool>,
     used_pools: usize,
@@ -77,10 +98,11 @@ pub struct Commands {
     pub(crate) keep: Vec<Held>,
     waits: Vec<crate::memory::Barrier>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    image_uses: HashMap<vk::Image, ImageUse>,
 }
 
-/// The answers to [`Commands::packed_sizes`], once the list has been worked through.
-pub(crate) struct PackedSizes {
+/// A pending question stored with the submission that asks it.
+struct PackedSizes {
     core: Arc<Core>,
     pool: vk::QueryPool,
     count: u32,
@@ -104,9 +126,9 @@ impl Drop for PackedSizes {
 
 /// Work that was handed to the card.
 pub struct Submission {
-    value: u64,
+    ticket: Ticket,
     commands: Mutex<Option<Commands>>,
-    ticks: OnceLock<Result<Vec<u64>>>,
+    answers: OnceLock<Result<Answers>>,
 }
 
 impl Device {
@@ -127,6 +149,9 @@ impl Device {
     pub fn submit(&self, mut c: Commands) -> Result<Arc<Submission>> {
         let core = &self.0.core;
         core.alive()?;
+        if !Arc::ptr_eq(core, &c.core) {
+            return Err(Error::new("gpu.commands", "The list belongs to another device", "Submit it to its original device."));
+        }
         c.touch_host();
         if core.fault(Fault::BreakRule) {
             let b = core.buffer("broken rule", 16, Memory::Device)?;
@@ -144,7 +169,18 @@ impl Device {
                 return Err(core.error("start work", vk::Result::ERROR_DEVICE_LOST));
             }
             let queue = lock(&core.queue);
-            let value = core.next.load(SeqCst);
+            core.alive()?;
+            let committed = core.committed.load(SeqCst);
+            let value = crate::ticket::next_number(committed)?;
+            for use_ in c.image_uses.values() {
+                if !lock(&use_.image.touched).same_image_use(use_.before) {
+                    return Err(Error::new(
+                        "gpu.image_order",
+                        format!("'{}' changed while this list was recorded", use_.image.name),
+                        "Record and submit lists that share an image in queue order.",
+                    ));
+                }
+            }
             let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(c.cb)];
             let signal = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(core.timeline)
@@ -153,20 +189,30 @@ impl Device {
             let info = [vk::SubmitInfo2::default()
                 .command_buffer_infos(&cbs)
                 .signal_semaphore_infos(&signal)];
-            core.next.store(value + 1, SeqCst);
+            core.issuing.store(value, SeqCst);
             core.dev
                 .queue_submit2(*queue, &info, vk::Fence::null())
                 .map_err(|r| {
-                    core.next.store(value, SeqCst);
+                    core.issuing.store(committed, SeqCst);
                     core.error("start work", r)
                 })?;
-            drop(queue);
+            for use_ in c.image_uses.values_mut() {
+                let mut state = lock(&use_.image.touched);
+                if use_.wrote {
+                    use_.after.last_image_write = value;
+                } else {
+                    use_.after.filled = state.filled;
+                }
+                *state = use_.after;
+            }
             let s = Arc::new(Submission {
-                value,
+                ticket: core.tickets.at(value),
                 commands: Mutex::new(Some(c)),
-                ticks: OnceLock::new(),
+                answers: OnceLock::new(),
             });
             lock(&self.0.flying).push(s.clone());
+            core.committed.store(value, SeqCst);
+            drop(queue);
             Ok(s)
         }
     }
@@ -178,19 +224,76 @@ impl Device {
 
     /// Waits for the work and gives the readings of the card's clock, one for each [`Commands::stamp`].
     pub fn wait(&self, s: &Submission, what: &str) -> Result<Vec<u64>> {
-        if s.ticks.get().is_none() {
-            self.0.core.wait(s.value, what)?;
+        Ok(self.wait_answers(s, what)?.stamps.clone())
+    }
+
+    pub fn wait_answers<'a>(&self, s: &'a Submission, what: &str) -> Result<&'a Answers> {
+        let core = &self.0.core;
+        if !core.tickets.at(u64::MAX).includes(s.ticket()) {
+            return Err(Error::new("gpu.ticket", "The ticket belongs to another device", "Ask the device that submitted the work."));
+        }
+        if s.answers.get().is_none() {
+            core.wait(s.value(), what)?;
+            let answers = self.ready_answers(s);
+            // Monotonic timeline semaphore: any earlier submission (e.g. async uploads) is now done too.
+            self.collect();
+            return answers;
+        }
+        self.ready_answers(s)
+    }
+
+    /// The last completed ticket, including every earlier one. This only polls the queue.
+    pub fn done(&self) -> Result<Ticket> {
+        let core = &self.0.core;
+        Ok(core.tickets.at(core.done()?))
+    }
+
+    /// Waits at most the given time for an issued ticket.
+    pub fn wait_ticket(&self, ticket: Ticket, most: Duration) -> Result<()> {
+        let core = &self.0.core;
+        if !core.tickets.at(core.committed.load(SeqCst)).includes(ticket) {
+            return Err(Error::new("gpu.ticket", "The device did not issue this ticket", "Use a ticket from a submitted list."));
+        }
+        core.alive()?;
+        if core.fault(Fault::LoseDeviceAtWait) {
+            return Err(core.error("wait for a ticket", vk::Result::ERROR_DEVICE_LOST));
+        }
+        if self.done()?.includes(ticket) {
+            self.collect();
+            return Ok(());
+        }
+        let (semaphores, values) = ([core.timeline], [ticket.number()]);
+        let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        let nanos = u64::try_from(most.as_nanos()).unwrap_or(u64::MAX);
+        match unsafe { core.dev.wait_semaphores(&wait, nanos) } {
+            Ok(()) if self.done()?.includes(ticket) => { self.collect(); Ok(()) },
+            Ok(()) | Err(vk::Result::TIMEOUT) => Err(Error::new(
+                "gpu.timeout", "The ticket is still in flight", "Check completion again before reading its answers.",
+            )),
+            Err(error) => Err(core.error("wait for a ticket", error)),
+        }
+    }
+
+    /// Answers are available once the submission's ticket has been covered by [`Device::done`].
+    pub fn answers<'a>(&self, s: &'a Submission) -> Result<Option<&'a Answers>> {
+        if self.is_done(s)? {
+            self.ready_answers(s).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn ready_answers<'a>(&self, s: &'a Submission) -> Result<&'a Answers> {
+        if s.answers.get().is_none() {
             if let Some(c) = s.finish(&self.0.core) {
                 self.recycle_commands(c);
             }
-            // Monotonic timeline semaphore: any earlier submission (e.g. async uploads) is now done too.
-            self.collect();
         }
-        // whoever took the list has stored the readings before letting go of its lock
-        s.ticks
+        s.answers
             .get()
-            .cloned()
-            .unwrap_or_else(|| Err(self.0.core.error(what, vk::Result::NOT_READY)))
+            .ok_or_else(|| self.0.core.error("read the submission's answers", vk::Result::NOT_READY))?
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     pub(crate) fn recycle_commands(&self, c: Commands) {
@@ -202,13 +305,17 @@ impl Device {
 
     /// Has the card finished it?
     pub fn is_done(&self, s: &Submission) -> Result<bool> {
-        Ok(self.0.core.done()? >= s.value)
+        Ok(self.done()?.includes(s.ticket()))
     }
 }
 
 impl Submission {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
     pub(crate) fn value(&self) -> u64 {
-        self.value
+        self.ticket.number()
     }
 
     /// Only after the card has finished: reads the clock and gives the list back for new work.
@@ -230,16 +337,20 @@ impl Submission {
         };
         // first of all: whoever sees the readings may read and write the buffers at once
         c.keep.clear();
+        c.image_uses.clear();
         // Release oversized or burst upload arena buffers once the submission has completed.
         c.arena.retain(|b| b.size <= ARENA);
         c.arena.truncate(1);
         // no WAIT flag: a missing reading means the work did not run to its end
-        self.ticks
-            .set(
-                r.map(|_| ticks)
-                    .map_err(|r| core.error("report its clock", r)),
-            )
-            .ok();
+        let answers = r.map_err(|r| core.error("report its clock", r)).and_then(|_| {
+            let mut packed_sizes = Vec::new();
+            for question in c.packed.drain(..) {
+                packed_sizes.extend(question.read()?);
+            }
+            Ok(Answers { stamps: ticks, packed_sizes })
+        });
+        c.packed.clear();
+        self.answers.set(answers).ok();
         Some(c)
     }
 }
@@ -262,6 +373,7 @@ impl Commands {
                 pool,
                 cb: vk::CommandBuffer::null(),
                 queries: vk::QueryPool::null(),
+                packed: vec![],
                 stamps: 0,
                 descriptors: vec![],
                 used_pools: 0,
@@ -270,6 +382,7 @@ impl Commands {
                 keep: vec![],
                 waits: vec![],
                 images: vec![],
+                image_uses: HashMap::new(),
             };
             c.cb = core
                 .dev
@@ -339,49 +452,14 @@ impl Commands {
         write: bool,
         new_layout: vk::ImageLayout,
     ) {
-        let mut t = lock(&i.0.touched);
-        let old_layout = t.layout;
-        let first = !std::mem::replace(&mut t.ready, true);
-        if old_layout != new_layout {
-            let (src_stage, src_access) = if old_layout == vk::ImageLayout::UNDEFINED {
-                (S::NONE, A::NONE)
-            } else {
-                (t.write.0 | t.read.0, t.write.1)
-            };
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: i.0.desc.format.aspect(),
-                ..WHOLE
-            };
-            self.images.push(
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(src_stage)
-                    .src_access_mask(src_access)
-                    .dst_stage_mask(stage)
-                    .dst_access_mask(access)
-                    .old_layout(old_layout)
-                    .new_layout(new_layout)
-                    .image(i.0.image)
-                    .subresource_range(range)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
-            );
-            t.layout = new_layout;
-            if write {
-                t.write = (stage, access & WRITES);
-                t.read = Default::default();
-                t.filled = true;
-            } else {
-                t.write = (stage, A::NONE);
-                t.read = (stage, access);
-            }
-        } else {
-            self.waits.extend(t.touch(stage, access, write));
-        }
-        drop(t);
-        self.keep.push(Held::Image {
-            image: i.0.clone(),
-            first,
+        let use_ = self.image_uses.entry(i.0.image).or_insert_with(|| {
+            let before = *lock(&i.0.touched);
+            ImageUse { image: i.0.clone(), before, after: before, wrote: false }
         });
+        let (wait, barrier) = use_.after.image_access(&i.0, stage, access, write, new_layout);
+        self.waits.extend(wait);
+        self.images.extend(barrier);
+        use_.wrote |= write;
     }
     fn touch_image(&mut self, i: &Image, stage: S, access: A, write: bool) {
         self.touch_image_layout(i, stage, access, write, vk::ImageLayout::GENERAL);
@@ -785,7 +863,7 @@ impl Commands {
         Ok(())
     }
 
-    /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of [`crate::Instance`] and their number.
+    /// Builds a ray structure: a mesh without `instances`, a scene from a buffer of instance records and their number.
     pub fn build(&mut self, a: &Accel, instances: Option<(&Buffer, u32)>) -> Result<()> {
         self.build_inner(a, instances, false)
     }
@@ -807,13 +885,14 @@ impl Commands {
                 (0, m.triangles)
             }
             (Kind::Instances { most, shapes }, Some((b, n))) => {
-                if n > *most || b.size() < n as u64 * 64 {
+                let stride = crate::accel::INSTANCE_RECORD_SIZE;
+                if n > *most || b.size() < u64::from(n) * stride {
                     return wrong(
                         format!(
                             "'{}' holds at most {most} instances and '{}' has room for {}, but {n} are wanted",
                             a.name(),
                             b.name(),
-                            b.size() / 64
+                            b.size() / stride
                         ),
                         "Make the structure and the buffer for the largest number of pieces.",
                     );
@@ -897,8 +976,20 @@ impl Commands {
     }
 
     /// Asks how large structures are without gaps, after they were built in this list.
-    pub(crate) fn packed_sizes(&mut self, of: &[Accel]) -> Result<PackedSizes> {
+    pub(crate) fn packed_sizes(&mut self, of: &[Accel]) -> Result<()> {
+        if of.is_empty() {
+            return Ok(());
+        }
+        let kind = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        let core = self.core.clone();
+        let count = of.len() as u32;
+        let handles: Vec<_> = of.iter().map(|accel| accel.0.handle).collect();
+        let info = vk::QueryPoolCreateInfo::default().query_type(kind).query_count(count);
+        let pool = unsafe { core.dev.create_query_pool(&info, None) }
+            .map_err(|r| core.error("prepare a question about ray structures", r))?;
+        self.packed.push(PackedSizes { core: core.clone(), pool, count });
         for accel in of {
+            self.keep.push(Held::Accel(accel.0.clone()));
             self.touch(
                 &accel.0.touched,
                 S::ACCELERATION_STRUCTURE_BUILD_KHR,
@@ -907,20 +998,11 @@ impl Commands {
             );
         }
         self.flush();
-        let kind = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
-        let core = self.core.clone();
-        let count = of.len() as u32;
-        let handles: Vec<_> = of.iter().map(|accel| accel.0.handle).collect();
         unsafe {
-            let info = vk::QueryPoolCreateInfo::default().query_type(kind).query_count(count);
-            let pool = core
-                .dev
-                .create_query_pool(&info, None)
-                .map_err(|r| core.error("prepare a question about ray structures", r))?;
             core.dev.reset_query_pool(pool, 0, count);
             core.accel.cmd_write_acceleration_structures_properties(self.cb, &handles, kind, pool, 0);
-            Ok(PackedSizes { core, pool, count })
         }
+        Ok(())
     }
 
     /// Writes a structure into a smaller one without its gaps.
@@ -994,6 +1076,16 @@ impl Commands {
         from: [u32; 3],
         count: [u32; 3],
     ) -> Result<()> {
+        self.dispatch_with(k, BindingValues::Named(bindings), from, count)
+    }
+
+    pub(crate) fn dispatch_with(
+        &mut self,
+        k: &Kernel,
+        bindings: BindingValues<'_>,
+        from: [u32; 3],
+        count: [u32; 3],
+    ) -> Result<()> {
         let max = self.core.limits.max_compute_work_group_count;
         if (0..3).any(|i| from[i] as u64 + count[i] as u64 > max[i] as u64) {
             return Err(Error::new(
@@ -1044,7 +1136,8 @@ impl Commands {
                 "Use a 4-byte aligned offset and an indirect buffer of at least 12 bytes.",
             ));
         }
-        let (pipe, sets) = self.prepare_compute(k, bindings, Some(indirect_buffer))?;
+        let (pipe, sets) =
+            self.prepare_compute(k, BindingValues::Named(bindings), Some(indirect_buffer))?;
         let core = self.core.clone();
         unsafe {
             let point = vk::PipelineBindPoint::COMPUTE;
@@ -1062,12 +1155,12 @@ impl Commands {
     fn prepare_compute(
         &mut self,
         k: &Kernel,
-        bindings: &[(&str, Binding)],
+        bindings: BindingValues<'_>,
         indirect_buffer: Option<&Buffer>,
     ) -> Result<(vk::Pipeline, Vec<vk::DescriptorSet>)> {
         // First everything that can fail, then everything that changes what later commands count on.
         let mut matched = vec![];
-        for p in &k.layout().params {
+        for (index, p) in k.layout().params.iter().enumerate() {
             let missing = |has: &str| {
                 Error::new(
                     "gpu.binding",
@@ -1076,9 +1169,7 @@ impl Commands {
                 )
             };
             let given = bindings
-                .iter()
-                .find(|(n, _)| *n == p.name)
-                .map(|(_, b)| b)
+                .get(index, &p.name)
                 .ok_or_else(|| missing("got nothing"))?;
             match (p.kind, given) {
                 (
@@ -1106,7 +1197,9 @@ impl Commands {
             }
             matched.push((p, given));
         }
-        if let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none()) {
+        if let BindingValues::Named(bindings) = bindings
+            && let Some((n, _)) = bindings.iter().find(|(n, _)| k.layout().param(n).is_none())
+        {
             let names: Vec<_> = k.layout().params.iter().map(|p| p.name.as_str()).collect();
             return Err(Error::new(
                 "gpu.binding",
@@ -1264,14 +1357,6 @@ impl Drop for Commands {
         for h in &self.keep {
             match h {
                 Held::Buffer(u) => lock(&u.buffer.touched).doubt(),
-                Held::Image { image, first } => {
-                    let mut t = lock(&image.touched);
-                    t.doubt();
-                    if *first {
-                        (t.ready, t.filled) = (false, false);
-                        t.layout = vk::ImageLayout::UNDEFINED;
-                    }
-                }
                 Held::Accel(a) => {
                     lock(&a.touched).doubt();
                     if let Kind::Instances { shapes, .. } = &a.kind {
@@ -1294,6 +1379,41 @@ impl Drop for Commands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_interleaved_list_publishes_neither_images_nor_a_ticket() -> Result<()> {
+        let gpu = Device::new(crate::DeviceOptions {
+            validation: true,
+            ..crate::DeviceOptions::default()
+        })?;
+        let desc = crate::ImageDesc::new(1, 1, crate::Format::Rgba8);
+        let a = gpu.image("image A", desc)?;
+        let b = gpu.image("image B", desc)?;
+        let mut stale = gpu.commands()?;
+        stale.clear(&a, [1.0; 4]);
+        stale.clear(&b, [1.0; 4]);
+        stale.clear(&a, [0.0; 4]);
+
+        // Change B's committed state after recording it. A must stay untouched even
+        // if submit checks A before it discovers that B's recorded state is stale.
+        let mut intervening = gpu.commands()?;
+        intervening.clear(&b, [0.0; 4]);
+        let before = gpu.submit(intervening)?.ticket();
+        gpu.wait_ticket(before, std::time::Duration::from_secs(5))?;
+        let a_before = *lock(&a.0.touched);
+        let b_before = *lock(&b.0.touched);
+        assert_eq!(a_before.layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b_before.layout, vk::ImageLayout::GENERAL);
+        assert_eq!(gpu.submit(stale).err().unwrap().code, "gpu.image_order");
+        assert!(lock(&a.0.touched).same_image_use(a_before));
+        assert!(lock(&b.0.touched).same_image_use(b_before));
+        assert_eq!(gpu.done()?, before);
+        assert_eq!(
+            gpu.submit(gpu.commands()?)?.ticket().number(),
+            before.number() + 1
+        );
+        gpu.check()
+    }
 
     /// The specification asks for it (7.9, host access); the validation layer does not look for it, and the RTX 4090
     /// works without it as well, so only the barrier itself can be tested.

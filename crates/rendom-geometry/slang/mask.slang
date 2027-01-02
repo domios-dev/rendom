@@ -11,7 +11,7 @@ struct MaskParams
     uint sample;
     uint samples;
 };
-[[vk::push_constant]] ConstantBuffer<MaskParams> params;
+RENDOM_PUSH_CONSTANT ConstantBuffer<MaskParams> params;
 StructuredBuffer<uint> objects;
 StructuredBuffer<Hit> hits;
 RWStructuredBuffer<float> share;

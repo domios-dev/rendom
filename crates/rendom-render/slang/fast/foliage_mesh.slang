@@ -28,7 +28,7 @@ struct MeshDrawPush
     float translucency;
     uint max_per_bucket;
 };
-[[vk::push_constant]] ConstantBuffer<MeshDrawPush> dpush;
+RENDOM_PUSH_CONSTANT ConstantBuffer<MeshDrawPush> dpush;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;

@@ -31,7 +31,7 @@ struct VoxelDrawPush
     uint _pad1;
     uint _pad2;
 };
-[[vk::push_constant]] ConstantBuffer<VoxelDrawPush> vpush;
+RENDOM_PUSH_CONSTANT ConstantBuffer<VoxelDrawPush> vpush;
 
 ConstantBuffer<FoliageCam> cam;
 ConstantBuffer<FoliageLight> light;

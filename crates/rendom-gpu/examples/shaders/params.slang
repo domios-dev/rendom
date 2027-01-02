@@ -7,7 +7,7 @@ struct Params
     uint sample;       // number of the time sample
     uint samples;
     float time;        // seconds, of this sample
-    uint64_t shape;    // the unit box
+    uint64_t shape;    // the unit box reference
 };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 
