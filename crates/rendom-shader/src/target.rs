@@ -47,6 +47,7 @@ impl Target {
                 Some(include_bytes!("../slang/rendom/accel.slang"))
             }
             (Self::Vulkan, "rendom/shape_ref.slang") => Some(include_bytes!("shape_ref.slang")),
+            (Self::Vulkan, "rendom/bindings.slang") => Some(include_bytes!("bindings.slang")),
             (Self::Vulkan, "rendom/hit_metadata.slang") => {
                 Some(include_bytes!("hit_metadata.slang"))
             }

@@ -88,6 +88,7 @@ StructuredBuffer<float3> mesh_corners;
 #define CUT_SET1 1
 #include "fast_cuts.slang"
 #elif MODE == 8
+#include "rendom/bindings.slang"
 #include "rendom/shape_ref.slang"
 struct MeshRest
 {
@@ -99,7 +100,7 @@ struct MeshRest
     uint solid;
     uint asks;
 };
-StructuredBuffer<MeshRest> meshes : register(t0, space1);
+RENDOM_READ_BUFFER(MeshRest, meshes, 0, 1);
 #define CUT_SET1 1
 #include "fast_cuts.slang"
 #elif MODE == 4
