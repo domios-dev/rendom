@@ -282,13 +282,70 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
-    for (used, word) in [
-        (!scene.sounds.is_empty(), "sounds"),
-        (!scene.buses.is_empty(), "buses"),
-        (!scene.rooms.is_empty(), "rooms"),
-    ] {
-        if used {
-            errors.push(locate(not_yet(word), &format!("/{word}"), ""));
+    if !scene.rooms.is_empty() {
+        errors.push(locate(not_yet("rooms"), "/rooms", ""));
+    }
+    let authored_buses: BTreeMap<_, _> = scene.buses.iter().enumerate()
+        .map(|(index, bus)| (bus.name.as_str(), (index, bus))).collect();
+    let known_bus = |name| {
+        ["music", "voice", "effects", "world"].contains(&name)
+            || authored_buses.contains_key(name)
+    };
+    let unknown_bus = |cue: &str, bus: &str| Error::new(
+        Failure::NotFound, "sound.unknown_bus",
+        format!("{cue} uses unknown bus {bus}"), "rendom scene bus set NAME gain=0 --by NAME",
+    );
+    for (index, bus) in scene.buses.iter().enumerate() {
+        let path = format!("/buses/{index}");
+        for name in bus.into.iter().chain(bus.under.iter().map(|under| &under.bus)) {
+            if !known_bus(name.as_str()) {
+                errors.push(locate(unknown_bus(bus.name.as_str(), name.as_str()), &path, "/buses"));
+            }
+        }
+        let mut next = bus.into.as_ref();
+        let mut seen = BTreeSet::new();
+        while let Some(name) = next.filter(|name| seen.insert(name.as_str())) {
+            if name == &bus.name {
+                errors.push(locate(refused(
+                    "sound.bus_cycle", format!("bus {} routes back into itself", bus.name),
+                    "remove one into route",
+                ), &path, "/buses"));
+                break;
+            }
+            // A cycle elsewhere is reported by the buses in that cycle.
+            if let Some((prior, parent)) = authored_buses.get(name.as_str()) {
+                if *prior < index {
+                    break;
+                }
+                next = parent.into.as_ref();
+            } else {
+                break;
+            }
+        }
+    }
+    for (index, cue) in scene.sounds.iter().enumerate() {
+        let path = format!("/sounds/{index}");
+        if cue.at.is_some() || cue.world.is_some() || cue.near.is_some() || cue.far.is_some() {
+            errors.push(locate(not_yet("sound from a place"), &path, "/sounds"));
+        }
+        let bus = cue.routing().0;
+        if !known_bus(bus) {
+            errors.push(locate(unknown_bus(cue.name.as_str(), bus), &path, "/sounds"));
+        }
+        if cue.trim.is_some_and(|[first, last]| first < 0.0 || first >= last) {
+            errors.push(locate(refused(
+                "sound.bad_trim", format!("cue {} has an empty or reversed source trim", cue.name),
+                "give trim=START,END in seconds with 0 <= START < END",
+            ), &format!("{path}/trim"), &path));
+        }
+        for file in &cue.files {
+            if let Some(fault) = path_fault(file) {
+                errors.push(locate(refused(
+                    "scene.path",
+                    format!("sound path {file:?} {fault}"),
+                    "write a WAV or FLAC path relative to the scene folder",
+                ), &path, "/sounds"));
+            }
         }
     }
     if let Some(rules) = scene.film.rules

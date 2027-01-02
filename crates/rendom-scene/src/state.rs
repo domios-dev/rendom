@@ -607,7 +607,11 @@ fn pose_on(
     if !acts.is_empty() && let Build::Mesh { ik, .. } = &object.build {
         for target in ik {
             let mut first = None::<Tick>;
-            for act in acts.iter().filter(|act| act.who == object.name && act.deed.leads_limb(&target.name)) {
+            for act in acts.iter().filter(|act| {
+                act.who == object.name
+                    && matches!(act.deed, crate::Deed::LookAt { .. })
+                    && act.deed.leads_limb(&target.name)
+            }) {
                 let start = act.from.resolve(strikes)?;
                 first = Some(first.map_or(start, |known| known.min(start)));
             }

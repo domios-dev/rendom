@@ -683,7 +683,9 @@ impl Performed {
                     !(self.first..=self.known).contains(at)
                         || [step.before, step.after].into_iter().any(|base| {
                             !base.place.into_iter().chain(base.turn).chain(base.scale).all(f32::is_finite)
-                                || base.clips.iter().any(|clip| clip.weight != 0.0)
+                                || base.clips.iter().any(|clip| {
+                                    !clip.time.is_finite() || !(0.0..=1.0).contains(&clip.weight)
+                                })
                         })
                 })
             {
@@ -715,6 +717,14 @@ impl Performed {
     }
 }
 
+/// Side of a footfall on a biped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Foot {
+    Left,
+    Right,
+}
+
 /// An occurrence reported by the performer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -724,6 +734,14 @@ pub struct Event {
     pub place: Vec3,
     pub strength: f32,
     pub ground: Option<rendom_core::ObjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot: Option<Foot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_from: Option<Tick>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_swing_share: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_peak_foot_speed: Option<f32>,
 }
 
 /// A script declaration that supplied act strikes in this performance.
@@ -858,7 +876,19 @@ impl Snapshot {
                 };
                 found.push(Event { tick: Tick(i64::from(tick)), who: object.name.clone(), what: what.clone(),
                     place: places[row], strength: strengths[row],
-                    ground: (grounds[row] != 0).then_some(rendom_core::ObjectId(grounds[row])) });
+                    ground: (grounds[row] != 0).then_some(rendom_core::ObjectId(grounds[row])),
+                    foot: match data.u32s("foot").and_then(|feet| feet.get(row)) {
+                        Some(1) => Some(Foot::Left),
+                        Some(2) => Some(Foot::Right),
+                        _ => None,
+                    },
+                    swing_from: (number == 3).then(|| data.i32s("swing_from")
+                        .and_then(|values| values.get(row)).map(|&tick| Tick(i64::from(tick)))).flatten(),
+                    clip_swing_share: (number == 3).then(|| data.f32s("clip_swing_share")
+                        .and_then(|values| values.get(row)).copied()).flatten(),
+                    clip_peak_foot_speed: (number == 3).then(|| data.f32s("clip_peak_foot_speed")
+                        .and_then(|values| values.get(row)).copied()).flatten(),
+                });
             }
         }
         found.sort_by_key(|event| event.tick);

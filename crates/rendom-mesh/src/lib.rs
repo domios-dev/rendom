@@ -41,7 +41,7 @@ pub use meshlet::{
 };
 pub use picture::Picture;
 pub use retarget::{
-    CANONICAL_CHAINS, ChainMapping, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig,
+    CANONICAL_CHAINS, ChainMapping, ClipGait, FootContact, GaitLeg, GaitRig, DEFAULT_PLANT_HEIGHT, DEFAULT_PLANT_SPEED, HandIkConfig,
     HandIkMode, HandSolver, RETARGET_MAP_SCHEMA, RestOffset, RetargetErrorStats, RetargetGapFrame,
     RetargetHeightFit, RetargetIkConfig, RetargetIssue, RetargetLegMetrics, RetargetMap,
     RetargetMetrics, RetargetOverride, RetargetSession, RetargetSoleGap, RetargetSpeedChange,
