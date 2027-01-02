@@ -1323,11 +1323,13 @@ impl Displayed {
     }
 }
 
-fn script_error(error: &Error, scene: &rendom_scene::Scene) -> bool {
-    error.code.starts_with("script.") || error.place.as_ref().is_some_and(|place| {
-        place.file.ends_with(".luau")
-            || scene.scripts.iter().any(|script| script.file() == place.file)
-    })
+fn script_error(error: &Error, scene: &rendom_scene::Scene, changed: &[String]) -> bool {
+    error.code.starts_with("script.")
+        || error.place.as_ref().is_some_and(|place| place.file.ends_with(".luau"))
+        || scene.scripts.iter().any(|script| {
+            error.place.as_ref().is_some_and(|place| place.file == script.file())
+                || changed.iter().any(|path| Path::new(path).ends_with(script.file()))
+        })
 }
 
 fn save_error(error: &Error, path: &str) -> String {
@@ -3913,7 +3915,7 @@ pub(super) fn execute(asked: Asked) -> Result<(Value, Vec<String>), Error> {
                                     opening.changed.first().map_or("scene", String::as_str),
                                 );
                                 log("play", format!("save error [{}]: {line}", error.code));
-                                if script_error(&error, scene.source()) {
+                                if script_error(&error, scene.source(), &opening.changed) {
                                     script_status = Some(line);
                                 } else {
                                     status = Some(line);
