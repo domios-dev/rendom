@@ -359,12 +359,33 @@ pub(crate) fn check_located(
     }
     for (index, cue) in scene.sounds.iter().enumerate() {
         let path = format!("/sounds/{index}");
-        if cue.world.is_some() {
-            errors.push(locate(
-                not_yet("sound world track"),
-                &format!("{path}/world"),
-                &path,
-            ));
+        if let Some(world) = &cue.world {
+            if cue.at.is_none() {
+                errors.push(locate(
+                    refused(
+                        "sound.no_place",
+                        format!("cue {} sets world without at", cue.name),
+                        "give at=OBJECT or remove world",
+                    ),
+                    &format!("{path}/world"),
+                    &path,
+                ));
+            }
+            if world
+                .keys
+                .iter()
+                .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
+            {
+                errors.push(locate(
+                    refused(
+                        "sound.bad_world",
+                        format!("cue {} world values must lie in 0..=1", cue.name),
+                        "set every world key value between 0 (film) and 1 (place)",
+                    ),
+                    &format!("{path}/world"),
+                    &path,
+                ));
+            }
         }
         if let Some(at) = &cue.at {
             if scene.object(at.as_str()).is_none() {

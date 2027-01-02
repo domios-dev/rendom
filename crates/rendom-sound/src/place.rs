@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 /// Sample rate shared with the film mixer.
 const RATE: i64 = 48_000;
-/// Substep size in samples for equal-power pan & filter linearization (0.33 ms, divides 480, 960, 2400, 48_000).
-const SUBSTEP: i64 = 16;
+/// Substep size in samples for equal-power pan & filter linearization (1.0 ms, divides 480, 960, 2400, 48_000).
+const SUBSTEP: i64 = 48;
 
 /// Named knobs controlling spatial placement so tools and agents can list, set and read them back.
 pub const KNOBS: &[Knob] = &[
@@ -234,6 +234,58 @@ pub enum SourcePlace {
     Point(Vec3),
 }
 
+/// Share of a placed sound heard from its world position (1) versus directly on the film (0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldShare {
+    pub keys: Vec<(i64, f32)>,
+    pub steps: bool,
+}
+
+impl WorldShare {
+    pub fn constant(value: f32) -> Self {
+        let v = value.clamp(0.0, 1.0);
+        if v == 1.0 {
+            Self::default()
+        } else {
+            Self {
+                keys: vec![(0, v)],
+                steps: true,
+            }
+        }
+    }
+
+    pub fn is_always_world(&self) -> bool {
+        self.keys.is_empty() || self.keys.iter().all(|&(_, v)| v >= 1.0)
+    }
+
+    pub fn at(&self, tick: i64, cut_smooth: i64) -> f32 {
+        if self.keys.is_empty() {
+            return 1.0;
+        }
+        let next = self.keys.partition_point(|&(time, _)| time <= tick);
+        match (next.checked_sub(1), self.keys.get(next)) {
+            (None, Some(&(_, value))) => value.clamp(0.0, 1.0),
+            (Some(i), Some(&(end, to))) if !self.steps => {
+                let (start, from) = self.keys[i];
+                let share = ((tick as i128 - start as i128) as f64
+                    / (end as i128 - start as i128) as f64) as f32;
+                (from + (to - from) * share).clamp(0.0, 1.0)
+            }
+            (Some(i), _) => {
+                let (start, cur) = self.keys[i];
+                // Smooth stepped hold transitions over cut_smooth so world never clicks.
+                if self.steps && i > 0 && tick >= start && tick < start.saturating_add(cut_smooth) {
+                    let prev = self.keys[i - 1].1;
+                    let u = (tick - start) as f32 / cut_smooth.max(1) as f32;
+                    return (prev + (cur - prev) * smooth_step(u)).clamp(0.0, 1.0);
+                }
+                cur.clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
+    }
+}
+
 /// Spatial placement parameters of one cue occurrence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
@@ -242,6 +294,8 @@ pub struct Placement {
     pub near: f32,
     /// Distance in metres where the sound reaches silence.
     pub far: f32,
+    /// Share heard from the object (1) versus directly on the film (0).
+    pub world: WorldShare,
 }
 
 impl Placement {
@@ -250,6 +304,7 @@ impl Placement {
             source: SourcePlace::Object(name),
             near,
             far,
+            world: WorldShare::default(),
         }
     }
 
@@ -258,7 +313,13 @@ impl Placement {
             source: SourcePlace::Point(at),
             near,
             far,
+            world: WorldShare::default(),
         }
+    }
+
+    pub fn with_world(mut self, world: WorldShare) -> Self {
+        self.world = world;
+        self
     }
 }
 
@@ -353,22 +414,39 @@ impl LowPass {
     }
 
     #[inline]
+    pub(crate) fn push_fast(&mut self, x: f32, alpha: f32) -> f32 {
+        let y1 = self.y1 + alpha * (x - self.y1);
+        let y2 = self.y2 + alpha * (y1 - self.y2);
+        self.y1 = y1;
+        self.y2 = y2;
+        y2
+    }
+
+    #[inline]
+    pub(crate) fn flush(&mut self) {
+        if self.y1.abs() < 1.0e-20 {
+            self.y1 = 0.0;
+        }
+        if self.y2.abs() < 1.0e-20 {
+            self.y2 = 0.0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn track(&mut self, x: f32) {
+        self.y1 = x;
+        self.y2 = x;
+    }
+
+    #[inline]
     pub(crate) fn push(&mut self, x: f32, alpha: f32) -> f32 {
         if alpha >= 1.0 {
             self.y1 = x;
             self.y2 = x;
             return x;
         }
-        let mut y1 = self.y1 + alpha * (x - self.y1);
-        let mut y2 = self.y2 + alpha * (y1 - self.y2);
-        if y1.abs() < 1.0e-20 {
-            y1 = 0.0;
-        }
-        if y2.abs() < 1.0e-20 {
-            y2 = 0.0;
-        }
-        self.y1 = y1;
-        self.y2 = y2;
+        let y2 = self.push_fast(x, alpha);
+        self.flush();
         y2
     }
 
@@ -473,13 +551,14 @@ pub(crate) struct ResolvedPlace {
     pub far: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlacedClipInfo {
     pub placed_index: usize,
     pub clip_index: usize,
     pub from: i64,
     pub stop: i64,
     pub place: ResolvedPlace,
+    pub world: WorldShare,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -712,7 +791,7 @@ impl Stage {
         let step = settings.step_ticks();
         let film = self.snapshot.film();
         let mut state: Option<FrameState> = None;
-        let mut active = Vec::new();
+        let mut active: Vec<&PlacedClipInfo> = Vec::new();
         let mut ranked = Vec::new();
 
         for &seg in &self.segments {
@@ -721,7 +800,7 @@ impl Stage {
             }
             let win_end = seg.end.min(end);
             active.clear();
-            for &info in clips {
+            for info in clips {
                 if info.from < win_end && info.stop > seg.start {
                     active.push(info);
                 }
@@ -765,7 +844,7 @@ impl Stage {
     /// Mix all placed clips active in `[from, from + count)`, updating `filters`,
     /// `room_sends` and `room_states` to their exact state at `checkpoint_tick` (`from + block_count`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mix_into<G, S, E>(
+    pub(crate) fn mix_into<G, S, F, E>(
         &self,
         from: i64,
         count: usize,
@@ -776,11 +855,13 @@ impl Stage {
         room_sends: &mut [f32],
         room_states: &mut [ReverbState],
         clip_level: G,
-        mut sample_mono: S,
+        mut fill_mono: S,
+        mut sample_film: F,
         mut emit: E,
     ) where
         G: Fn(usize, i64) -> f32,
-        S: FnMut(usize, i64) -> f32,
+        S: FnMut(usize, i64, &mut [f32]),
+        F: FnMut(usize, i64) -> Sample,
         E: FnMut(Option<usize>, i64, [f32; 2]),
     {
         if count == 0 {
@@ -788,6 +869,17 @@ impl Stage {
         }
         let n_rooms = self.rooms.len();
         let has_rooms = n_rooms > 0;
+        let wall_gain_full = 10.0_f32.powf(settings.wall_gain_db / 20.0);
+        let wall_alpha_full = LowPass::alpha(settings.wall_cutoff_hz);
+        let wall_occ_gain = |occ: f32| -> f32 {
+            if occ <= 0.0 {
+                1.0
+            } else if occ >= 1.0 {
+                wall_gain_full
+            } else {
+                wall_attenuation(occ, settings.wall_gain_db)
+            }
+        };
         if clips.is_empty() && room_states.iter().all(ReverbState::is_silent) {
             return;
         }
@@ -812,7 +904,7 @@ impl Stage {
             Vec::new()
         };
 
-        let mut active = Vec::new();
+        let mut active: Vec<&PlacedClipInfo> = Vec::new();
         let mut pre_cut = Vec::new();
         let mut pre_cut_occ = Vec::new();
         let mut grid = Vec::new();
@@ -828,7 +920,7 @@ impl Stage {
             let win_start = from.max(seg.start);
             let win_end = to.min(seg.end);
             active.clear();
-            for &info in clips {
+            for info in clips {
                 if info.from < win_end && info.stop > win_start {
                     active.push(info);
                 }
@@ -1056,6 +1148,11 @@ impl Stage {
                     }
                 }
 
+                let mut mono_buf = [0.0_f32; SUBSTEP as usize];
+                let mut room_t0 = vec![0.0_f32; n_rooms];
+                let mut room_t1 = vec![0.0_f32; n_rooms];
+                let always_world = info.world.is_always_world();
+                let mut cached_end: Option<(i64, ControlPoint, f32, [f32; 2], f32)> = None;
                 let mut cursor = clip_start;
                 while cursor < clip_end {
                     let base = cursor - cursor.rem_euclid(SUBSTEP);
@@ -1073,74 +1170,262 @@ impl Stage {
                         };
                     let sub_start = cursor;
                     let sub_end = clip_end.min(b_end);
+                    let sub_len = (sub_end - sub_start) as usize;
                     let eval_end = if b_end == seg.end {
                         (seg.end - 1).max(b_start)
                     } else {
                         b_end
                     };
-                    let (cp0, occ0) = sample_cp_occ(b_start);
+                    let (cp0, occ0, [l0, r0], w0) = match cached_end {
+                        Some((tick, cp, occ, lr, w)) if tick == b_start => (cp, occ, lr, w),
+                        _ => {
+                            let (cp, occ) = sample_cp_occ(b_start);
+                            let wg = wall_occ_gain(occ);
+                            let lr = equal_power(cp.pan).map(|g| g * cp.gain * wg);
+                            let w = if always_world {
+                                1.0
+                            } else {
+                                info.world.at(b_start, cut_smooth)
+                            };
+                            (cp, occ, lr, w)
+                        }
+                    };
                     let (cp1, occ1) = sample_cp_occ(eval_end);
+                    let wg1 = wall_occ_gain(occ1);
+                    let [l1, r1] = equal_power(cp1.pan).map(|g| g * cp1.gain * wg1);
+                    let w1 = if always_world {
+                        1.0
+                    } else {
+                        info.world.at(eval_end, cut_smooth)
+                    };
+                    cached_end = Some((eval_end, cp1, occ1, [l1, r1], w1));
 
-                    let active_audio = cp0.gain > 0.0 || cp1.gain > 0.0 || !filter.is_silent();
+                    let active_audio = cp0.gain > 0.0
+                        || cp1.gain > 0.0
+                        || w0 < 1.0
+                        || w1 < 1.0
+                        || !filter.is_silent();
                     if active_audio {
-                        let wg0 = wall_attenuation(occ0, settings.wall_gain_db);
-                        let wg1 = wall_attenuation(occ1, settings.wall_gain_db);
-                        let [l0, r0] = equal_power(cp0.pan).map(|g| g * cp0.gain * wg0);
-                        let [l1, r1] = equal_power(cp1.pan).map(|g| g * cp1.gain * wg1);
                         let alpha = if has_walls {
-                            let fc = dullness_cutoff(
-                                0.5 * (occ0 + occ1),
-                                0.5 * (cp0.far_share + cp1.far_share),
-                                &settings,
-                            );
-                            LowPass::alpha(fc)
+                            let occ_mid = 0.5 * (occ0 + occ1);
+                            let far_mid = 0.5 * (cp0.far_share + cp1.far_share);
+                            if occ_mid >= 1.0 && settings.wall_cutoff_hz <= settings.far_cutoff_hz {
+                                wall_alpha_full
+                            } else if occ_mid <= 0.0 && far_mid <= 0.0 {
+                                1.0
+                            } else {
+                                LowPass::alpha(dullness_cutoff(occ_mid, far_mid, &settings))
+                            }
                         } else {
                             1.0
                         };
                         let span = (eval_end - b_start) as f32;
+                        let inv_span = if span > 0.0 { 1.0 / span } else { 0.0 };
+                        let dl = (l1 - l0) * inv_span;
+                        let dr = (r1 - r0) * inv_span;
+                        let dw = (w1 - w0) * inv_span;
+                        let mut l = l0 + dl * (sub_start - b_start) as f32;
+                        let mut r = r0 + dr * (sub_start - b_start) as f32;
+                        let mut w = w0 + dw * (sub_start - b_start) as f32;
                         let slew = if use_pre_cut && b_start < ramp_end {
                             cut_slew.max(room_slew)
                         } else {
                             room_slew
                         };
-                        for tick in sub_start..sub_end {
-                            let mono = sample_mono(info.clip_index, tick);
-                            let filtered = filter.push(mono, alpha);
-                            let (l, r) = if span > 0.0 {
-                                let frac = (tick - b_start) as f32 / span;
-                                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
-                            } else {
-                                (l0, r0)
-                            };
-                            let dry = [filtered * l, filtered * r];
-                            if has_rooms {
-                                let offset = (tick - from) as usize;
-                                let mut max_wet = 0.0_f32;
-                                for r_idx in 0..n_rooms {
-                                    let target = sample_room_target(tick, r_idx);
-                                    let cur = &mut working_sends[send_base + r_idx];
-                                    *cur = target.clamp(*cur - slew, *cur + slew);
-                                    let wet_share = *cur * self.rooms[r_idx].wet;
-                                    if wet_share > 0.0 {
-                                        room_inputs[r_idx][offset][0] += dry[0] * wet_share;
-                                        room_inputs[r_idx][offset][1] += dry[1] * wet_share;
-                                        max_wet = max_wet.max(wet_share);
+                        if has_rooms {
+                            for r_idx in 0..n_rooms {
+                                room_t0[r_idx] = sample_room_target(b_start, r_idx);
+                                room_t1[r_idx] = sample_room_target(eval_end, r_idx);
+                            }
+                        }
+                        fill_mono(info.clip_index, sub_start, &mut mono_buf[..sub_len]);
+                        let pure_world = w0 >= 1.0 && w1 >= 1.0;
+                        let has_checkpoint =
+                            sub_start < checkpoint_tick && sub_end >= checkpoint_tick;
+                        let check_i = if has_checkpoint {
+                            (checkpoint_tick - 1 - sub_start) as usize
+                        } else {
+                            usize::MAX
+                        };
+
+                        if pure_world && !has_rooms {
+                            if alpha >= 1.0 {
+                                for i in 0..sub_len {
+                                    let x = mono_buf[i];
+                                    emit(Some(info.clip_index), sub_start + i as i64, [x * l, x * r]);
+                                    l += dl;
+                                    r += dr;
+                                    if i == check_i {
+                                        filter.track(x);
+                                        saved_filters[info.placed_index] = filter;
                                     }
                                 }
-                                let dry_scale = (1.0 - max_wet * 0.45).clamp(0.35, 1.0);
-                                emit(
-                                    Some(info.clip_index),
-                                    tick,
-                                    [dry[0] * dry_scale, dry[1] * dry_scale],
-                                );
+                                if sub_len > 0 {
+                                    filter.track(mono_buf[sub_len - 1]);
+                                }
                             } else {
-                                emit(Some(info.clip_index), tick, dry);
+                                for i in 0..sub_len {
+                                    let filtered = filter.push_fast(mono_buf[i], alpha);
+                                    emit(
+                                        Some(info.clip_index),
+                                        sub_start + i as i64,
+                                        [filtered * l, filtered * r],
+                                    );
+                                    l += dl;
+                                    r += dr;
+                                    if i == check_i {
+                                        filter.flush();
+                                        saved_filters[info.placed_index] = filter;
+                                    }
+                                }
+                                filter.flush();
                             }
-                            if tick + 1 == checkpoint_tick {
-                                saved_filters[info.placed_index] = filter;
+                        } else if pure_world && n_rooms == 1 {
+                            let rt0 = room_t0[0];
+                            let drt = (room_t1[0] - rt0) * inv_span;
+                            let mut target = rt0 + drt * (sub_start - b_start) as f32;
+                            let mut cur = working_sends[send_base];
+                            let room_wet = self.rooms[0].wet;
+                            let room_in = &mut room_inputs[0];
+                            let base_off = (sub_start - from) as usize;
+                            let steady_room = drt == 0.0 && cur == target;
+                            if steady_room && cur * room_wet > 0.0 {
+                                let wet_share = cur * room_wet;
+                                let dry_scale = (1.0 - wet_share * 0.45).clamp(0.35, 1.0);
+                                if alpha >= 1.0 {
+                                    for i in 0..sub_len {
+                                        let x = mono_buf[i];
+                                        let pl = x * l;
+                                        let pr = x * r;
+                                        let slot_in = &mut room_in[base_off + i];
+                                        slot_in[0] += pl * wet_share;
+                                        slot_in[1] += pr * wet_share;
+                                        emit(
+                                            Some(info.clip_index),
+                                            sub_start + i as i64,
+                                            [pl * dry_scale, pr * dry_scale],
+                                        );
+                                        l += dl;
+                                        r += dr;
+                                        if i == check_i {
+                                            filter.track(x);
+                                            saved_filters[info.placed_index] = filter;
+                                            saved_sends[send_base] = cur;
+                                        }
+                                    }
+                                    if sub_len > 0 {
+                                        filter.track(mono_buf[sub_len - 1]);
+                                    }
+                                } else {
+                                    for i in 0..sub_len {
+                                        let filtered = filter.push_fast(mono_buf[i], alpha);
+                                        let pl = filtered * l;
+                                        let pr = filtered * r;
+                                        let slot_in = &mut room_in[base_off + i];
+                                        slot_in[0] += pl * wet_share;
+                                        slot_in[1] += pr * wet_share;
+                                        emit(
+                                            Some(info.clip_index),
+                                            sub_start + i as i64,
+                                            [pl * dry_scale, pr * dry_scale],
+                                        );
+                                        l += dl;
+                                        r += dr;
+                                        if i == check_i {
+                                            filter.flush();
+                                            saved_filters[info.placed_index] = filter;
+                                            saved_sends[send_base] = cur;
+                                        }
+                                    }
+                                    filter.flush();
+                                }
+                            } else {
+                                for i in 0..sub_len {
+                                    let tick = sub_start + i as i64;
+                                    let filtered = filter.push(mono_buf[i], alpha);
+                                    let pl = filtered * l;
+                                    let pr = filtered * r;
+                                    cur = target.clamp(cur - slew, cur + slew);
+                                    let wet_share = cur * room_wet;
+                                    if wet_share > 0.0 {
+                                        let slot_in = &mut room_in[base_off + i];
+                                        slot_in[0] += pl * wet_share;
+                                        slot_in[1] += pr * wet_share;
+                                        let dry_scale = (1.0 - wet_share * 0.45).clamp(0.35, 1.0);
+                                        emit(
+                                            Some(info.clip_index),
+                                            tick,
+                                            [pl * dry_scale, pr * dry_scale],
+                                        );
+                                    } else {
+                                        emit(Some(info.clip_index), tick, [pl, pr]);
+                                    }
+                                    l += dl;
+                                    r += dr;
+                                    target += drt;
+                                    if i == check_i {
+                                        saved_filters[info.placed_index] = filter;
+                                        saved_sends[send_base] = cur;
+                                    }
+                                }
+                                working_sends[send_base] = cur;
+                            }
+                        } else {
+                            for i in 0..sub_len {
+                                let tick = sub_start + i as i64;
+                                let filtered = filter.push(mono_buf[i], alpha);
+                                let placed_dry = [filtered * l * w, filtered * r * w];
+                                let film_dry = if w < 1.0 {
+                                    let f = sample_film(info.clip_index, tick);
+                                    let share = 1.0 - w;
+                                    [f[0] * share, f[1] * share]
+                                } else {
+                                    [0.0, 0.0]
+                                };
                                 if has_rooms {
-                                    saved_sends[send_base..send_base + n_rooms]
-                                        .copy_from_slice(&working_sends[send_base..send_base + n_rooms]);
+                                    let frac = (tick - b_start) as f32 * inv_span;
+                                    let offset = (tick - from) as usize;
+                                    let mut max_wet = 0.0_f32;
+                                    for r_idx in 0..n_rooms {
+                                        let target = room_t0[r_idx]
+                                            + (room_t1[r_idx] - room_t0[r_idx]) * frac;
+                                        let cur = &mut working_sends[send_base + r_idx];
+                                        *cur = target.clamp(*cur - slew, *cur + slew);
+                                        let wet_share = *cur * self.rooms[r_idx].wet;
+                                        if wet_share > 0.0 {
+                                            room_inputs[r_idx][offset][0] +=
+                                                placed_dry[0] * wet_share;
+                                            room_inputs[r_idx][offset][1] +=
+                                                placed_dry[1] * wet_share;
+                                            max_wet = max_wet.max(wet_share);
+                                        }
+                                    }
+                                    let dry_scale = (1.0 - max_wet * 0.45).clamp(0.35, 1.0);
+                                    emit(
+                                        Some(info.clip_index),
+                                        tick,
+                                        [
+                                            placed_dry[0] * dry_scale + film_dry[0],
+                                            placed_dry[1] * dry_scale + film_dry[1],
+                                        ],
+                                    );
+                                } else {
+                                    emit(
+                                        Some(info.clip_index),
+                                        tick,
+                                        [placed_dry[0] + film_dry[0], placed_dry[1] + film_dry[1]],
+                                    );
+                                }
+                                l += dl;
+                                r += dr;
+                                w += dw;
+                                if i == check_i {
+                                    saved_filters[info.placed_index] = filter;
+                                    if has_rooms {
+                                        saved_sends[send_base..send_base + n_rooms].copy_from_slice(
+                                            &working_sends[send_base..send_base + n_rooms],
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1196,7 +1481,7 @@ impl Stage {
 }
 
 fn apply_voice_cap<G>(
-    active: &[PlacedClipInfo],
+    active: &[&PlacedClipInfo],
     row: &mut [ControlPoint],
     tick: i64,
     cap: usize,

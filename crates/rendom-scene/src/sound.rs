@@ -273,11 +273,35 @@ mod tests {
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
             "sound.no_place"
         );
-        raw["rooms"][0]["inside"] = target;
+        raw["rooms"][0]["inside"] = target.clone();
         raw["rooms"][0]["wet"] = json!(1.5);
         assert_eq!(
             crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
             "sound.bad_room"
+        );
+
+        raw["rooms"] = json!([]);
+        raw["sounds"] = json!([{
+            "name": "radio",
+            "files": ["song.wav"],
+            "at": target,
+            "world": [{"at": 0, "value": 1.0}, {"at": 2, "value": 0.0}]
+        }]);
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+
+        raw["sounds"][0]["world"][1]["value"] = json!(1.5);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_world"
+        );
+        raw["sounds"] = json!([{
+            "name": "radio",
+            "files": ["song.wav"],
+            "world": [{"at": 0, "value": 1.0}]
+        }]);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.no_place"
         );
     }
 }

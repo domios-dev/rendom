@@ -2,7 +2,7 @@ use rendom_core::{Camera, FilmTime, FrameRate, Name, Strikes, Tick};
 use rendom_scene::{Draft, Scene, SceneId, Snapshot};
 use rendom_sound::film::{Clip, Mix, RATE, Read};
 use rendom_sound::place::{
-    FilePicker, Placement, Settings, direction_pan, distance_gain, equal_power,
+    FilePicker, Placement, Settings, WorldShare, direction_pan, distance_gain, equal_power,
 };
 use rendom_sound::room::RoomSpec;
 use rendom_sound::{Block, BlockSource, Sample};
@@ -1137,4 +1137,227 @@ fn room_answers_with_tail_across_blocks_and_changes_over_smoothly_at_door() {
         .map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs()))
         .fold(0.0_f32, f32::max);
     assert!(max_step < 0.002, "doorway room transition clicked: {max_step}");
+}
+
+#[test]
+fn world_track_fades_from_radio_onto_film_and_back_without_jump_or_click() {
+    let end = 3.0;
+    let end_ticks = 3 * RATE;
+    let mut raw = base_scene(end);
+    // Radio sits 5 m to the right of the camera.
+    raw["objects"][0]["at"] = json!([5.0, 0.0, 1.6]);
+    let snapshot = build_snapshot(raw, end);
+
+    // Distinct stereo song (330 Hz left, 440 Hz right) so placed mono vs stereo film is unmistakable.
+    let song: Arc<[Sample]> = (0..end_ticks)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            [
+                0.28 * (std::f32::consts::TAU * 330.0 * t).sin(),
+                0.28 * (std::f32::consts::TAU * 440.0 * t).sin(),
+            ]
+        })
+        .collect();
+
+    let world = WorldShare {
+        keys: vec![
+            (0, 1.0),
+            ((RATE / 2) as i64, 1.0),
+            ((RATE * 3 / 2) as i64, 0.0),
+            ((RATE * 2) as i64, 0.0),
+            ((RATE * 5 / 2) as i64, 1.0),
+        ],
+        steps: false,
+    };
+
+    let make = || {
+        let mut clip = Clip::new(Arc::clone(&song), 0, "music");
+        clip.place = Some(
+            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0).with_world(world.clone()),
+        );
+        Mix::prepare_in(
+            Some(end_ticks as i64),
+            vec![clip],
+            vec![],
+            Some(snapshot.clone()),
+            None,
+            vec![],
+            Settings::default(),
+        )
+        .unwrap()
+    };
+
+    let mix = make();
+    let samples = read_all(&mix, 0, end_ticks);
+
+    // At 0.25 s (world = 1): strictly right ear (radio on the right), left channel silent!
+    let early = rms_window(&samples[RATE / 5..RATE / 3]);
+    assert!(early[0] < 1e-5 && early[1] > 0.02, "expected radio on right: {early:?}");
+
+    // At 1.75 s (world = 0): exact film stereo song (zero time/phase jump, exact bit match!).
+    let film_only = Mix::prepare(
+        Some(end_ticks as i64),
+        vec![Clip::new(Arc::clone(&song), 0, "music")],
+        vec![],
+    )
+    .unwrap();
+    let film_samples = read_all(&film_only, 0, end_ticks);
+    for i in (RATE * 16 / 10)..(RATE * 19 / 10) {
+        assert_eq!(
+            samples[i].map(f32::to_bits),
+            film_samples[i].map(f32::to_bits),
+            "world=0 at sample {i} must match film song exactly"
+        );
+    }
+
+    // At 2.75 s (world = 1 again): back on the right-hand radio!
+    let late = rms_window(&samples[RATE * 27 / 10..RATE * 29 / 10]);
+    assert!(late[0] < 1e-5 && late[1] > 0.02, "expected return to radio on right: {late:?}");
+
+    // DC envelope across the full 1 -> 0 -> 1 fade AND across a held step transition has zero click.
+    for steps in [false, true] {
+        let mut env_clip = Clip::new(dc(end_ticks, 0.35), 0, "music");
+        env_clip.place = Some(
+            Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0).with_world(WorldShare {
+                keys: vec![(0, 1.0), (RATE as i64, 0.0), (2 * RATE as i64, 1.0)],
+                steps,
+            }),
+        );
+        let env_mix = Mix::prepare_in(
+            Some(end_ticks as i64),
+            vec![env_clip],
+            vec![],
+            Some(snapshot.clone()),
+            None,
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        let env = read_all(&env_mix, 0, end_ticks);
+        let max_step = env
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.001,
+            "world transition (steps={steps}) clicked with step {max_step}"
+        );
+    }
+
+    // Scrambled blocks equal sequential whole to the byte.
+    let seq_bits: Vec<[u32; 2]> = samples.iter().map(|s| s.map(f32::to_bits)).collect();
+    let scrambled = make().with_cache_limit(RATE * 8 * 2);
+    for block in [2usize, 0, 1] {
+        let start = block * RATE;
+        let part: Vec<[u32; 2]> = read_all(&scrambled, start, RATE)
+            .into_iter()
+            .map(|s| s.map(f32::to_bits))
+            .collect();
+        assert_eq!(part, seq_bits[start..start + RATE], "world block {block} mismatch");
+    }
+}
+
+#[test]
+#[ignore = "release timing benchmark: 64 sounds with a moving door, 20 repeats"]
+fn bench_64_sounds_with_moving_door() {
+    let end = 4.0;
+    let end_ticks = 4 * RATE;
+    let raw = json!({
+        "schema": "rendom.scene/1",
+        "name": "bench_64",
+        "frame": [320, 180],
+        "seed": 1,
+        "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+        "objects": [
+            {
+                "name": "wall_l", "class": "wall", "at": [-2.0, 2.0, 1.5], "size": [2.8, 0.2, 3.0], "look": "stone"
+            },
+            {
+                "name": "wall_r", "class": "wall", "at": [2.0, 2.0, 1.5], "size": [2.8, 0.2, 3.0], "look": "stone"
+            },
+            {
+                "name": "door", "class": "block", "at": [0.0, 2.0, 1.1], "size": [1.2, 0.08, 2.2], "look": "stone",
+                "keys": [
+                    {"at": 0.0, "pos": [0.0, 2.0, 1.1], "yaw": 0.0, "ease": "line"},
+                    {"at": 2.0, "pos": [-0.6, 2.6, 1.1], "yaw": 90.0, "ease": "line"},
+                    {"at": 4.0, "pos": [0.0, 2.0, 1.1], "yaw": 0.0, "ease": "line"}
+                ]
+            },
+            {
+                "name": "hall_box", "class": "block", "at": [0.0, 5.0, 1.5], "size": [6.0, 6.0, 3.0], "hidden": true, "look": "stone"
+            }
+        ],
+        "shots": [{
+            "name": "main",
+            "from": 0.0,
+            "to": end,
+            "camera": [{"at": 0.0, "pos": [0.0, 0.0, 1.5], "target": [0.0, 4.0, 1.5], "vfov": 50.0}]
+        }]
+    });
+    let snapshot = build_snapshot(raw, end);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snapshot).unwrap());
+    let room = RoomSpec {
+        name: "hall".into(),
+        inside: Name::new("hall_box").unwrap(),
+        decay: 1.2,
+        wet: 0.35,
+    };
+    let sig = tone(end_ticks, 330.0, 0.015);
+    let clips: Vec<Clip> = (0..64usize)
+        .map(|i| {
+            let x = ((i % 8) as f32 - 3.5) * 0.7;
+            let y = 3.0 + (i / 8) as f32 * 0.5;
+            let mut clip = Clip::new(Arc::clone(&sig), 0, "world");
+            clip.name = format!("s_{i:02}");
+            clip.place = Some(Placement::point([x, y, 1.2], 1.0, 20.0));
+            clip
+        })
+        .collect();
+
+    let run_once = || {
+        let mix = Mix::prepare_in(
+            Some(end_ticks as i64),
+            clips.clone(),
+            vec![],
+            Some(snapshot.clone()),
+            Some(Arc::clone(&solid)),
+            vec![room.clone()],
+            Settings::default(),
+        )
+        .unwrap();
+        let mut out = vec![[0.0; 2]; end_ticks];
+        let t0 = std::time::Instant::now();
+        assert_eq!(mix.read(0, &mut out), Ok(Read::Samples(end_ticks)));
+        let dt = t0.elapsed();
+        let bytes = mix.kept_bytes();
+        assert!(bytes <= rendom_sound::film::CACHE_LIMIT);
+        (dt.as_secs_f64(), bytes)
+    };
+
+    // Warm-up + 20 repeats.
+    let _ = run_once();
+    let mut times = Vec::with_capacity(20);
+    let mut kept = 0usize;
+    for _ in 0..20 {
+        let (dt, bytes) = run_once();
+        times.push(dt);
+        kept = bytes;
+    }
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    let p95 = times[((times.len() as f64 * 0.95).ceil() as usize).min(times.len()) - 1];
+    let realtime_x = end / median;
+    let p95_x = end / p95;
+    println!(
+        "64 sounds + moving door + room ({end:.1}s audio, 20 repeats): median={:.2} ms ({:.1}x RT), p95={:.2} ms ({:.1}x RT), kept_bytes={kept}",
+        median * 1000.0,
+        realtime_x,
+        p95 * 1000.0,
+        p95_x,
+    );
+    assert!(
+        realtime_x >= 20.0,
+        "expected >= 20x realtime, got {realtime_x:.1}x (median {:.2} ms for {end}s)",
+        median * 1000.0
+    );
 }

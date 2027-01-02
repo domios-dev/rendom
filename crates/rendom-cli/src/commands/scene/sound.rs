@@ -11,7 +11,7 @@ use rendom_output::{OutputError, OutputErrorCode, write_atomically};
 use rendom_scene::{Bus, Ease, Room, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
-use rendom_sound::place::{FilePicker, Placement, Settings as PlaceSettings};
+use rendom_sound::place::{FilePicker, Placement, Settings as PlaceSettings, WorldShare};
 use rendom_sound::room::RoomSpec;
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
@@ -533,11 +533,24 @@ fn check_cue(cue: &Sound) -> Result<(), Error> {
             NEXT,
         ));
     }
-    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some()) {
+    if cue.at.is_none() && (cue.near.is_some() || cue.far.is_some() || cue.world.is_some()) {
         return Err(Error::new(
             Failure::Refused,
             "sound.no_place",
-            format!("{} sets near or far without at", cue.name),
+            format!("{} sets near, far or world without at", cue.name),
+            NEXT,
+        ));
+    }
+    if let Some(world) = &cue.world
+        && world
+            .keys
+            .iter()
+            .any(|key| !key.value.is_finite() || !(0.0..=1.0).contains(&key.value))
+    {
+        return Err(Error::new(
+            Failure::Refused,
+            "sound.bad_world",
+            format!("{} world values must lie in 0..=1", cue.name),
             NEXT,
         ));
     }
@@ -773,14 +786,15 @@ pub(crate) fn prepare_with<'s>(
     let mut warnings = Vec::new();
     for (cue_index, cue) in film.scene.sounds.iter().enumerate() {
         let settings = cue.filled()?;
+        let world_share = world_keys(cue.world.as_ref(), snapshot)?;
         let triggers = match settings.start {
             SoundStart::From(when) => vec![Trigger {
                 tick: when.resolve(&film.time.strikes)?,
                 strength: 1.0,
-                place: cue
-                    .at
-                    .as_ref()
-                    .map(|at| Placement::object(at.clone(), settings.near, settings.far)),
+                place: cue.at.as_ref().map(|at| {
+                    Placement::object(at.clone(), settings.near, settings.far)
+                        .with_world(world_share.clone())
+                }),
                 report_place: None,
                 report_strength: None,
             }],
@@ -803,8 +817,10 @@ pub(crate) fn prepare_with<'s>(
                         let place = cue.at.as_ref().map(|target| {
                             if at_foot {
                                 Placement::point(event.place, settings.near, settings.far)
+                                    .with_world(world_share.clone())
                             } else {
                                 Placement::object(target.clone(), settings.near, settings.far)
+                                    .with_world(world_share.clone())
                             }
                         });
                         Trigger {
@@ -947,6 +963,34 @@ fn gain_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<film::Gain, E
         keys.push((key.at.resolve(&snapshot.film().time.strikes)?.0, key.value));
     }
     Ok(film::Gain { keys, steps })
+}
+
+fn world_keys(track: Option<&Track>, snapshot: &Snapshot) -> Result<WorldShare, Error> {
+    let Some(track) = track else {
+        return Ok(WorldShare::default());
+    };
+    let mut keys = Vec::with_capacity(track.keys.len());
+    let steps = track.keys.first().is_some_and(|key| key.ease == Ease::Hold);
+    for (index, key) in track.keys.iter().enumerate() {
+        if index + 1 < track.keys.len() && key.ease != if steps { Ease::Hold } else { Ease::Line } {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_world",
+                "Use linear world keys or hold on every world segment",
+                NEXT,
+            ));
+        }
+        if !key.value.is_finite() || !(0.0..=1.0).contains(&key.value) {
+            return Err(Error::new(
+                Failure::Refused,
+                "sound.bad_world",
+                "World track values must lie in 0..=1",
+                NEXT,
+            ));
+        }
+        keys.push((key.at.resolve(&snapshot.film().time.strikes)?.0, key.value));
+    }
+    Ok(WorldShare { keys, steps })
 }
 
 /// A short-lived WAV for the video writer. It stays available until the mux
