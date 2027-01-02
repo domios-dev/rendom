@@ -303,6 +303,7 @@ pub(crate) fn check_located(
             "/film/rules",
             "",
         ));
+    }
     let mut scripts = BTreeSet::new();
     for (index, script) in scene.scripts.iter().enumerate() {
         let path = format!("/scripts/{index}");
