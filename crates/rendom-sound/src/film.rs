@@ -1,5 +1,6 @@
 //! A mixer for resolved film cues. Time is measured in 48 kHz sample frames.
 use crate::place::{self, LowPass, PlacedClipInfo, Placement, Settings, Stage};
+use crate::room::{ReverbState, RoomSpec};
 use crate::{Block, BlockSource, Sample};
 #[path = "film_dynamics.rs"]
 mod dynamics;
@@ -185,6 +186,8 @@ impl std::error::Error for Error {}
 struct State {
     duck: Vec<f32>,
     filters: Vec<LowPass>,
+    room_sends: Vec<f32>,
+    rooms: Vec<ReverbState>,
     limiter: f32,
     history: [Sample; HISTORY],
 }
@@ -202,6 +205,8 @@ impl MixedBlock {
             + std::mem::size_of_val(&*self.samples)
             + std::mem::size_of_val(&*self.after.duck)
             + std::mem::size_of_val(&*self.after.filters)
+            + std::mem::size_of_val(&*self.after.room_sends)
+            + self.after.rooms.iter().map(ReverbState::bytes).sum::<usize>()
     }
 }
 
@@ -234,6 +239,7 @@ pub struct Mix {
     placed: Vec<PlacedClipInfo>,
     stage: Option<Stage>,
     settings: Settings,
+    world_bus: usize,
     buses: Vec<(f32, Option<usize>)>,
     order: Vec<usize>,
     ducks: Vec<(usize, usize, f32)>,
@@ -255,16 +261,17 @@ impl Mix {
     /// # Ok::<(), rendom_sound::film::Error>(())
     /// ```
     pub fn prepare(end: Option<i64>, clips: Vec<Clip>, buses: Vec<Bus>) -> Result<Self, Error> {
-        Self::prepare_in(end, clips, buses, None, None, Settings::default())
+        Self::prepare_in(end, clips, buses, None, None, Vec::new(), Settings::default())
     }
 
-    /// Build a mix with optional scene placement, rigid wall geometry, and explicit acoustic settings.
+    /// Build a mix with optional scene placement, rigid wall geometry, rooms, and explicit settings.
     pub fn prepare_in(
         end: Option<i64>,
         clips: Vec<Clip>,
         mut buses: Vec<Bus>,
         snapshot: Option<Snapshot>,
         solid: Option<Arc<Solid>>,
+        rooms: Vec<RoomSpec>,
         settings: Settings,
     ) -> Result<Self, Error> {
         settings
@@ -338,12 +345,16 @@ impl Mix {
                 ducks.push((index, lookup(&under.bus)?, amplitude(under.gain)));
             }
         }
+        let world_bus = lookup("world")?;
         let has_placed = clips.iter().any(|clip| clip.place.is_some());
         let stage = if has_placed {
             let snapshot = snapshot.ok_or_else(|| {
                 Error::new("sound.no_place", "Placed sound requires a scene snapshot")
             })?;
-            Some(Stage::new(snapshot, solid).map_err(|why| Error::new("sound.no_place", why))?)
+            Some(
+                Stage::new(snapshot, solid, &rooms)
+                    .map_err(|(code, why)| Error::new(code, why))?,
+            )
         } else {
             None
         };
@@ -406,6 +417,7 @@ impl Mix {
             placed,
             stage,
             settings,
+            world_bus,
             buses: routes,
             order,
             ducks,
@@ -587,6 +599,7 @@ impl Mix {
             placed: previous.placed.clone(),
             stage: previous.stage.clone(),
             settings: previous.settings,
+            world_bus: previous.world_bus,
             buses: previous.buses.clone(),
             order: previous.order.clone(),
             ducks: previous.ducks.clone(),
@@ -714,9 +727,12 @@ impl Mix {
     }
 
     fn start_state(&self) -> State {
+        let n_rooms = self.stage.as_ref().map_or(0, Stage::room_count);
         State {
             duck: vec![1.0; self.ducks.len()],
             filters: vec![LowPass::default(); self.placed.len()],
+            room_sends: vec![0.0; self.placed.len() * n_rooms],
+            rooms: (0..n_rooms).map(|_| ReverbState::new()).collect(),
             limiter: 1.0,
             history: [[0.0; 2]; HISTORY],
         }
@@ -746,7 +762,7 @@ impl Mix {
         from: i64,
         count: usize,
         checkpoint_tick: i64,
-        filters: &mut [LowPass],
+        state: &mut State,
     ) -> Vec<Sample> {
         let width = self.buses.len();
         let mut rows = vec![[0.0; 2]; count * width];
@@ -773,13 +789,16 @@ impl Mix {
                 .saturating_sub(from)
                 .max(0) as usize;
             let placed_count = count.min(limit);
+            let world_bus = self.world_bus;
             stage.mix_into(
                 from,
                 placed_count,
                 checkpoint_tick,
                 self.settings,
                 &self.placed,
-                filters,
+                &mut state.filters,
+                &mut state.room_sends,
+                &mut state.rooms,
                 |clip_index, tick| {
                     let (clip, _) = &self.clips[clip_index];
                     amplitude(clip.gain + clip.gain_keys.at(tick))
@@ -792,7 +811,7 @@ impl Mix {
                     clip.mono_at(tick, stop, strength_scale)
                 },
                 |clip_index, tick, stereo| {
-                    let (_, bus) = &self.clips[clip_index];
+                    let bus = clip_index.map_or(world_bus, |index| self.clips[index].1);
                     add(&mut rows[(tick - from) as usize * width + bus], stereo);
                 },
             );
@@ -815,6 +834,7 @@ impl Mix {
             && state.duck.iter().all(|&gain| gain == 1.0)
             && state.history.iter().all(|&sample| sample == [0.0; 2])
             && state.filters.iter().all(LowPass::is_silent)
+            && state.rooms.iter().all(ReverbState::is_silent)
             && !self
                 .clips
                 .iter()
@@ -828,12 +848,7 @@ impl Mix {
         }
         let width = self.buses.len();
         let checkpoint_tick = from.saturating_add(count as i64);
-        let rows = self.raw(
-            from,
-            mixed_count + duck_ahead,
-            checkpoint_tick,
-            &mut state.filters,
-        );
+        let rows = self.raw(from, mixed_count + duck_ahead, checkpoint_tick, &mut state);
 
         // Detection uses the routed buses before attenuation. A bus's detector
         // does not change just because some other bus runs a ducking envelope.

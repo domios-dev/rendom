@@ -261,5 +261,23 @@ mod tests {
         }]);
         let err = crate::Scene::read("scene.json", &raw.to_string()).unwrap_err();
         assert_eq!(err.code, "sound.no_place");
+
+        raw["sounds"] = json!([]);
+        raw["rooms"] = json!([{
+            "name": "hall", "inside": target, "decay": 1.2, "wet": 0.35
+        }]);
+        assert!(crate::Scene::read("scene.json", &raw.to_string()).is_ok());
+
+        raw["rooms"][0]["inside"] = json!("missing_room");
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.no_place"
+        );
+        raw["rooms"][0]["inside"] = target;
+        raw["rooms"][0]["wet"] = json!(1.5);
+        assert_eq!(
+            crate::Scene::read("scene.json", &raw.to_string()).unwrap_err().code,
+            "sound.bad_room"
+        );
     }
 }

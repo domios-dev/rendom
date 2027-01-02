@@ -282,8 +282,42 @@ pub(crate) fn check_located(
     };
 
     let mut errors = Vec::new();
-    if !scene.rooms.is_empty() {
-        errors.push(locate(not_yet("rooms"), "/rooms", ""));
+    for (index, room) in scene.rooms.iter().enumerate() {
+        let path = format!("/rooms/{index}");
+        if scene.object(room.inside.as_str()).is_none() {
+            errors.push(locate(
+                Error::new(
+                    Failure::NotFound,
+                    "sound.no_place",
+                    format!("room {} references unknown object \"{}\"", room.name, room.inside),
+                    "rendom scene show",
+                ),
+                &format!("{path}/inside"),
+                &path,
+            ));
+        }
+        if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
+            errors.push(locate(
+                refused(
+                    "sound.bad_room",
+                    format!("room {} decay {} must lie in 0.05..=20 s", room.name, room.decay),
+                    "give decay in seconds between 0.05 and 20",
+                ),
+                &format!("{path}/decay"),
+                &path,
+            ));
+        }
+        if !room.wet.is_finite() || !(0.0..=1.0).contains(&room.wet) {
+            errors.push(locate(
+                refused(
+                    "sound.bad_room",
+                    format!("room {} wet {} must lie in 0..=1", room.name, room.wet),
+                    "give wet between 0 and 1",
+                ),
+                &format!("{path}/wet"),
+                &path,
+            ));
+        }
     }
     let authored_buses: BTreeMap<_, _> = scene.buses.iter().enumerate()
         .map(|(index, bus)| (bus.name.as_str(), (index, bus))).collect();

@@ -1,10 +1,12 @@
 //! Place-to-ear acoustics: distance attenuation, equal-power direction panning,
 //! wall occlusion rays, low-pass dullness, voice cap, cut smoothing, and named settings.
 
-use rendom_core::math::{Vec3, dot, sub};
+use crate::Sample;
+use crate::room::{ReverbState, RoomSpec};
+use rendom_core::math::{Vec3, dot, rotate_back, sub};
 use rendom_core::{Camera, Error, Failure, Knob, Name, ObjectId, Setting, Tick};
-use rendom_scene::{Ease, Film, FrameState, Snapshot};
-use rendom_solid::{Here, Solid, What};
+use rendom_scene::{Build, Ease, Film, FrameState, Snapshot};
+use rendom_solid::{Enclosure, Here, Solid, What};
 use std::collections::BTreeSet;
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
 use std::sync::Arc;
@@ -72,6 +74,20 @@ pub const KNOBS: &[Knob] = &[
         64.0,
         "maximum placed sounds mixed at once; softest beyond this are omitted",
     ),
+    Knob::number(
+        "room_smooth_ms",
+        "ms",
+        [10.0, 1000.0],
+        150.0,
+        "how long room reverberation takes to crossfade through a doorway",
+    ),
+    Knob::number(
+        "room_damp_hz",
+        "Hz",
+        [500.0, 16000.0],
+        3500.0,
+        "high-frequency damping inside reverberant rooms",
+    ),
 ];
 
 /// Tunable acoustic placement settings, all backed by [`KNOBS`].
@@ -85,6 +101,8 @@ pub struct Settings {
     pub wall_cutoff_hz: f32,
     pub far_cutoff_hz: f32,
     pub max_voices: f32,
+    pub room_smooth_ms: f32,
+    pub room_damp_hz: f32,
 }
 
 impl Default for Settings {
@@ -98,6 +116,8 @@ impl Default for Settings {
             wall_cutoff_hz: 750.0,
             far_cutoff_hz: 4500.0,
             max_voices: 64.0,
+            room_smooth_ms: 150.0,
+            room_damp_hz: 3500.0,
         }
     }
 }
@@ -119,6 +139,8 @@ impl Settings {
             ("wall_cutoff_hz", self.wall_cutoff_hz),
             ("far_cutoff_hz", self.far_cutoff_hz),
             ("max_voices", self.max_voices),
+            ("room_smooth_ms", self.room_smooth_ms),
+            ("room_damp_hz", self.room_damp_hz),
         ]
     }
 
@@ -133,6 +155,8 @@ impl Settings {
             "wall_cutoff_hz" => Some(self.wall_cutoff_hz),
             "far_cutoff_hz" => Some(self.far_cutoff_hz),
             "max_voices" => Some(self.max_voices),
+            "room_smooth_ms" => Some(self.room_smooth_ms),
+            "room_damp_hz" => Some(self.room_damp_hz),
             _ => None,
         }
     }
@@ -163,6 +187,8 @@ impl Settings {
             "wall_cutoff_hz" => self.wall_cutoff_hz = checked,
             "far_cutoff_hz" => self.far_cutoff_hz = checked,
             "max_voices" => self.max_voices = checked,
+            "room_smooth_ms" => self.room_smooth_ms = checked,
+            "room_damp_hz" => self.room_damp_hz = checked,
             _ => unreachable!(),
         }
         Ok(())
@@ -191,6 +217,11 @@ impl Settings {
 
     pub(crate) fn max_voices_count(&self) -> usize {
         (self.max_voices.round() as usize).max(1)
+    }
+
+    pub(crate) fn room_slew_per_sample(&self) -> f32 {
+        let samples = (f64::from(self.room_smooth_ms) * RATE as f64 / 1000.0).max(1.0);
+        (1.0 / samples) as f32
     }
 }
 
@@ -451,29 +482,148 @@ pub(crate) struct PlacedClipInfo {
     pub place: ResolvedPlace,
 }
 
-/// Scene snapshot, optional rigid solid world, and precomputed camera-cut segments.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedRoom {
+    pub object_index: usize,
+    pub inside: Name,
+    pub use_mesh_ray: bool,
+    pub gains: [f32; 4],
+    pub wet: f32,
+}
+
+impl ResolvedRoom {
+    fn contains(&self, frame: &FrameState, here: Option<&Here<'_>>, point: Vec3) -> bool {
+        let Some(space) = frame
+            .objects
+            .get(self.object_index)
+            .and_then(|object| object.space().ok())
+            .filter(|space| !space.size.contains(&0.0))
+        else {
+            return false;
+        };
+        let rel = rotate_back(space.turn, sub(point, space.middle));
+        if (rel[0] / space.size[0]).abs() > 0.5
+            || (rel[1] / space.size[1]).abs() > 0.5
+            || (rel[2] / space.size[2]).abs() > 0.5
+        {
+            return false;
+        }
+        if !self.use_mesh_ray {
+            return true;
+        }
+        let Some(here) = here else {
+            return true;
+        };
+        let span = space.size[0].hypot(space.size[1]).hypot(space.size[2]) * 2.0 + 1.0;
+        let far = [point[0], point[1], point[2] + span];
+        here.between(point, far, What::Only(&self.inside))
+            .ok()
+            .flatten()
+            .is_some_and(|touch| touch.up[2] > 0.0)
+    }
+}
+
+/// Scene snapshot, optional rigid solid world, rooms, and precomputed camera-cut segments.
 #[derive(Clone)]
 pub(crate) struct Stage {
     snapshot: Snapshot,
     solid: Option<Arc<Solid>>,
+    rooms: Vec<ResolvedRoom>,
     segments: Vec<Segment>,
 }
 
 impl Stage {
-    pub(crate) fn new(snapshot: Snapshot, solid: Option<Arc<Solid>>) -> Result<Self, String> {
+    pub(crate) fn new(
+        snapshot: Snapshot,
+        solid: Option<Arc<Solid>>,
+        rooms: &[RoomSpec],
+    ) -> Result<Self, (&'static str, String)> {
         let film = snapshot.film();
         let strikes = &film.time.strikes;
+        let mut resolved_rooms = Vec::with_capacity(rooms.len());
+        for room in rooms {
+            if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
+                return Err((
+                    "sound.bad_room",
+                    format!("room {} decay {} must lie in 0.05..=20 s", room.name, room.decay),
+                ));
+            }
+            if !room.wet.is_finite() || !(0.0..=1.0).contains(&room.wet) {
+                return Err((
+                    "sound.bad_room",
+                    format!("room {} wet {} must lie in 0..=1", room.name, room.wet),
+                ));
+            }
+            let Some((object_index, object)) = film
+                .scene
+                .objects
+                .iter()
+                .enumerate()
+                .find(|(_, object)| object.name == room.inside)
+            else {
+                return Err((
+                    "sound.no_place",
+                    format!("room {} references unknown object \"{}\"", room.name, room.inside),
+                ));
+            };
+            let use_mesh_ray = match &object.build {
+                Build::Solid { .. } => false,
+                Build::Mesh { .. } => {
+                    if let Some(solid) = &solid {
+                        match solid.enclosure(&room.inside) {
+                            Ok(Enclosure::Closed | Enclosure::Reversed) => true,
+                            Ok(Enclosure::Open | Enclosure::Cut) => {
+                                return Err((
+                                    "sound.room_open",
+                                    format!(
+                                        "room {} inside \"{}\" is not a closed volume",
+                                        room.name, room.inside
+                                    ),
+                                ));
+                            }
+                            Err(_) => {
+                                return Err((
+                                    "sound.room_open",
+                                    format!(
+                                        "room {} inside \"{}\" has no closed rigid volume",
+                                        room.name, room.inside
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    return Err((
+                        "sound.room_open",
+                        format!(
+                            "room {} inside \"{}\" must be a solid box or closed mesh",
+                            room.name, room.inside
+                        ),
+                    ));
+                }
+            };
+            resolved_rooms.push(ResolvedRoom {
+                object_index,
+                inside: room.inside.clone(),
+                use_mesh_ray,
+                gains: room.feedback_gains(),
+                wet: room.wet,
+            });
+        }
         let mut segments = Vec::<Segment>::new();
         for shot in &film.scene.shots {
             let shot_from = shot
                 .from
                 .resolve(strikes)
-                .map_err(|e| e.message)?
+                .map_err(|e| ("sound.no_place", e.message))?
                 .0;
             let shot_to = shot
                 .to
                 .resolve(strikes)
-                .map_err(|e| e.message)?
+                .map_err(|e| ("sound.no_place", e.message))?
                 .0;
             if shot_to <= shot_from {
                 continue;
@@ -481,7 +631,11 @@ impl Stage {
             let mut cuts = Vec::new();
             for pair in shot.camera.windows(2) {
                 if pair[0].ease == Ease::Hold && pair[0].camera != pair[1].camera {
-                    let at = pair[1].at.resolve(strikes).map_err(|e| e.message)?.0;
+                    let at = pair[1]
+                        .at
+                        .resolve(strikes)
+                        .map_err(|e| ("sound.no_place", e.message))?
+                        .0;
                     if at > shot_from && at < shot_to {
                         cuts.push(at);
                     }
@@ -503,12 +657,17 @@ impl Stage {
         Ok(Self {
             snapshot,
             solid,
+            rooms: resolved_rooms,
             segments,
         })
     }
 
-    pub(crate) fn identity(&self) -> (rendom_scene::SceneId, bool) {
-        (self.snapshot.id(), self.solid.is_some())
+    pub(crate) fn room_count(&self) -> usize {
+        self.rooms.len()
+    }
+
+    pub(crate) fn identity(&self) -> (rendom_scene::SceneId, bool, &[ResolvedRoom]) {
+        (self.snapshot.id(), self.solid.is_some(), &self.rooms)
     }
 
     pub(crate) fn resolve(&self, placement: &Placement) -> Result<ResolvedPlace, String> {
@@ -603,8 +762,8 @@ impl Stage {
         omitted
     }
 
-    /// Mix all placed clips active in `[from, from + count)`, updating `filters`
-    /// to their exact state at `checkpoint_tick` (`from + block_count`).
+    /// Mix all placed clips active in `[from, from + count)`, updating `filters`,
+    /// `room_sends` and `room_states` to their exact state at `checkpoint_tick` (`from + block_count`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mix_into<G, S, E>(
         &self,
@@ -614,15 +773,22 @@ impl Stage {
         settings: Settings,
         clips: &[PlacedClipInfo],
         filters: &mut [LowPass],
+        room_sends: &mut [f32],
+        room_states: &mut [ReverbState],
         clip_level: G,
         mut sample_mono: S,
         mut emit: E,
     ) where
         G: Fn(usize, i64) -> f32,
         S: FnMut(usize, i64) -> f32,
-        E: FnMut(usize, i64, [f32; 2]),
+        E: FnMut(Option<usize>, i64, [f32; 2]),
     {
-        if count == 0 || clips.is_empty() {
+        if count == 0 {
+            return;
+        }
+        let n_rooms = self.rooms.len();
+        let has_rooms = n_rooms > 0;
+        if clips.is_empty() && room_states.iter().all(ReverbState::is_silent) {
             return;
         }
         let to = from.saturating_add(count as i64);
@@ -630,19 +796,30 @@ impl Stage {
         let cut_smooth = settings.cut_smooth_ticks();
         let wall_step = settings.wall_step_ticks();
         let cap = settings.max_voices_count();
+        let room_slew = settings.room_slew_per_sample();
+        let cut_slew = 1.0 / cut_smooth as f32;
         let film = self.snapshot.film();
         let mut state: Option<FrameState> = None;
 
-        // Track working filter state across segments, and save exact checkpoint at `checkpoint_tick`.
+        // Track working DSP state across segments, and save exact checkpoint at `checkpoint_tick`.
         let mut working_filters = filters.to_vec();
         let mut saved_filters = filters.to_vec();
+        let mut working_sends = room_sends.to_vec();
+        let mut saved_sends = room_sends.to_vec();
+        let mut room_inputs: Vec<Vec<Sample>> = if has_rooms {
+            (0..n_rooms).map(|_| vec![[0.0; 2]; count]).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut active = Vec::new();
         let mut pre_cut = Vec::new();
         let mut pre_cut_occ = Vec::new();
         let mut grid = Vec::new();
         let mut wall_grid = Vec::new();
+        let mut room_grid = Vec::new();
         let mut ranked = Vec::new();
+        let mut ear_in = vec![false; n_rooms];
 
         for &seg in &self.segments {
             if seg.end <= from || seg.start >= to {
@@ -723,21 +900,27 @@ impl Stage {
                 }
             }
 
-            // 50 ms wall occlusion ray grid (only when Solid is present).
-            let (w_first, w_last) = if let Some(solid) = &self.solid {
+            // 50 ms wall occlusion & room membership grid (only when Solid or rooms exist).
+            let need_slow = self.solid.is_some() || has_rooms;
+            let (w_first, w_last) = if need_slow {
                 let w_total = seg.knot_count(wall_step);
                 let wf = ((first_eval - seg.start) / wall_step).min(w_total - 1);
                 let wl = (((last_eval - seg.start) / wall_step) + 1).min(w_total - 1);
                 let w_len = (wl - wf + 1) as usize;
                 wall_grid.clear();
-                wall_grid.resize(w_len * stride, 0.0_f32);
+                if self.solid.is_some() {
+                    wall_grid.resize(w_len * stride, 0.0_f32);
+                }
+                room_grid.clear();
+                if has_rooms {
+                    room_grid.resize(w_len * stride * n_rooms, 0.0_f32);
+                }
                 let mut temp_cps = vec![ControlPoint::SILENT; stride];
                 for w in wf..=wl {
                     let wtick = seg.knot_tick(w, wall_step);
                     let Some(frame) = eval_state(film, &mut state, wtick) else {
                         continue;
                     };
-                    let row_start = (w - wf) as usize * stride;
                     for (slot, info) in active.iter().enumerate() {
                         temp_cps[slot] = eval_point(frame, info.place);
                     }
@@ -745,18 +928,47 @@ impl Stage {
                     if !temp_cps.iter().any(|cp| cp.gain > 0.0) {
                         continue;
                     }
-                    let Ok(here) = solid.at(film, frame) else {
-                        continue;
-                    };
-                    for (slot, info) in active.iter().enumerate() {
-                        if temp_cps[slot].gain > 0.0 {
-                            wall_grid[row_start + slot] = eval_occlusion(&here, frame, info.place);
+                    let here = self
+                        .solid
+                        .as_ref()
+                        .and_then(|solid| solid.at(film, frame).ok());
+                    if let Some(here_ref) = &here {
+                        let row_start = (w - wf) as usize * stride;
+                        for (slot, info) in active.iter().enumerate() {
+                            if temp_cps[slot].gain > 0.0 {
+                                wall_grid[row_start + slot] =
+                                    eval_occlusion(here_ref, frame, info.place);
+                            }
+                        }
+                    }
+                    if has_rooms {
+                        for (r, room) in self.rooms.iter().enumerate() {
+                            ear_in[r] = room.contains(frame, here.as_ref(), frame.camera.pos);
+                        }
+                        let base = (w - wf) as usize * stride * n_rooms;
+                        for (slot, info) in active.iter().enumerate() {
+                            if temp_cps[slot].gain <= 0.0 {
+                                continue;
+                            }
+                            let src_pos = source_position(frame, info.place).map(|(p, _)| p);
+                            for (r, room) in self.rooms.iter().enumerate() {
+                                let src_in = src_pos.is_some_and(|p| {
+                                    room.contains(frame, here.as_ref(), p)
+                                });
+                                let send = match (src_in, ear_in[r]) {
+                                    (true, true) => 1.0_f32,
+                                    (true, false) | (false, true) => 0.65_f32,
+                                    (false, false) => 0.0_f32,
+                                };
+                                room_grid[base + slot * n_rooms + r] = send;
+                            }
                         }
                     }
                 }
                 (wf, wl)
             } else {
                 wall_grid.clear();
+                room_grid.clear();
                 (0, 0)
             };
 
@@ -816,6 +1028,34 @@ impl Stage {
                     }
                 };
 
+                let sample_room_target = |tick: i64, r: usize| -> f32 {
+                    let tick = tick.clamp(seg.start, seg.end - 1);
+                    let w = ((tick - seg.start) / wall_step).clamp(w_first, w_last);
+                    let wt0 = seg.knot_tick(w, wall_step);
+                    let s0 = room_grid[((w - w_first) as usize * stride + slot) * n_rooms + r];
+                    if w < w_last {
+                        let wt1 = seg.knot_tick(w + 1, wall_step);
+                        let s1 =
+                            room_grid[((w + 1 - w_first) as usize * stride + slot) * n_rooms + r];
+                        if wt1 > wt0 {
+                            s0 + (s1 - s0) * ((tick - wt0) as f32 / (wt1 - wt0) as f32)
+                        } else {
+                            s0
+                        }
+                    } else {
+                        s0
+                    }
+                };
+
+                // Initialize room sends on a clip's birth tick so short events (footsteps)
+                // born inside a room excite that room immediately from sample 0.
+                let send_base = info.placed_index * n_rooms;
+                if has_rooms && clip_start == info.from {
+                    for r in 0..n_rooms {
+                        working_sends[send_base + r] = sample_room_target(clip_start, r);
+                    }
+                }
+
                 let mut cursor = clip_start;
                 while cursor < clip_end {
                     let base = cursor - cursor.rem_euclid(SUBSTEP);
@@ -858,6 +1098,11 @@ impl Stage {
                             1.0
                         };
                         let span = (eval_end - b_start) as f32;
+                        let slew = if use_pre_cut && b_start < ramp_end {
+                            cut_slew.max(room_slew)
+                        } else {
+                            room_slew
+                        };
                         for tick in sub_start..sub_end {
                             let mono = sample_mono(info.clip_index, tick);
                             let filtered = filter.push(mono, alpha);
@@ -867,23 +1112,86 @@ impl Stage {
                             } else {
                                 (l0, r0)
                             };
-                            emit(info.clip_index, tick, [filtered * l, filtered * r]);
+                            let dry = [filtered * l, filtered * r];
+                            if has_rooms {
+                                let offset = (tick - from) as usize;
+                                let mut max_wet = 0.0_f32;
+                                for r_idx in 0..n_rooms {
+                                    let target = sample_room_target(tick, r_idx);
+                                    let cur = &mut working_sends[send_base + r_idx];
+                                    *cur = target.clamp(*cur - slew, *cur + slew);
+                                    let wet_share = *cur * self.rooms[r_idx].wet;
+                                    if wet_share > 0.0 {
+                                        room_inputs[r_idx][offset][0] += dry[0] * wet_share;
+                                        room_inputs[r_idx][offset][1] += dry[1] * wet_share;
+                                        max_wet = max_wet.max(wet_share);
+                                    }
+                                }
+                                let dry_scale = (1.0 - max_wet * 0.45).clamp(0.35, 1.0);
+                                emit(
+                                    Some(info.clip_index),
+                                    tick,
+                                    [dry[0] * dry_scale, dry[1] * dry_scale],
+                                );
+                            } else {
+                                emit(Some(info.clip_index), tick, dry);
+                            }
                             if tick + 1 == checkpoint_tick {
                                 saved_filters[info.placed_index] = filter;
+                                if has_rooms {
+                                    saved_sends[send_base..send_base + n_rooms]
+                                        .copy_from_slice(&working_sends[send_base..send_base + n_rooms]);
+                                }
                             }
                         }
                     } else if sub_start < checkpoint_tick && sub_end >= checkpoint_tick {
                         saved_filters[info.placed_index] = filter;
+                        if has_rooms {
+                            saved_sends[send_base..send_base + n_rooms]
+                                .copy_from_slice(&working_sends[send_base..send_base + n_rooms]);
+                        }
                     }
                     cursor = sub_end;
                 }
                 working_filters[info.placed_index] = filter;
                 if clip_end < checkpoint_tick {
                     saved_filters[info.placed_index] = filter;
+                    if has_rooms {
+                        saved_sends[send_base..send_base + n_rooms]
+                            .copy_from_slice(&working_sends[send_base..send_base + n_rooms]);
+                    }
                 }
             }
         }
         filters.copy_from_slice(&saved_filters);
+        if has_rooms {
+            room_sends.copy_from_slice(&saved_sends);
+            let split = checkpoint_tick.saturating_sub(from).clamp(0, count as i64) as usize;
+            let mut wet_out = vec![[0.0; 2]; count];
+            for (r_idx, room) in self.rooms.iter().enumerate() {
+                let input = &room_inputs[r_idx];
+                room_states[r_idx].process_buffer(
+                    &input[..split],
+                    &mut wet_out[..split],
+                    room.gains,
+                    settings.room_damp_hz,
+                );
+                if count > split {
+                    let mut lookahead = room_states[r_idx].clone();
+                    lookahead.process_buffer(
+                        &input[split..],
+                        &mut wet_out[split..],
+                        room.gains,
+                        settings.room_damp_hz,
+                    );
+                }
+            }
+            for (offset, sample) in wet_out.into_iter().enumerate() {
+                if sample[0] != 0.0 || sample[1] != 0.0 {
+                    emit(None, from + offset as i64, sample);
+                }
+            }
+        }
     }
 }
 

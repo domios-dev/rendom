@@ -8,10 +8,11 @@ use crate::commands::words::{Words, of_store};
 use crate::table::{Action, Arg, Command, ErrorDoc, Example};
 use rendom_core::{Digest, Envelope, Error, Failure, Tick};
 use rendom_output::{OutputError, OutputErrorCode, write_atomically};
-use rendom_scene::{Bus, Ease, Snapshot, Sound, SoundStart, Track};
+use rendom_scene::{Bus, Ease, Room, Snapshot, Sound, SoundStart, Track};
 use rendom_sound::Sample;
 use rendom_sound::film::{self, Clip, Mix, RATE, Read};
 use rendom_sound::place::{FilePicker, Placement, Settings as PlaceSettings};
+use rendom_sound::room::RoomSpec;
 use rendom_store::{SceneOp, SceneStore};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -123,6 +124,15 @@ pub const COMMANDS: &[Command] = &[
         bus
     ),
     command!(
+        &["scene", "room", "set"],
+        "Add or change a reverberant room.",
+        "rendom scene room set NAME inside=OBJECT decay=S wet=SHARE --by NAME [--dry-run]",
+        CHANGE,
+        "rendom scene room set hall inside=still_box decay=1.2 wet=0.35 --by demo",
+        "one revision",
+        room_set
+    ),
+    command!(
         &["sound", "check"],
         "Resolve the cues and measure the mix.",
         "rendom sound check [--scene FILE] [--time FILE]",
@@ -165,13 +175,20 @@ fn bus(rest: &[String]) -> Envelope {
     run(&COMMANDS[4], rest, |words| change(words, "bus set"))
 }
 
+fn room_set(rest: &[String]) -> Envelope {
+    run(&COMMANDS[5], rest, |words| change(words, "room set"))
+}
+
 fn list(rest: &[String]) -> Envelope {
     run(&COMMANDS[3], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let (rev, scene) = SceneStore::open(words.scene()).load().map_err(of_store)?;
         Ok((
             json!({
-                "rev": rev, "sounds": rows(&scene, "sounds"), "buses": rows(&scene, "buses")
+                "rev": rev,
+                "sounds": rows(&scene, "sounds"),
+                "buses": rows(&scene, "buses"),
+                "rooms": rows(&scene, "rooms"),
             }),
             vec![NEXT.into()],
         ))
@@ -179,7 +196,7 @@ fn list(rest: &[String]) -> Envelope {
 }
 
 fn check(rest: &[String]) -> Envelope {
-    run(&COMMANDS[5], rest, |words| {
+    run(&COMMANDS[6], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let timed = words.get("--time").map(Path::new);
         let (snapshot, _, _) = crate::load::preview_file(&words.scene(), timed, words.usage)?;
@@ -210,7 +227,7 @@ fn check(rest: &[String]) -> Envelope {
 }
 
 fn mix(rest: &[String]) -> Envelope {
-    run(&COMMANDS[6], rest, |words| {
+    run(&COMMANDS[7], rest, |words| {
         words.exactly::<0>("no positional words")?;
         let out = Path::new(
             words
@@ -264,6 +281,9 @@ fn change(words: &Words, verb: &str) -> Answer {
         ("bus set", [name, pairs @ ..]) if !pairs.is_empty() => {
             ("buses", name, fields(words, pairs)?, false, false)
         }
+        ("room set", [name, pairs @ ..]) if !pairs.is_empty() => {
+            ("rooms", name, fields(words, pairs)?, false, false)
+        }
         _ => return Err(words.wrong("give the name and fields as in the usage")),
     };
     perform(verb, words, true, |scene| {
@@ -316,6 +336,25 @@ fn change(words: &Words, verb: &str) -> Answer {
                 .map_err(|why| words.wrong(why.to_string()))?;
             buses.retain(|bus| bus.name.as_str() != name);
             buses.push(bus);
+        } else if collection == "rooms" {
+            let room = serde_json::from_value::<Room>(item.clone())
+                .map_err(|why| words.wrong(why.to_string()))?;
+            if !room.decay.is_finite() || !(0.05..=20.0).contains(&room.decay) {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "sound.bad_room",
+                    format!("room {} decay {} must lie in 0.05..=20 s", room.name, room.decay),
+                    NEXT,
+                ));
+            }
+            if !room.wet.is_finite() || !(0.0..=1.0).contains(&room.wet) {
+                return Err(Error::new(
+                    Failure::Refused,
+                    "sound.bad_room",
+                    format!("room {} wet {} must lie in 0..=1", room.name, room.wet),
+                    NEXT,
+                ));
+            }
         } else {
             if !item["from"].is_null() && !item["on"].is_null() {
                 return Err(Error::new(
@@ -844,12 +883,27 @@ pub(crate) fn prepare_with<'s>(
     } else {
         None
     };
+    let rooms: Vec<RoomSpec> = if placed {
+        film.scene
+            .rooms
+            .iter()
+            .map(|room| RoomSpec {
+                name: room.name.to_string(),
+                inside: room.inside.clone(),
+                decay: room.decay,
+                wet: room.wet,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mix = Mix::prepare_in(
         Some(end),
         clips,
         resolved_buses(&film.scene.buses),
         placed.then(|| snapshot.clone()),
         solid,
+        rooms,
         PlaceSettings::default(),
     )
     .map_err(mix_error)?;

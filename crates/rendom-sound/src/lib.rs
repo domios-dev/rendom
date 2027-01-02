@@ -274,3 +274,4 @@ mod tests {
 }
 pub mod film;
 pub mod place;
+pub mod room;

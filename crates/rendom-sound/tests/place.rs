@@ -4,6 +4,7 @@ use rendom_sound::film::{Clip, Mix, RATE, Read};
 use rendom_sound::place::{
     FilePicker, Placement, Settings, direction_pan, distance_gain, equal_power,
 };
+use rendom_sound::room::RoomSpec;
 use rendom_sound::{Block, BlockSource, Sample};
 use serde_json::json;
 use std::path::Path;
@@ -94,6 +95,7 @@ fn tone_circles_ear_with_smooth_equal_power_curve() {
         vec![],
         Some(snapshot.clone()),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -145,6 +147,7 @@ fn tone_circles_ear_with_smooth_equal_power_curve() {
         vec![],
         Some(snapshot),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -189,6 +192,7 @@ fn hard_cut_near_to_far_and_left_to_right_settles_within_20ms_without_click() {
         vec![],
         Some(snapshot),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -258,6 +262,7 @@ fn placed_blocks_in_any_order_equal_the_whole_to_the_byte() {
             vec![],
             Some(snapshot.clone()),
             None,
+            vec![],
             Settings::default(),
         )
         .unwrap()
@@ -312,6 +317,7 @@ fn placed_blocks_in_any_order_equal_the_whole_to_the_byte() {
             vec![],
             Some(snap2.clone()),
             None,
+            vec![],
             Settings::default(),
         )
         .unwrap()
@@ -343,6 +349,7 @@ fn unplaced_film_keeps_exact_samples_and_ignores_snapshot() {
         vec![],
         Some(snapshot),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -495,6 +502,7 @@ fn footsteps_land_within_one_tick_at_foot_place_with_no_consecutive_repeats() {
         vec![],
         Some(snapshot.clone()),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -504,6 +512,7 @@ fn footsteps_land_within_one_tick_at_foot_place_with_no_consecutive_repeats() {
         vec![],
         Some(snapshot.clone()),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -568,6 +577,7 @@ fn editing_the_walk_moves_all_steps_and_strength_scales_loudness() {
         vec![],
         Some(after.clone()),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -594,6 +604,7 @@ fn editing_the_walk_moves_all_steps_and_strength_scales_loudness() {
         vec![],
         Some(snap),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -614,6 +625,7 @@ fn silent_speaker_receives_the_exact_samples_of_the_placed_mix() {
         vec![],
         Some(snapshot),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -822,6 +834,7 @@ fn wall_makes_tone_dull_and_half_open_door_lets_it_through_by_real_triangles() {
             vec![],
             Some(snapshot),
             Some(solid),
+            vec![],
             Settings::default(),
         )
         .unwrap();
@@ -910,6 +923,7 @@ fn turning_door_is_click_free_and_blocks_in_any_order_match_to_the_byte() {
         vec![],
         Some(snapshot.clone()),
         Some(Arc::clone(&solid)),
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -932,6 +946,7 @@ fn turning_door_is_click_free_and_blocks_in_any_order_match_to_the_byte() {
             vec![],
             Some(snapshot.clone()),
             Some(Arc::clone(&solid)),
+            vec![],
             Settings::default(),
         )
         .unwrap()
@@ -972,6 +987,7 @@ fn more_than_64_placed_sounds_omits_the_softest_and_names_them() {
         vec![],
         Some(snapshot),
         None,
+        vec![],
         Settings::default(),
     )
     .unwrap();
@@ -981,4 +997,144 @@ fn more_than_64_placed_sounds_omits_the_softest_and_names_them() {
     // Mix still renders cleanly and stays within true peak.
     let meter = mix.measure().unwrap();
     assert!(meter.true_peak <= -1.0);
+}
+
+#[test]
+fn room_answers_with_tail_across_blocks_and_changes_over_smoothly_at_door() {
+    let end = 3.0;
+    let end_ticks = 3 * RATE;
+    // Hidden solid box defines the stone room interior: x in [-3, 3], y in [2, 8], z in [0, 3].
+    let raw = json!({
+        "schema": "rendom.scene/1",
+        "name": "stone_room",
+        "frame": [320, 180],
+        "seed": 1,
+        "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+        "objects": [
+            {
+                "name": "hall_box",
+                "class": "block",
+                "at": [0.0, 5.0, 1.5],
+                "size": [6.0, 6.0, 3.0],
+                "hidden": true,
+                "look": "stone"
+            },
+            {
+                "name": "bell",
+                "class": "block",
+                "at": [0.0, 4.0, 1.5],
+                "size": [0.3, 0.3, 0.3],
+                "look": "stone"
+            }
+        ],
+        "shots": [{
+            "name": "main",
+            "from": 0.0,
+            "to": end,
+            "camera": [{"at": 0.0, "pos": [0.0, 3.0, 1.5], "target": [0.0, 5.0, 1.5], "vfov": 50.0}]
+        }]
+    });
+    let snapshot = build_snapshot(raw, end);
+    let solid = Arc::new(rendom_solid::Solid::prepare(&snapshot).unwrap());
+    let room = RoomSpec {
+        name: "stone".into(),
+        inside: Name::new("hall_box").unwrap(),
+        decay: 1.2,
+        wet: 0.45,
+    };
+
+    // Short 40 ms burst ending at 0.94 s -> reverb tail rings across the 1.0 s block boundary into block 1 and 2!
+    let burst = tone(RATE / 25, 440.0, 0.45);
+    let make = |with_room: bool| {
+        let mut clip = Clip::new(Arc::clone(&burst), (RATE * 9 / 10) as i64, "world");
+        clip.place = Some(Placement::object(Name::new("bell").unwrap(), 1.0, 20.0));
+        Mix::prepare_in(
+            Some(end_ticks as i64),
+            vec![clip],
+            vec![],
+            Some(snapshot.clone()),
+            Some(Arc::clone(&solid)),
+            if with_room { vec![room.clone()] } else { vec![] },
+            Settings::default(),
+        )
+        .unwrap()
+    };
+
+    let dry_samples = read_all(&make(false), 0, end_ticks);
+    let wet_mix = make(true);
+    let wet_samples = read_all(&wet_mix, 0, end_ticks);
+
+    // After the 40 ms burst ends (~0.94 s), dry is completely silent at 1.2 s while room rings clearly!
+    let dry_tail = rms_window(&dry_samples[RATE + 8000..RATE + 20_000]);
+    let wet_tail = rms_window(&wet_samples[RATE + 8000..RATE + 20_000]);
+    assert!(dry_tail[0] < 1e-6 && dry_tail[1] < 1e-6, "dry should be silent: {dry_tail:?}");
+    assert!(wet_tail[0] > 0.01 && wet_tail[1] > 0.01, "room must answer in tail: {wet_tail:?}");
+
+    // Blocks in scrambled order [2, 0, 1] with tight cache match sequential whole TO THE BYTE!
+    let seq_bits: Vec<[u32; 2]> = wet_samples.iter().map(|s| s.map(f32::to_bits)).collect();
+    let scrambled = make(true).with_cache_limit(RATE * 8 * 2);
+    for block in [2usize, 0, 1] {
+        let start = block * RATE;
+        let part: Vec<[u32; 2]> = read_all(&scrambled, start, RATE)
+            .into_iter()
+            .map(|s| s.map(f32::to_bits))
+            .collect();
+        assert_eq!(part, seq_bits[start..start + RATE], "room block {block} mismatch");
+    }
+
+    // Ear walks across the doorway (y: 0 -> 4, crossing room boundary at y=2 at t=1.5s) while tone plays outside.
+    let door_raw = json!({
+        "schema": "rendom.scene/1",
+        "name": "door_room",
+        "frame": [320, 180],
+        "seed": 1,
+        "looks": {"stone": {"kind": "material.plain", "values": {"colour": [0.5, 0.5, 0.5], "roughness": [0.6]}}},
+        "objects": [
+            {
+                "name": "hall_box",
+                "class": "block",
+                "at": [0.0, 5.0, 1.5],
+                "size": [6.0, 6.0, 3.0],
+                "hidden": true,
+                "look": "stone"
+            },
+            {
+                "name": "lamp",
+                "class": "block",
+                "at": [0.0, 1.0, 1.5],
+                "size": [0.3, 0.3, 0.3],
+                "look": "stone"
+            }
+        ],
+        "shots": [{
+            "name": "walk_in",
+            "from": 0.0,
+            "to": end,
+            "camera": [
+                {"at": 0.0, "pos": [0.0, 0.0, 1.5], "target": [0.0, 6.0, 1.5], "vfov": 50.0, "ease": "line"},
+                {"at": 3.0, "pos": [0.0, 4.0, 1.5], "target": [0.0, 6.0, 1.5], "vfov": 50.0, "ease": "line"}
+            ]
+        }]
+    });
+    let door_snap = build_snapshot(door_raw, end);
+    let door_solid = Arc::new(rendom_solid::Solid::prepare(&door_snap).unwrap());
+    let mut env_clip = Clip::new(dc(end_ticks, 0.3), 0, "world");
+    env_clip.place = Some(Placement::object(Name::new("lamp").unwrap(), 1.0, 20.0));
+    let door_mix = Mix::prepare_in(
+        Some(end_ticks as i64),
+        vec![env_clip],
+        vec![],
+        Some(door_snap),
+        Some(door_solid),
+        vec![room],
+        Settings::default(),
+    )
+    .unwrap();
+    let door_samples = read_all(&door_mix, 0, end_ticks);
+    // Crossing the room threshold around t=1.5s produces no click!
+    let max_step = door_samples[RATE..2 * RATE]
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).abs().max((w[1][1] - w[0][1]).abs()))
+        .fold(0.0_f32, f32::max);
+    assert!(max_step < 0.002, "doorway room transition clicked: {max_step}");
 }
