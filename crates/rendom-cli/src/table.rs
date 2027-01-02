@@ -146,7 +146,7 @@ const FRAME_ARGS: &[Arg] = &[
         required: false,
         unit: "view name",
         default: "film",
-        about: "Film, clay, wire, depth, normals or light.",
+        about: "Film, clay, wire, depth, normals, light, hidden or mirrors.",
     },
     Arg {
         name: "--samples",

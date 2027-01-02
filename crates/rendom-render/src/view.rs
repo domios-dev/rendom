@@ -19,16 +19,22 @@ pub enum View {
     Normals = 4,
     /// Neutral grey surfaces under the film lighting.
     Light = 5,
+    /// Fast visibility stage diagnostic.
+    Hidden = 7,
+    /// Fast reflection stage diagnostic.
+    Mirrors = 8,
 }
 
 impl View {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Film,
         Self::Clay,
         Self::Wire,
         Self::Depth,
         Self::Normals,
         Self::Light,
+        Self::Hidden,
+        Self::Mirrors,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -39,15 +45,21 @@ impl View {
             Self::Depth => "depth",
             Self::Normals => "normals",
             Self::Light => "light",
+            Self::Hidden => "hidden",
+            Self::Mirrors => "mirrors",
         }
     }
 
     pub(crate) fn unavailable(self) -> Error {
+        let next = match self {
+            Self::Hidden | Self::Mirrors => "use --quality fast, or select --view film to keep this quality",
+            _ => "use --quality draft, or select --view film to keep this quality",
+        };
         Error::new(
             Failure::Refused,
             "render.view_unavailable",
             format!("The {self} view is unavailable for this rendering path"),
-            "use --quality draft, or select --view film to keep this quality",
+            next,
         )
     }
 }
@@ -70,7 +82,7 @@ impl FromStr for View {
                     Failure::Usage,
                     "render.view_unknown",
                     format!(r#"unknown view "{name}""#),
-                    "use --view film, clay, wire, depth, normals or light",
+                    "use --view film, clay, wire, depth, normals, light, hidden or mirrors",
                 )
             })
     }

@@ -1,7 +1,7 @@
 //! Water and clear-screen reflection bindings and diffuse bounce passes.
 
 use super::kernels::{NamedKernels, ShaderBatch};
-use super::light::FastShadeParams;
+use super::light::{FastShadeParams, Lighting};
 use super::light_grid::LightGridBinding;
 use super::surfaces::SurfaceFrame;
 use super::{Bind, FrameData, light_grid};
@@ -21,6 +21,17 @@ pub(super) struct Mirrors {
 }
 
 impl Mirrors {
+    // The reflection stage will record here before bloom.
+    pub(super) fn record_mirrors(
+        &self,
+        _passes: &mut Passes,
+        _data: &FrameData<'_>,
+        _surfaces: &SurfaceFrame,
+        _lighting: &Lighting,
+        _view: crate::View,
+    ) {
+    }
+
     pub(super) fn sources(
         shaders: &Shaders,
         look: &Look<'_>,
