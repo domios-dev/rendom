@@ -403,6 +403,25 @@ impl Mover {
     }
 }
 
+/// Copies the CPU-evaluated poses of simple keyed objects in one dispatch.
+pub fn piece_pose_scatter() -> ShaderSource {
+    source(r#"
+import piece;
+
+ConstantBuffer<uint4> count;
+StructuredBuffer<PieceNow> poses;
+RWStructuredBuffer<PieceNow> now;
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= count.x) return;
+    PieceNow pose = poses[id.x];
+    now[pose.row] = pose;
+}
+"#.to_owned())
+}
+
 /// The finished text as a shader that seems to lie with the operators of the engine, so they are found beside it.
 fn source(text: String) -> ShaderSource {
     let name = Digest::of(text.as_bytes()).0[..6]
