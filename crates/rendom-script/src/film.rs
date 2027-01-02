@@ -155,9 +155,23 @@ impl Vm {
                     },
                 )?,
             )?;
-            host.raw_set("play", lua.create_function(|_, _: mlua::MultiValue| {
-                Err::<(), _>(fault("scene.not_yet", "play is not available in film scripts yet"))
-            })?)?;
+            let players = things.clone();
+            host.raw_set("play", scope.create_function(
+                move |lua, (actor, clip, opts): (LightUserData, String, Option<Table>)| {
+                    let opts = opts.unwrap_or(lua.create_table()?);
+                    options(&opts, "play", &["name", "from", "lasts", "blend"])?;
+                    let deed = Deed::Play {
+                        clip,
+                        lasts: optional_number(&opts, "lasts")?,
+                        blend: optional_number(&opts, "blend")?.unwrap_or(0.25),
+                    };
+                    let play = &mut *play.try_borrow_mut().map_err(|_| in_track())?;
+                    charge(lua, play.act_work())?;
+                    let act = act(&opts, name_of(&players, actor)?, deed, declarations, act_prefix)?;
+                    let span = play.act(act, &location(lua, file)).map_err(mlua::Error::external)?;
+                    span_table(lua, span)
+                }
+            )?)?;
             let fields = lua.create_table()?;
             let names = things.clone();
             fields.raw_set("__index", lua.create_function(move |_, (handle, key): (LightUserData, String)| {

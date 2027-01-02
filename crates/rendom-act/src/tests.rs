@@ -1234,9 +1234,41 @@ fn solver_version_tracks_the_golden_walk_rows() {
         3 => "43451add8903387bc3eeb976ad9f0782242902141a0718228caf4ce62c598bb6",
         4 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         5 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
+        6 => "550818b477f5ebe2ff83e80b75195a8e51e05afcff2efeb0ac21926945b3fc93",
         version => panic!("missing golden rows for performer version {version}"),
     };
     assert_eq!(digest, expected, "increment the solver version when existing walks change");
+}
+
+#[test]
+fn play_blends_clips_on_the_base_while_gaze_has_its_own_rows() {
+    let (mut raw, folder) = traveller_walk_scene();
+    raw["objects"][0]["build"]["ik"] = json!([{
+        "name":"gaze", "kind":"look_at", "bone":"head", "target":[2,1,1.7], "weight":0.0
+    }]);
+    raw["acts"] = json!([
+        {"name":"wait", "who":"body", "do":"stand", "from":0},
+        {"name":"gesture", "who":"body", "do":"play", "from":1.005, "clip":"walk", "lasts":0.6, "blend":0.25},
+        {"name":"look", "who":"body", "do":"look_at", "from":1.005, "at":[2,1,1.7], "lasts":0.6},
+        {"name":"rest", "who":"body", "do":"stand", "from":"gesture.ends"}
+    ]);
+    let draft = traveller_walk_draft(&raw, &folder);
+    let solid = rendom_solid::Solid::prepare_draft(&draft).unwrap();
+    let snapshot = crate::perform(draft, &solid).unwrap();
+    let film = snapshot.film();
+    let actor = film.scene.object("body").unwrap();
+    let at = |seconds| film.pose_at(actor, Tick::from_seconds(seconds)).unwrap();
+    assert!(at(1.002).base.unwrap().clips.iter().all(|clip| clip.weight == 0.0));
+    let blend = at(1.13);
+    let base = blend.base.unwrap();
+    assert!((base.clips[0].weight - 0.5).abs() < 0.001);
+    assert!((base.clips[1].weight - 0.5).abs() < 0.001);
+    assert!((base.clips[1].time - 0.125).abs() < 0.001);
+    assert!(blend.goals.iter().any(|goal| goal.limb.as_str() == "gaze" && goal.weight > 0.0));
+    let held = at(1.605).base.unwrap();
+    assert_eq!(held.clips[1].weight, 1.0);
+    assert_eq!(held.clips, at(1.7).base.unwrap().clips);
+    assert_eq!(held.place, [0.0, 0.0, 0.9835]);
 }
 
 #[test]

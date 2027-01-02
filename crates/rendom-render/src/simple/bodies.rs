@@ -11,6 +11,114 @@ use rendom_mesh::{
 use rendom_scene::{FrameState, IkSpace, LimbGoal, WorldBox};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::ActorIk;
+    use rendom_core::math::{UPRIGHT, add, dot, mix, normalize, sub, turn_around};
+    use rendom_core::{FilmTime, FrameRate, Strikes};
+    use rendom_mesh::Mesh;
+    use rendom_scene::{ClipShare, Scene, Snapshot};
+    use serde_json::json;
+    use std::cell::{OnceCell, RefCell};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn position(matrix: &Matrix) -> Vec3 {
+        std::array::from_fn(|axis| matrix[3][axis] as f32)
+    }
+
+    #[test]
+    fn a_walking_pose_keeps_its_rail_and_foot_while_the_chest_and_head_aim() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desert");
+        let file = folder.join("traveller_far.glb");
+        let mesh = Arc::new(Mesh::read(&file).unwrap());
+        let digest = rendom_mesh::digest(&rendom_mesh::Bytes::read(&file).unwrap());
+        let skeleton = mesh.skeleton.as_ref().unwrap();
+        let node = |name| skeleton.nodes.iter().position(|node| node.name == name).unwrap();
+        let [head, chest, shoulder, hand, foot] =
+            ["head", "chest", "upper_arm_L", "hand_L", "foot_L"].map(node);
+        let clip = skeleton.clip_index("walk").unwrap();
+        let (_, source) = skeleton.mix(&ClipSample::single(Some(clip), 0.6), true);
+        let origin = mesh.middle();
+        let hand_goal = mix(position(&source[hand]), position(&source[shoulder]), 0.18);
+        let foot_goal = add(position(&source[foot]), [0.0, 0.0, 0.008]);
+        let sight = [0.0, -1.0, 0.0];
+        let source_heading = rotate(node_turn(&source[head]), sight);
+        let direction = rotate(turn_around([0.0, 0.0, 1.0], 0.52), source_heading);
+        let gaze_goal = add(position(&source[head]), direction.map(|axis| 3.0 * axis));
+        let size = mesh.size();
+        let keep = |name: &str, request| ActorIk {
+            name: name.into(),
+            space: IkSpace::World,
+            base: skeleton.resolve_ik(&request).unwrap(),
+        };
+        let mut gaze = IkConstraint::look_at("head", gaze_goal);
+        gaze.aim_axis = sight;
+        let actor = SkinnedActor {
+            name: "walker".into(),
+            group_index: None,
+            ik: vec![keep("rail", IkConstraint::two_bone("hand_L", hand_goal)), keep("gaze", gaze)],
+            walking_ik: OnceCell::new(),
+            rest_box: WorldBox { middle: origin, turn: UPRIGHT, size },
+            mesh: mesh.clone(),
+            layers: Vec::new(),
+            retarget: None,
+            cloth: false,
+            hang: None,
+            sheet: None,
+            free: None,
+            cloth_history: RefCell::new(None),
+            retarget_assets: None,
+        };
+        let raw = json!({
+            "schema": "rendom.scene/1", "name": "rail", "frame": [320,180], "seed": 1,
+            "objects": [{"name": "walker", "class": "person", "size": size, "at": origin,
+                "build": {"kind": "mesh", "file": "traveller_far.glb", "digest": digest}}],
+            "looks": {},
+            "shots": [{"name": "s1", "from": 0, "to": 2,
+                "camera": [{"at": 0, "pos": [3,-4,1.5], "target": [0,0,1], "vfov": 40}]}]
+        });
+        let scene = Scene::read("scene.json", &raw.to_string()).unwrap();
+        let time = FilmTime {
+            rate: FrameRate::new(24, 1).unwrap(),
+            end: Tick::from_seconds(2.0),
+            strikes: Strikes::default(),
+        };
+        let snapshot = Snapshot::unperformed(scene, time, &folder, 0).unwrap();
+        let film = snapshot.film();
+        let goal = |key: &str, target| LimbGoal {
+            limb: Name::new(key).unwrap(),
+            target,
+            pole: None,
+            turn: None,
+            weight: 1.0,
+        };
+        let error = |a, b| {
+            let d = sub(a, b);
+            dot(d, d).sqrt()
+        };
+        for i in 0..=4 {
+            let u = i as f32 * 0.25;
+            let t = 0.6 + u * 0.12;
+            let mut state = film.state_at(Tick::from_seconds(f64::from(t))).unwrap();
+            let body = &mut state.objects[0];
+            body.pose.base.as_mut().unwrap().clips[0] = ClipShare { clip: clip as u32, time: t, weight: 1.0 };
+            body.pose.goals = vec![goal("foot_l", foot_goal)];
+            let space = WorldBox { middle: add(origin, [0.0, -0.035 * u, 0.0]), ..actor.rest_box };
+            let (_, before, _) = actor_locals_and_worlds(&actor, &state, space, false);
+            state.objects[0].pose.goals.push(goal("gaze", gaze_goal));
+            let (_, after, _) = actor_locals_and_worlds(&actor, &state, space, false);
+            let world = |node| add(position(&after[node]), sub(space.middle, origin));
+            assert!(error(world(hand), hand_goal) < 0.005, "rail grip at {t}: {}", error(world(hand), hand_goal));
+            assert!(error(world(foot), foot_goal) < 0.005, "foot plant at {t}: {}", error(world(foot), foot_goal));
+            let facing = rotate(node_turn(&after[head]), sight);
+            assert!(dot(facing, normalize(sub(gaze_goal, world(head)))) > 0.98);
+            assert!(error(rotate(node_turn(&before[chest]), sight), rotate(node_turn(&after[chest]), sight)) > 0.02);
+        }
+    }
+}
+
 fn link_weight_at(link: &ActorLink, tick: Tick) -> f32 {
     if link.weight <= 0.0 || !link.weight.is_finite() {
         return 0.0;

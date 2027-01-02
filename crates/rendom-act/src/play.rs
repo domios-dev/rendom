@@ -5,7 +5,7 @@ use crate::walk::{Walk, length, rounded};
 use rendom_core::math::{Vec3, add, scale, sub, turn_around};
 use rendom_core::{Error, Name, Place, Strikes, Tick};
 use rendom_scene::{
-    Act, Base, BaseStep, Build, Channel, Deed, Draft, Ease, Goal, Layer, Object, ObjectState,
+    Act, Base, BaseStep, Build, Channel, ClipShare, Deed, Draft, Ease, Goal, Layer, Object, ObjectState,
     Performance, PerformanceNotes, Performed, Snapshot, WorldBox, WriterSpan, act_strikes,
 };
 use rendom_solid::{Capsule, Route, RouteBlock, Solid, What};
@@ -35,6 +35,7 @@ pub(crate) struct Action {
 pub(crate) enum Movement {
     Stand(Base),
     Walk { base: Base, walk: Walk, feet: Option<Box<Footwork>> },
+    Clip { base: Base, index: u32, slot: usize, duration: f32, blend: f32 },
     Gaze { target: Goal, share: f32 },
 }
 
@@ -53,6 +54,19 @@ impl Action {
                 Some(feet) => feet.base(walk, *base, tick),
                 None => Base { place: walk.place(tick), ..*base },
             }),
+            Movement::Clip { base, index, slot, duration, blend } => {
+                let mut pose = *base;
+                let elapsed = (tick - self.starts).seconds().clamp(0.0, (self.ends - self.starts).seconds()) as f32;
+                let u = if *blend > 0.0 { (elapsed / blend).min(1.0) } else { 1.0 };
+                let share = u * u * (3.0 - 2.0 * u);
+                for clip in &mut pose.clips {
+                    clip.weight *= 1.0 - share;
+                }
+                pose.clips[*slot] = ClipShare {
+                    clip: *index, time: elapsed.min(duration.next_down().max(0.0)), weight: share,
+                };
+                Some(pose)
+            }
             Movement::Gaze { .. } => None,
         }
     }
@@ -564,7 +578,54 @@ impl<'s> Play<'s> {
                     },
                 )
             }
-            Deed::Play { .. } => return Err(not_yet("playing a skeletal clip as an act")),
+            Deed::Play { clip, lasts, blend } => {
+                let mut base = require_base(subject, base)?;
+                let Build::Mesh { file, retarget: None, .. } = &subject.build else {
+                    return Err(not_yet("play on a body without a local skeletal clip"));
+                };
+                if !blend.is_finite() || *blend < 0.0
+                    || lasts.is_some_and(|lasts| !lasts.is_finite() || lasts <= 0.0)
+                {
+                    return Err(refused(
+                        "act.bad_clip",
+                        format!("{} has an invalid clip duration or blend", act.name),
+                        "give a positive duration and a nonnegative blend",
+                    ));
+                }
+                let mesh = rendom_mesh::Mesh::read(&self.draft.folder().join(file))?;
+                let Some(skeleton) = mesh.skeleton.as_ref() else {
+                    return Err(not_yet("play on a body without a skeleton"));
+                };
+                let Some(index) = skeleton.clip_index(clip) else {
+                    return Err(refused(
+                        "act.bad_clip", format!("{} has no skeletal clip {clip:?}", subject.name),
+                        "give a clip name from the mesh",
+                    ));
+                };
+                ends = lasts.map_or_else(|| {
+                    self.draft.scene().acts.iter()
+                        .filter(|next| next.who == act.who && next.name != act.name
+                            && !matches!(next.deed, Deed::LookAt { .. }))
+                        .filter_map(|next| next.from.resolve(&self.strikes).ok())
+                        .filter(|&at| at > starts)
+                        .min()
+                        .unwrap_or(end)
+                }, |lasts| Tick(starts.0.saturating_add(Tick::from_seconds(f64::from(lasts)).0)));
+                let blend = blend.min((ends - starts).seconds() as f32);
+                let slot = if blend == 0.0 {
+                    0
+                } else {
+                    if base.clips.iter().all(|clip| clip.weight == 0.0) {
+                        base.clips[0] = ClipShare { clip: 0, time: starts.seconds() as f32, weight: 1.0 };
+                    }
+                    base.clips.iter().position(|clip| clip.weight == 0.0).ok_or_else(|| {
+                        refused("act.clip_mix_full", "the entry pose already uses four clips",
+                            "finish the previous blend or play with blend=0")
+                    })?
+                };
+                (Layer::Base, Movement::Clip { base, index: index as u32, slot,
+                    duration: skeleton.clips[index].duration, blend })
+            }
             Deed::FloatOn { .. } => return Err(not_yet("floating on water")),
             Deed::Steered { .. } => return Err(not_yet("steered motion")),
         };
@@ -1438,7 +1499,7 @@ impl<'s> Play<'s> {
                     for action in acts.iter().filter(|act| act.starts < grid.end) {
                         match action.writer {
                             Layer::Base => {
-                                let row = if matches!(action.movement, Movement::Walk { feet: Some(_), .. }) {
+                                let row = if matches!(action.movement, Movement::Walk { feet: Some(_), .. } | Movement::Clip { .. }) {
                                     128
                                 } else { 30 };
                                 base = base.max(row);
