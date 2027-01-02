@@ -49,18 +49,14 @@ impl Performed {
                 if !finite {
                     return Err(bad(word));
                 }
-                if let Some((limb, field)) = word
+                if let Some((limb, _field)) = word
                     .strip_prefix("ik.")
                     .and_then(|suffix| suffix.rsplit_once('.'))
                 {
-                    if !matches!(&object.build, Build::Mesh { ik, .. } if ik.iter().any(|entry| entry.name.as_str() == limb))
+                    if !matches!(&object.build, Build::Mesh { ik, .. }
+                        if ["foot_l", "foot_r"].contains(&limb) || ik.iter().any(|entry| entry.name.as_str() == limb))
                     {
                         return Err(crate::check::not_yet("a goal for a limb without mesh IK"));
-                    }
-                    if field == "turn" {
-                        return Err(crate::check::not_yet(
-                            "limb orientation goals in a performance",
-                        ));
                     }
                 }
             }
@@ -84,26 +80,23 @@ impl Performed {
                             "add a row with this target and zero weight at birth and at end",
                         ));
                     }
-                    if goal.weight > 0.0 && !crate::is_foot(&goal.limb) {
+                    if goal.weight > 0.0
+                        && let Build::Mesh { ik, .. } = &object.build
+                        && let Some(control) = ik.iter().find(|ik| ik.name == goal.limb)
+                    {
                         for link in &scene.links {
-                            if link.weight == 0.0 || (link.a != *name && link.b != *name) {
-                                continue;
-                            }
-                            let start = link
-                                .from
-                                .as_ref()
-                                .map(|t| t.resolve(strikes))
-                                .transpose()?
-                                .unwrap_or(self.first);
-                            let end = link
-                                .to
-                                .as_ref()
-                                .map(|t| t.resolve(strikes))
-                                .transpose()?
-                                .unwrap_or(Tick(i64::MAX));
+                            let shared = (link.a == *name && link.bone_a.eq_ignore_ascii_case(&control.bone))
+                                || (link.b == *name && link.bone_b.eq_ignore_ascii_case(&control.bone));
+                            if link.weight == 0.0 || !shared { continue; }
+                            let start = link.from.as_ref().map(|t| t.resolve(strikes))
+                                .transpose()?.unwrap_or(self.first);
+                            let end = link.to.as_ref().map(|t| t.resolve(strikes))
+                                .transpose()?.unwrap_or(Tick(i64::MAX));
                             if start <= next_tick && tick < end {
-                                return Err(crate::check::not_yet(
-                                    "a hand link with a simultaneous arm or gaze goal",
+                                return Err(perform_error(
+                                    "perform.two_writers",
+                                    format!("{} and the performed goal {} both lead {}.{}", link.name, goal.limb, name, control.bone),
+                                    "use a different limb or end the link before the goal",
                                 ));
                             }
                         }
@@ -165,15 +158,26 @@ impl Performed {
     /// Checks the active clip indices against a body's loaded skeleton.
     pub fn check_clips(&self, name: &Name, count: usize) -> Result<(), Error> {
         let Some(table) = self.bodies.get(name) else { return Ok(()) };
+        let checking = |index: u32, weight: f32| -> Result<(), Error> {
+            if weight != 0.0 && index as usize >= count {
+                return Err(perform_error("perform.bad_clip",
+                    format!("body {name} has no clip {index}"),
+                    "use a clip index in the body's loaded skeleton"));
+            }
+            Ok(())
+        };
+        if let Some(steps) = self.steps.get(name) {
+            for step in steps.values() {
+                for clip in step.before.clips.into_iter().chain(step.after.clips) {
+                    checking(clip.clip, clip.weight)?;
+                }
+            }
+        }
         for (index, _, weight) in CLIP_COLUMNS {
             let Some(Column::U32(indices)) = table.column(index) else { continue };
             let Some(Column::F32(weights)) = table.column(weight) else { continue };
             for (&index, &weight) in indices.iter().zip(weights) {
-                if weight != 0.0 && index as usize >= count {
-                    return Err(perform_error("perform.bad_clip",
-                        format!("body {name} has no clip {index}"),
-                        "use a clip index in the body's loaded skeleton"));
-                }
+                checking(index, weight)?;
             }
         }
         Ok(())
@@ -203,7 +207,7 @@ impl Performed {
         };
         let base = body_base(table, rows)?;
         let goals = table.goals.iter()
-            .map(|columns| limb(table, rows, columns))
+            .filter_map(|columns| limb(table, rows, columns).transpose())
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Pose { base, goals })
     }
@@ -236,8 +240,19 @@ impl Performed {
             let Some(to) = to else { return from };
             if last <= first || tick == first { return from; }
             let mix = (tick - first).0 as f32 / (last - first).0 as f32;
+            let clips = std::array::from_fn(|i| {
+                let (a, b) = (from.clips[i], to.clips[i]);
+                if a.clip != b.clip {
+                    return a;
+                }
+                ClipShare {
+                    clip: a.clip,
+                    time: linear(a.time, b.time, mix),
+                    weight: linear(a.weight, b.weight, mix),
+                }
+            });
             Base { place: vector(from.place, to.place, mix), turn: turns(from.turn, to.turn, mix),
-                scale: vector(from.scale, to.scale, mix), clips: from.clips }
+                scale: vector(from.scale, to.scale, mix), clips }
         });
         Ok(pose)
     }
@@ -414,6 +429,7 @@ struct GoalColumns {
     weight: Slot,
     on: Slot,
     pole: Slot,
+    turn: Slot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -481,6 +497,7 @@ impl BodyColumns {
                 weight: slot(&format!("ik.{name}.weight")),
                 on: slot(&format!("ik.{name}.present")),
                 pole: slot(&format!("ik.{name}.pole")),
+                turn: slot(&format!("ik.{name}.turn")),
             })
         }).collect();
         Self { columns, base, goals }
@@ -538,17 +555,15 @@ fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
                 "put two zero-weight rows around the clip change",
             ));
         }
-        if wa != 0.0 {
-            *share = ClipShare {
-                clip: from,
-                time: linear(time.f32(table, a)?, time.f32(table, b)?, rows.mix),
-                weight: wa,
-            };
+        if !(0.0..=1.0).contains(&wa) || !(0.0..=1.0).contains(&wb) {
+            return Err(bad(&weight.name));
         }
-    }
-    let mut active = clips.iter().filter(|clip| clip.weight != 0.0);
-    if active.next().is_some_and(|clip| clip.weight != 1.0) || active.next().is_some() {
-        return Err(crate::check::not_yet("mixing clips in a performance"));
+        let mix = if a == b { 0.0 } else { rows.mix };
+        *share = ClipShare {
+            clip: from,
+            time: linear(time.f32(table, a)?, time.f32(table, b)?, mix),
+            weight: linear(wa, wb, mix),
+        };
     }
     let mix = if a == b { 0.0 } else { rows.mix };
     Ok(Some(Base {
@@ -559,11 +574,14 @@ fn body_base(table: &BodyColumns, rows: Rows) -> Result<Option<Base>, Error> {
     }))
 }
 
-fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGoal, Error> {
-    let GoalColumns { name, target, weight, on, pole } = columns;
+fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<Option<LimbGoal>, Error> {
+    let GoalColumns { name, target, weight, on, pole, turn } = columns;
     let (a, b) = (rows.a, rows.b);
     let at_a = on.present(table, a)?;
     let at_b = on.present(table, b)?;
+    if !at_a && !at_b {
+        return Ok(None);
+    }
     let wa = if at_a { weight.f32(table, a)? } else { 0.0 };
     let wb = if at_b { weight.f32(table, b)? } else { 0.0 };
     if at_a != at_b && (wa != 0.0 || wb != 0.0) {
@@ -576,13 +594,17 @@ fn limb(table: &BodyColumns, rows: Rows, columns: &GoalColumns) -> Result<LimbGo
     let vec = |slot: &Slot| {
         Ok::<_, Error>(vector(slot.vec3(table, a)?, slot.vec3(table, b)?, rows.mix))
     };
-    Ok(LimbGoal {
+    Ok(Some(LimbGoal {
         limb: name.clone(),
         target: vec(target)?,
         pole: pole.index.map(|_| vec(pole)).transpose()?,
-        turn: None,
+        turn: turn.index.map(|_| -> Result<_, Error> {
+            let (a, b) = (turn.turn(table, a)?, turn.turn(table, b)?);
+            if !rendom_core::math::is_turn(a) || !rendom_core::math::is_turn(b) { return Err(bad(&turn.name)); }
+            Ok(turns(a, b, rows.mix))
+        }).transpose()?,
         weight: linear(wa, wb, rows.mix),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -772,8 +794,8 @@ mod tests {
             assert_eq!(body.goals[0].name, name);
             limb(&body, Rows { a, b, mix: 0.5 }, &body.goals[0])
         };
-        assert_eq!(evaluate(&table, 1, 2).unwrap().weight, 0.5);
-        assert_eq!(evaluate(&table, 2, 3).unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 1, 2).unwrap().unwrap().weight, 0.5);
+        assert_eq!(evaluate(&table, 2, 3).unwrap().unwrap().weight, 0.5);
         let bad_goal = table
             .clone()
             .with("ik.gaze.present", Column::U32(vec![0, 0, 1, 0, 0]));
@@ -805,7 +827,26 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_link_refuses_a_goal_that_needs_the_split_solver() {
+    fn clip_shares_and_unwrapped_times_blend_between_rows() {
+        let table = Table::default()
+            .with("place", Column::Vec3(vec![[0.0; 3]; 2]))
+            .with("scale", Column::Vec3(vec![[1.0; 3]; 2]))
+            .with("turn", Column::Turn(vec![UPRIGHT; 2]))
+            .with("clip", Column::U32(vec![1; 2]))
+            .with("clip.time", Column::F32(vec![0.1, 0.2]))
+            .with("clip.weight", Column::F32(vec![1.0, 0.0]))
+            .with("clip_b", Column::U32(vec![2; 2]))
+            .with("clip_b.time", Column::F32(vec![1.75, 2.25]))
+            .with("clip_b.weight", Column::F32(vec![0.0, 1.0]));
+        let body = BodyColumns::new(table);
+        let pose = body_base(&body, Rows { a: 0, b: 1, mix: 0.5 }).unwrap().unwrap();
+        assert_eq!(pose.clips.map(|clip| clip.weight), [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(pose.clips[1].clip, 2);
+        assert_eq!(pose.clips[1].time, 2.0);
+    }
+
+    #[test]
+    fn a_hand_link_allows_a_goal_on_a_different_bone() {
         let mut scene = Scene::read(
             "scene.json",
             include_str!("../../../tests/fixtures/first/scene.json"),
@@ -832,11 +873,15 @@ mod tests {
             .with("ik.gaze.target", Column::Vec3(vec![[1.0; 3]; 3]))
             .with("ik.gaze.weight", Column::F32(vec![0.0, 1.0, 0.0]));
         shot.bodies.insert(n("still_box"), BodyColumns::new(table));
+        shot.check_bodies(&scene, &Strikes::default()).unwrap();
+        let body = scene.object("still_box").unwrap();
+        let Build::Mesh { ik, .. } = &body.build else { unreachable!() };
+        scene.links[0].bone_a = ik[0].bone.clone();
         assert_eq!(
             shot.check_bodies(&scene, &Strikes::default())
                 .unwrap_err()
                 .code,
-            "scene.not_yet"
+            "perform.two_writers"
         );
     }
 }

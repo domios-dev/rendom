@@ -129,11 +129,35 @@ impl Vm {
                     },
                 )?,
             )?;
-            for word in ["look_at", "play"] {
-                host.raw_set(word, lua.create_function(move |_, _: mlua::MultiValue| {
-                    Err::<(), _>(fault("scene.not_yet", format!("{word} is not available in film scripts yet")))
-                })?)?;
-            }
+            let gaze_targets = things.clone();
+            host.raw_set(
+                "look_at",
+                scope.create_function(
+                    move |lua, (actor, target, opts): (LightUserData, Value, Option<Table>)| {
+                        let opts = opts.unwrap_or(lua.create_table()?);
+                        options(&opts, "look_at", &["name", "from", "lasts", "share"])?;
+                        let deed = Deed::LookAt {
+                            at: goal(lua, &gaze_targets, target)?,
+                            lasts: optional_number(&opts, "lasts")?,
+                            share: optional_number(&opts, "share")?.unwrap_or(1.0),
+                        };
+                        let play = &mut *play.try_borrow_mut().map_err(|_| in_track())?;
+                        charge(lua, play.act_work())?;
+                        let act = act(
+                            &opts,
+                            name_of(&gaze_targets, actor)?,
+                            deed,
+                            declarations,
+                            act_prefix,
+                        )?;
+                        let span = play.act(act, &location(lua, file)).map_err(mlua::Error::external)?;
+                        span_table(lua, span)
+                    },
+                )?,
+            )?;
+            host.raw_set("play", lua.create_function(|_, _: mlua::MultiValue| {
+                Err::<(), _>(fault("scene.not_yet", "play is not available in film scripts yet"))
+            })?)?;
             let fields = lua.create_table()?;
             let names = things.clone();
             fields.raw_set("__index", lua.create_function(move |_, (handle, key): (LightUserData, String)| {

@@ -6,6 +6,9 @@
 #[path = "retarget_clearance.rs"]
 mod clearance;
 
+mod gait;
+pub use gait::{ClipGait, FootContact, GaitLeg, GaitRig};
+
 #[path = "retarget_joints.rs"]
 pub mod joints;
 

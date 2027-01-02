@@ -402,7 +402,7 @@ impl Skeleton {
     }
 
     /// Applies resolved IK constraints in-place to precomputed local and world transforms.
-    pub(crate) fn apply_ik_to_locals(
+    pub fn apply_ik_to_locals(
         &self,
         locals: &mut [Mat4d],
         worlds: &mut [Mat4d],
@@ -461,9 +461,21 @@ impl Skeleton {
         layers: &[(&crate::Clip, f32, f32)],
     ) -> (Vec<Mat4d>, Vec<Mat4d>) {
         let (mut locals, mut worlds) = self.mix(clips, looping);
+        self.apply_ik_with_layers(&mut locals, &mut worlds, constraints, layers);
+        (locals, worlds)
+    }
+
+    /// Applies the authored trunk, arm and wrist layers to a resolved base pose.
+    pub fn apply_ik_with_layers(
+        &self,
+        locals: &mut [Mat4d],
+        worlds: &mut [Mat4d],
+        constraints: &[ResolvedIk],
+        layers: &[(&crate::Clip, f32, f32)],
+    ) {
         if layers.is_empty() {
-            self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
-            return (locals, worlds);
+            self.apply_ik_to_locals(locals, worlds, constraints);
+            return;
         }
 
         // Identify nodes at or below any IK effector (hand + fingers), plus the forearm
@@ -493,17 +505,33 @@ impl Skeleton {
         }
 
         for &(layer_clip, layer_t, w) in layers {
-            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+            self.apply_clip_layer_if(locals, worlds, layer_clip, layer_t, w, |n| {
                 !post_ik.get(n as usize).copied().unwrap_or(false)
             });
         }
-        self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
+        self.apply_ik_to_locals(locals, worlds, constraints);
         for &(layer_clip, layer_t, w) in layers {
-            self.apply_clip_layer_if(&mut locals, &mut worlds, layer_clip, layer_t, w, |n| {
+            self.apply_clip_layer_if(locals, worlds, layer_clip, layer_t, w, |n| {
                 post_ik.get(n as usize).copied().unwrap_or(false)
             });
         }
-        (locals, worlds)
+    }
+
+    /// Sets an effector orientation after positional IK, preserving the pivot of that joint.
+    /// The rotation is in the rig's model axes.
+    pub fn orient_effector(
+        &self, locals: &mut [Mat4d], worlds: &mut [Mat4d], node: usize, target: Turn, weight: f32,
+    ) {
+        if node >= self.nodes.len() || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let current = crate::skin::decompose_mat4d(&worlds[node]).1.map(f64::from);
+        let inverse = [-current[0], -current[1], -current[2], current[3]];
+        let delta = q_mul(target.map(f64::from), inverse);
+        apply_world_rotation(
+            &self.nodes, locals, worlds, node,
+            q_slerp(Q_ID, delta, f64::from(weight.min(1.0))),
+        );
     }
 
     /// Converts solved node world transforms into joint skinning matrices.
@@ -1630,7 +1658,47 @@ pub fn solve_two_rig_hand_link_locals(
         }
     }
 
+    let [target_a_w, target_b_w] = reach_link_hands(
+        skel_a, locals_a, worlds_a, xf_a, chain_a,
+        skel_b, locals_b, worlds_b, xf_b, chain_b,
+        meet, len_a, len_b, up_a, up_b, dir_ab,
+    );
+    align_link_wrists(
+        skel_a, locals_a, worlds_a, xf_a, chain_a,
+        skel_b, locals_b, worlds_b, xf_b, chain_b,
+        target_a_w, target_b_w,
+    );
+
+    if !fk_a.is_empty() {
+        blend_chain_locals(&skel_a.nodes, &fk_a, locals_a, worlds_a, weight);
+    }
+    if !fk_b.is_empty() {
+        blend_chain_locals(&skel_b.nodes, &fk_b, locals_b, worlds_b, weight);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reach_link_hands(
+    skel_a: &Skeleton,
+    locals_a: &mut [Mat4d],
+    worlds_a: &mut [Mat4d],
+    xf_a: &RigTransform,
+    chain_a: HandLinkChain,
+    skel_b: &Skeleton,
+    locals_b: &mut [Mat4d],
+    worlds_b: &mut [Mat4d],
+    xf_b: &RigTransform,
+    chain_b: HandLinkChain,
+    meet: V3,
+    len_a: f64,
+    len_b: f64,
+    up_a: V3,
+    up_b: V3,
+    dir_ab: V3,
+) -> [V3; 2] {
     // Recompute shoulders after pull and clamp meeting point strictly inside both updated reach spheres.
+    let [ua_a, fa_a, _] = chain_a.arm.map(|i| i as usize);
+    let [ua_b, fa_b, _] = chain_b.arm.map(|i| i as usize);
     let sh_a2 = xf_a.to_world(pos_of(&worlds_a[ua_a]));
     let el_a2 = xf_a.to_world(pos_of(&worlds_a[fa_a]));
     let ch_a2 = chain_a
@@ -1642,7 +1710,7 @@ pub fn solve_two_rig_hand_link_locals(
         .chest
         .map_or(sh_b2, |c| xf_b.to_world(pos_of(&worlds_b[c as usize])));
 
-    meet = clamp_point_to_two_balls(meet, sh_a2, 0.965 * len_a, sh_b2, 0.965 * len_b);
+    let meet = clamp_point_to_two_balls(meet, sh_a2, 0.965 * len_a, sh_b2, 0.965 * len_b);
     let grip_axis = v_norm(v_sub(sh_b2, sh_a2)).unwrap_or(dir_ab);
     // Offset by half-palm thickness (1 cm) so palms press cleanly together instead of wrists overlapping.
     let palm_half = v_scale(grip_axis, 0.010);
@@ -1673,7 +1741,27 @@ pub fn solve_two_rig_hand_link_locals(
         0.995,
     );
 
+    [target_a_w, target_b_w]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_link_wrists(
+    skel_a: &Skeleton,
+    locals_a: &mut [Mat4d],
+    worlds_a: &mut [Mat4d],
+    xf_a: &RigTransform,
+    chain_a: HandLinkChain,
+    skel_b: &Skeleton,
+    locals_b: &mut [Mat4d],
+    worlds_b: &mut [Mat4d],
+    xf_b: &RigTransform,
+    chain_b: HandLinkChain,
+    target_a_w: V3,
+    target_b_w: V3,
+) {
     // Align each hand along its forearm-to-grip axis so palms meet naturally without wrist overlap.
+    let [_, fa_a, ha_a] = chain_a.arm.map(|i| i as usize);
+    let [_, fa_b, ha_b] = chain_b.arm.map(|i| i as usize);
     for (nodes, locals, worlds, xf, fa, ha, toward_w) in [
         (&skel_a.nodes, &mut *locals_a, &mut *worlds_a, xf_a, fa_a, ha_a, target_b_w),
         (&skel_b.nodes, &mut *locals_b, &mut *worlds_b, xf_b, fa_b, ha_b, target_a_w),
@@ -1694,12 +1782,5 @@ pub fn solve_two_rig_hand_link_locals(
             let dq = q_from_two_vecs(cur_h, des, None);
             apply_world_rotation(nodes, locals, worlds, ha, q_slerp(Q_ID, dq, 0.85));
         }
-    }
-
-    if !fk_a.is_empty() {
-        blend_chain_locals(&skel_a.nodes, &fk_a, locals_a, worlds_a, weight);
-    }
-    if !fk_b.is_empty() {
-        blend_chain_locals(&skel_b.nodes, &fk_b, locals_b, worlds_b, weight);
     }
 }

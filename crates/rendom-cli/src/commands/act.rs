@@ -93,6 +93,10 @@ fn inspect(words: &Words) -> Answer {
             row["file"] = json!(source.file);
             row["line"] = json!(source.line);
         }
+        let footfalls = snapshot.events(&format!("{act}.step"))?;
+        if !footfalls.is_empty() {
+            row["footfalls"] = json!(footfalls);
+        }
         acts.push(row);
     }
     if acts.is_empty()

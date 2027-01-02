@@ -20,6 +20,8 @@
 //! ```
 
 mod mesh;
+mod route;
+pub use route::{Route, RouteBlock, route};
 pub use sweep::{Capsule, Hit};
 mod sweep;
 
@@ -359,6 +361,12 @@ fn world_bounds(space: WorldBox) -> Aabb {
 }
 
 impl Here<'_> {
+    /// Pose of a rigid support in this evaluated world, if it is present.
+    pub fn support_space(&self, id: ObjectId) -> Option<WorldBox> {
+        let row = self.solid.objects.iter().position(|object| object.id == id)?;
+        self.space(row)
+    }
+
     /// Static omissions and rigid objects with unavailable poses at this tick.
     pub fn left_out(&self) -> impl Iterator<Item = &Name> {
         self.solid.left_out.iter().chain(
@@ -392,9 +400,20 @@ impl Here<'_> {
     /// endpoints admit small rounding errors based on scene coordinates.
     pub fn below(
         &self,
-        mut place: Vec3,
+        place: Vec3,
         most: f32,
         what: What<'_>,
+    ) -> Result<Option<Touch>, Error> {
+        self.below_filtered(place, most, what, None)
+    }
+
+    /// Ground beneath a character's own mesh is queried without that character.
+    pub fn ground_below(&self, place: Vec3, most: f32, ignore: ObjectId) -> Result<Option<Touch>, Error> {
+        self.below_filtered(place, most, What::Ground, Some(ignore))
+    }
+
+    fn below_filtered(
+        &self, mut place: Vec3, most: f32, what: What<'_>, ignore: Option<ObjectId>,
     ) -> Result<Option<Touch>, Error> {
         if !most.is_finite() || most < 0.0 {
             return Err(bad_query("give a finite distance of at least zero"));
@@ -402,7 +421,7 @@ impl Here<'_> {
         let z = place[2];
         place[2] += precision(place).max(0.0001);
         let lift = place[2] - z;
-        let hit = self.ray(place, [0.0, 0.0, -1.0], most + 2.0 * lift, what)?;
+        let hit = self.ray(place, [0.0, 0.0, -1.0], most + 2.0 * lift, what, ignore)?;
         Ok(hit.map(|mut hit| {
             hit.distance_m = (hit.distance_m - lift).clamp(0.0, most);
             hit.share = if most > 0.0 {
@@ -415,7 +434,7 @@ impl Here<'_> {
     }
 
     pub fn between(&self, from: Vec3, to: Vec3, what: What<'_>) -> Result<Option<Touch>, Error> {
-        self.ray(from, sub(to, from), 1.0, what)
+        self.ray(from, sub(to, from), 1.0, what, None)
     }
 
     fn named(&self, what: What<'_>) -> Result<Option<&[usize]>, Error> {
@@ -444,6 +463,7 @@ impl Here<'_> {
         way: Vec3,
         most: f32,
         what: What<'_>,
+        ignore: Option<ObjectId>,
     ) -> Result<Option<Touch>, Error> {
         let named = self.named(what)?;
         if !from.into_iter().chain(way).all(f32::is_finite) || !most.is_finite() || most < 0.0 {
@@ -471,7 +491,7 @@ impl Here<'_> {
                         .map_or(most.next_up(), |(_, surface)| surface.share);
                     mesh::cast_tree(tree, &ray, limit, |leaf, limit| {
                         let row = rows[leaf as usize];
-                        if !self.active(row, rest) {
+                        if !self.active(row, rest) || Some(self.solid.objects[row].id) == ignore {
                             return None;
                         }
                         let surface = self.ray_object(row, &ray, most.min(limit), what)?;
