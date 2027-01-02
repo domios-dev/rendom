@@ -62,7 +62,7 @@ pub use foliage::{FoliageWindFrame, FoliageWindSource, FoliageWindState};
 pub use geometry::WireCamera;
 pub use geometry::{
     Compile, CopyRowInfo, Counts, EVERYWHERE, Geometry, HIT_BYTES, Moment, Now, PIECE_BYTES,
-    RAY_BYTES, RasterData, RasterInstancedMeshDraw, RasterMeshDraw, RasterMeshletData, with_field,
+    RAY_BYTES, RasterData, RasterGatherCache, RasterInstancedMeshDraw, RasterMeshDraw, RasterMeshletData, with_field,
 };
 pub use forms::FormKind;
 pub use layers::{Layers, Next, View, Wanted};

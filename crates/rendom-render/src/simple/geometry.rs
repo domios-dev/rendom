@@ -245,6 +245,7 @@ impl FormTracks {
 
 /// Hits and shadows of a film.
 pub struct Geometry {
+    raster_gather: std::cell::RefCell<rendom_geometry::RasterGatherCache>,
     own: rendom_geometry::Geometry,
     groups: Vec<parts::Group>,
     /// Skinned mesh actors in the exact order of `rendom_geometry`'s skinning actors.
@@ -1313,6 +1314,7 @@ impl Geometry {
             None
         };
         Ok(Self {
+            raster_gather: Default::default(),
             own,
             groups: world.groups.clone(),
             skinned,
@@ -1401,13 +1403,20 @@ impl Geometry {
         self.now().raster_data(passes)
     }
 
-    /// Like [`Geometry::raster_data`], skipping row ranges owned by GPU-resident instanced passes.
-    pub fn raster_data_skip(
+    pub(crate) fn raster_submitted(&self) {
+        self.raster_gather.borrow_mut().submitted();
+    }
+
+    /// Reuses prepared raster rows in the normal Fast picture path.
+    pub fn raster_data_cached(
         &self,
         passes: &mut Passes,
         skip_ranges: &[(u32, u32)],
-    ) -> rendom_geometry::RasterData {
-        self.now().raster_data_skip(passes, skip_ranges)
+        gpu: &rendom_gpu::Device,
+    ) -> Result<rendom_geometry::RasterData, Error> {
+        self.now()
+            .raster_data_cached(passes, skip_ranges, &mut self.raster_gather.borrow_mut(), gpu)
+            .map_err(of_card)
     }
 
     /// Static per-row copy transform info (`first == u32::MAX` when not a copy).

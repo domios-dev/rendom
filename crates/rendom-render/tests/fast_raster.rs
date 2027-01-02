@@ -1174,6 +1174,108 @@ fn bench_fast_48f() {
     GPU.check().unwrap();
 }
 
+fn gather_birth_scene(folder: &std::path::Path) -> serde_json::Value {
+    let glb = build_heavy_chamfered_pattern_glb(2, 2);
+    std::fs::write(folder.join("body.glb"), &glb).unwrap();
+    json!({
+        "schema": "rendom.scene/1", "name": "gather_birth", "frame": [160, 90], "seed": 1,
+        "models": {"body": [{
+            "name": "mesh", "class": "free", "at": [0, 0, 0], "size": [1, 1, 2], "look": "paint",
+            "build": {"kind": "mesh", "file": "body.glb", "digest": Digest::of(&glb).to_string()}
+        }]},
+        "objects": [{
+            "name": "copies", "class": "free", "at": [0, 0, 0], "size": [6, 2, 2], "look": "paint",
+            "build": {"kind": "copies", "of": ["body"], "table": {
+                "id": {"u32": [1, 2]},
+                "rest_place": {"vec3": [[-1.6, 0, 1], [1.6, 0, 1]]},
+                "birth": {"i32": [0, 24000]}
+            }}
+        }],
+        "looks": {
+            "paint": {"kind": "material.plain", "values": {"colour": [0.8, 0.2, 0.1]}},
+            "key": {"kind": "light.key", "values": {"direction": [-0.5, -0.5, 0.7], "strength": 2}},
+            "finish": {"kind": "picture.finish", "values": {"grain": 0}}
+        },
+        "shots": [{"name": "main", "from": 0, "to": 1, "shutter": 0, "camera": [
+            {"at": 0, "pos": [0, -9, 2.8], "target": [0, 0, 1], "vfov": 34}
+        ]}]
+    })
+}
+
+fn gather_birth_time() -> FilmTime {
+    FilmTime::read("time.json", r#"{"rate":[24,1],"end":48000,"strikes":{}}"#).unwrap()
+}
+
+fn gather_pixels(renderer: &mut Renderer<'_>, frame: u32) -> Vec<u8> {
+    let started = renderer.start(frame).unwrap();
+    let drawn = renderer.finish(started).unwrap();
+    drawn.picture.pixels().as_u8().unwrap().to_vec()
+}
+
+#[test]
+fn prepared_copy_rows_show_birth() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut scene = gather_birth_scene(folder.path());
+    let path = folder.path().join("scene.json");
+    std::fs::write(&path, scene.to_string()).unwrap();
+    let arriving = Scene::load_file(&path).unwrap();
+    scene["objects"][0]["build"]["table"]["birth"]["i32"][1] = json!(48000);
+    std::fs::write(&path, scene.to_string()).unwrap();
+    let absent = Scene::load_file(&path).unwrap();
+    let time = gather_birth_time();
+    let quality = Quality { size: arriving.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let film = Film { scene: &arriving, time: &time, folder: folder.path(), rows: None };
+    let mut arriving = Renderer::new(&GPU, film, &quality).unwrap();
+    let mut absent = Renderer::new(&GPU, Film { scene: &absent, ..film }, &quality).unwrap();
+    assert!(gather_pixels(&mut arriving, 11) == gather_pixels(&mut absent, 11));
+    assert!(gather_pixels(&mut arriving, 12) != gather_pixels(&mut absent, 12));
+}
+
+#[test]
+fn prepared_copy_rows_seek_back_over_birth() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.json");
+    std::fs::write(&path, gather_birth_scene(folder.path()).to_string()).unwrap();
+    let scene = Scene::load_file(&path).unwrap();
+    let time = gather_birth_time();
+    let quality = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
+    let mut renderer = Renderer::new(&GPU, film, &quality).unwrap();
+    let before = gather_pixels(&mut renderer, 11);
+    let after = gather_pixels(&mut renderer, 12);
+    assert!(before != after);
+    assert!(before == gather_pixels(&mut renderer, 11));
+    assert!(after == gather_pixels(&mut renderer, 12));
+}
+
+#[test]
+fn prepared_copy_rows_reload_replaced_table() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("scene.json");
+    let mut text = gather_birth_scene(folder.path());
+    std::fs::write(&path, text.to_string()).unwrap();
+    let scene = Scene::load_file(&path).unwrap();
+    let time = gather_birth_time();
+    let quality = Quality { size: scene.frame, ..Quality::named(Quality::FAST).unwrap() };
+    let film = Film { scene: &scene, time: &time, folder: folder.path(), rows: None };
+    let mut cache = Cache::default();
+    let mut renderer = Renderer::new_with_cache(&GPU, film, &quality, &mut cache).unwrap();
+    let before = gather_pixels(&mut renderer, 12);
+    renderer.retain_in_cache(&mut cache);
+    renderer.recycle(&GPU, &mut cache);
+    drop(renderer);
+
+    text["objects"][0]["build"]["table"]["rest_place"]["vec3"][1] = json!([0.3, 0, 1]);
+    std::fs::write(&path, text.to_string()).unwrap();
+    let edited = Scene::load_file(&path).unwrap();
+    let film = Film { scene: &edited, ..film };
+    let mut reused = Renderer::new_with_cache(&GPU, film, &quality, &mut cache).unwrap();
+    let mut fresh = Renderer::new(&GPU, film, &quality).unwrap();
+    let reloaded = gather_pixels(&mut reused, 12);
+    assert!(reloaded != before);
+    assert!(reloaded == gather_pixels(&mut fresh, 12));
+}
+
 /// Hardware-instanced `Build::Copies` of a multi-part `.glb` mesh (with rotation, scale, and lean)
 /// must render the actual mesh outline and per-part materials in `Way::Fast` — never bounding boxes —
 /// and match `Way::Full` (`final`) in silhouette and colour.
