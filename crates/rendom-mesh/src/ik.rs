@@ -6,7 +6,7 @@
 //! All solvers run in `f64` internally in mesh/skeleton local engine axes (Z up, front -Y) and
 //! return bit-identical FK results when `constraints` is empty or all weights are `<= 0.0`.
 
-use crate::skin::{Mat4d, ONE_D, Skeleton, bone_to_mat4d, mat4d_to_bone, mul_d};
+use crate::skin::{Mat4d, Skeleton, bone_to_mat4d, mat4d_to_bone, mul_d};
 use rendom_core::math::{Turn, Vec3, add, rotate, rotate_back, sub};
 use rendom_core::{Error, Failure};
 
@@ -432,9 +432,7 @@ impl Skeleton {
         looping: bool,
         constraints: &[ResolvedIk],
     ) -> (Vec<Mat4d>, Vec<Mat4d>) {
-        let mut locals = self.eval_locals(clip, time, looping);
-        let mut worlds = vec![ONE_D; self.nodes.len()];
-        recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
+        let (mut locals, mut worlds) = self.mix(&crate::ClipSample::single(clip, time), looping);
         self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
         (locals, worlds)
     }
@@ -451,12 +449,22 @@ impl Skeleton {
         constraints: &[ResolvedIk],
         layers: &[(&crate::Clip, f32, f32)],
     ) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        self.mix_with_ik_and_layers(&crate::ClipSample::single(clip, time), looping, constraints, layers)
+    }
+
+    /// Mixes the base clips, then applies the authored IK and hold layers.
+    pub fn mix_with_ik_and_layers(
+        &self,
+        clips: &[crate::ClipSample; 4],
+        looping: bool,
+        constraints: &[ResolvedIk],
+        layers: &[(&crate::Clip, f32, f32)],
+    ) -> (Vec<Mat4d>, Vec<Mat4d>) {
+        let (mut locals, mut worlds) = self.mix(clips, looping);
         if layers.is_empty() {
-            return self.eval_locals_and_worlds_with_ik(clip, time, looping, constraints);
+            self.apply_ik_to_locals(&mut locals, &mut worlds, constraints);
+            return (locals, worlds);
         }
-        let mut locals = self.eval_locals(clip, time, looping);
-        let mut worlds = vec![ONE_D; self.nodes.len()];
-        recompute_worlds_from(&self.nodes, &locals, &mut worlds, 0);
 
         // Identify nodes at or below any IK effector (hand + fingers), plus the forearm
         // immediately above the effector so baked longitudinal forearm pronation/supination twist
